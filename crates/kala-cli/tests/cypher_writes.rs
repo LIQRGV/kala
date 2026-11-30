@@ -585,11 +585,8 @@ fn a_param_that_is_a_defined_id_names_that_id_before_a_handle_of_the_same_spelli
     let fx = common::varrow();
     let varrow = fx.mem.entity_by_handle("varrow").unwrap();
     let id = fx.mem.format_id(varrow);
-    let input = fx.dir.path().join("decoy");
-    fs::write(&input, "[:create :PLACE ?h]").unwrap();
+    let input = fx.dir.path().join("form");
     let h = format!("h={id}");
-    let o = fx.run("transact", &[input.to_str().unwrap(), "--param", &h]);
-    assert_eq!(code(&o), 0, "{}", stderr(&o));
     let p = format!("p={id}");
     for (lang, query) in [
         (

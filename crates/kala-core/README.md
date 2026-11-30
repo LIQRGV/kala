@@ -178,7 +178,13 @@ assert_eq!(world.format_id(greg), "CHARACTER#3");
 ## Main API
 
 Attribute names, inverse names, node types and user-world handles cannot contain
-a period. Handles are unique across node types within a world. Model an
+a period. A handle, in any world, cannot have the form of an ID: text whose
+last `#` is followed by a plain decimal number (`NPC#12`, `edge#3`, and also
+`ROOM#7` when no type `ROOM` exists, since one may be declared later) is
+refused with `Error::IdShapedHandle`, on live writes and when a log is
+replayed (the open error names the handle and the dump, rename, reload
+remedy). `schema::check_handle_is_not_an_id` lets an importer check first.
+Handles are unique across node types within a world. Model an
 inventory with a rope `ITEM`, a `carries` edge from its owner, and a `qty`
 property on the edge. This preserves the history of the quantity and lets you
 look up the owners of an item. An older world containing a name such as

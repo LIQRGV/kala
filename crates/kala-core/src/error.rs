@@ -72,6 +72,11 @@ pub enum Error {
     InvalidName(String),
     /// An attribute, inverse, node type or user-world handle contains a period.
     DottedName(String),
+    /// A handle with the shape of an entity or edge ID (`NPC#12`,
+    /// `edge#3`). An ID is written with its own syntax and a string is
+    /// always a handle; a handle that reads as an ID would make the two
+    /// collide.
+    IdShapedHandle(String),
     /// A schema name uses [`BUILTIN_NAME_PREFIX`](crate::BUILTIN_NAME_PREFIX),
     /// or a post-genesis edit introduces [`RESERVED_NAME_PREFIX`](crate::RESERVED_NAME_PREFIX).
     /// Both prefixes belong to Kala. Holds the name.
@@ -507,6 +512,11 @@ impl fmt::Display for Error {
             }
             Error::InvalidHandle(h) => write!(f, "invalid handle {}", Quoted(h)),
             Error::InvalidName(name) => write!(f, "invalid schema name {}", Quoted(name)),
+            Error::IdShapedHandle(h) => write!(
+                f,
+                "invalid handle {}: a handle may not have the form of an ID (`TYPE#n`, `edge#n`)",
+                Quoted(h)
+            ),
             Error::DottedName(name) => write!(
                 f,
                 "invalid name {}: names may not contain '.'",

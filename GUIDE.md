@@ -509,7 +509,9 @@ so attributes and inverse names may use `edge`.
 
 Attribute names, inverse names, node types and handles in a user world cannot
 contain a period. Use a handle such as `npc_durn` if your source IDs need a
-type prefix. To record an inventory, create an `ITEM` entity for the rope,
+type prefix. A handle also cannot have the form of an ID: anything ending in
+`#` and a number (`NPC#12`, `edge#3`, `room#7`) is refused, so a handle and
+an ID can never be confused; `room_7` and `room#07` are fine. To record an inventory, create an `ITEM` entity for the rope,
 assert a `carries` edge from its owner to the rope, and set `qty` on that edge.
 This lets you query everyone who carries rope and how much each carried at a
 given tick. A single attribute named `items.rope.qty` cannot represent that

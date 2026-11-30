@@ -1,7 +1,9 @@
 //! Validate fixture shape before opening a world.
 use std::collections::{HashMap, HashSet};
 
-use kala_core::schema::{AttrDef, Cardinality, Kind, Schema, check_undotted_name};
+use kala_core::schema::{
+    AttrDef, Cardinality, Kind, Schema, check_handle_is_not_an_id, check_undotted_name,
+};
 use kala_core::{Echo, Error, Op, Precision, Tick, ValueType};
 
 use crate::error::{FixtureError, FixtureErrorKind, OpRef, err, invalid, store};
@@ -128,11 +130,13 @@ pub(super) fn plan(yaml: &str) -> Result<Plan, FixtureError> {
         for (_, handles) in &entities {
             for handle in handles {
                 check_undotted_name(handle).map_err(|e| store(None, e))?;
+                check_handle_is_not_an_id(handle).map_err(|e| store(None, e))?;
             }
         }
         for (at, op) in txns.iter().flat_map(|txn| &txn.ops) {
             if let POp::Create { handle, .. } = op {
                 check_undotted_name(handle).map_err(|e| store(Some(at.clone()), e))?;
+                check_handle_is_not_an_id(handle).map_err(|e| store(Some(at.clone()), e))?;
             }
         }
     }

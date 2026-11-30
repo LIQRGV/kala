@@ -1743,15 +1743,7 @@ fn bulk_params_a_string_that_is_a_defined_id_names_that_id_before_a_handle() {
         let varrow = w.entity_by_handle("varrow").unwrap();
         (varrow, w.format_id(varrow))
     };
-    // A decoy whose handle is spelled like Varrow's ID (not refused).
-    c.run(
-        "// kala:datalog\n[:create :PLACE ?h]",
-        map(&[("h", string(&id))]),
-        map(&[]),
-    );
-    c.pull(-1);
-    let decoy = world(&server).entity_by_handle(&id).unwrap();
-    assert_ne!(decoy, varrow);
+    // No handle can be spelled like an ID any more, so there is no decoy.
     let p = || map(&[("p", string(&id))]);
 
     // Reads: Cypher and Datalog.
@@ -1794,5 +1786,37 @@ fn bulk_params_a_string_that_is_a_defined_id_names_that_id_before_a_handle() {
         w.as_of(varrow, "alias", Tick(961)).unwrap(),
         [kala_core::Value::Str("by id".into())]
     );
-    assert!(w.as_of(decoy, "alias", Tick(961)).unwrap().is_empty());
+}
+
+#[path = "../../kala-lang/tests/common/id_shaped_handles.rs"]
+mod id_shaped_handles;
+
+#[test]
+fn id_shaped_handles_through_bolt_preserve_the_world() {
+    let server = writable_server();
+    let mut client = Client::ready(&server);
+    let path = server.dir.path().join("varrow.kala");
+    let before = std::fs::read(&path).unwrap();
+    let refused = |client: &mut Client, query: &str, params: Value, handle: &str| {
+        let (code, reason) = failure(client, query, params, map(&[]));
+        assert!(code.starts_with("Neo.ClientError."), "{code}: {reason}");
+        assert!(
+            reason.contains(handle) && reason.contains("may not have the form of an ID"),
+            "{query}: {reason}"
+        );
+        assert!(std::fs::read(&path).unwrap() == before, "{query}");
+    };
+    for &(lang, handle, statement) in id_shaped_handles::WRITES {
+        let query = format!("// kala:{lang}\n{statement}");
+        refused(&mut client, &query, map(&[]), handle);
+    }
+    for &(lang, statement) in id_shaped_handles::PARAMETERIZED {
+        let query = format!("// kala:{lang}\n{statement}");
+        let params = if statement.contains("$rows") {
+            supplied_rows(vec![map(&[("h", string("CHARACTER#99"))])])
+        } else {
+            map(&[("h", string("CHARACTER#99"))])
+        };
+        refused(&mut client, &query, params, "CHARACTER#99");
+    }
 }

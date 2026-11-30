@@ -177,7 +177,7 @@ impl std::fmt::Display for ReplayFault {
                 "revision {found} of entry#{} where {expected} was next",
                 of.0
             ),
-            ReplayFault::Refused(e @ Error::DottedName(_)) => write!(
+            ReplayFault::Refused(e @ (Error::DottedName(_) | Error::IdShapedHandle(_))) => write!(
                 f,
                 "{e}. To open this world, dump it with the older binary, rename the identifier and its references in the dump, then reload it"
             ),
