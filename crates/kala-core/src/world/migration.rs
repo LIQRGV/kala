@@ -6,9 +6,10 @@ use crate::error::{ErrorEntity, UnconvertibleValue};
 
 fn convert(value: &Value, def: &AttrDef) -> Option<Value> {
     let v = match (value, def.value_type) {
-        (Value::I64(v), ValueType::F64) if v.unsigned_abs() <= (1_u64 << 53) => {
-            Value::F64(*v as f64)
-        }
+        (Value::I64(v), ValueType::F64) => match Value::I64(*v).widened_for(ValueType::F64) {
+            widened @ Value::F64(_) => widened,
+            _ => return None,
+        },
         (Value::F64(v), ValueType::I64)
             if v.is_finite()
                 && v.fract() == 0.0

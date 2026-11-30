@@ -86,6 +86,10 @@ impl QueryParams {
         }
         #[derive(Clone, Copy, PartialEq)]
         enum Field {
+            /// Integers and floats are one numeric field: a driver sends
+            /// `1` and `2.5` for the same column. Where an integer is then
+            /// required, the row holding a float fails on its own.
+            Number,
             Scalar(ValueType),
             List,
         }
@@ -94,7 +98,10 @@ impl QueryParams {
             for (key, cell) in row {
                 let kind = match cell {
                     Datum::Null => continue,
-                    Datum::Value(v) => Field::Scalar(v.value_type()),
+                    Datum::Value(v) => match v.value_type() {
+                        ValueType::I64 | ValueType::F64 => Field::Number,
+                        other => Field::Scalar(other),
+                    },
                     Datum::List(xs) if xs.iter().all(|x| matches!(x, Datum::Value(_))) => {
                         Field::List
                     }

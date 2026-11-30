@@ -34,6 +34,8 @@ pub enum WriteError {
     /// The row that supplied a non-integer tick.
     RowTick {
         row: RowRef,
+        /// The row field the tick was read from (`AT TICK row.t`).
+        field: Option<String>,
     },
     /// A same-tick conflict in a statement driven by rows, with the row
     /// that met it. The cause keeps what an author
@@ -74,7 +76,13 @@ impl fmt::Display for WriteError {
             Self::Stage(e) => e.fmt(f),
             Self::Invalid(s) => f.write_str(s),
             Self::RowData { row, cause } => write!(f, "{row}: {cause}"),
-            Self::RowTick { row } => write!(f, "{row}: write tick requires an integer or NULL"),
+            Self::RowTick { row, field } => {
+                write!(f, "{row}: write tick requires an integer or NULL")?;
+                match field {
+                    Some(key) => write!(f, " (field `{}`)", kala_core::Echo(key)),
+                    None => Ok(()),
+                }
+            }
             Self::RowConflict { row, cause } => write!(f, "{row}: {cause}"),
         }
     }
@@ -499,7 +507,11 @@ pub fn run<'a>(
                         let column = columns.iter().position(|c| c.0 == var)?;
                         row.get(column)
                     });
-                    return Err(WriteError::RowTick { row });
+                    let field = match &stmt.tick {
+                        Some(Expr::RowField { key, .. }) => Some(key.clone()),
+                        _ => None,
+                    };
+                    return Err(WriteError::RowTick { row, field });
                 }
             });
         }

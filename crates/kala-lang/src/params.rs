@@ -195,11 +195,12 @@ impl ParamPolicy {
             {
                 Value::f64(f).map_err(|_| wrong(kind))?
             }
-            Input::Integer(n)
-                if *kind == ParamKind::Value(ValueType::F64) && n.unsigned_abs() <= 1 << 53 =>
-            {
-                #[allow(clippy::cast_precision_loss)] // exact within 2^53
-                Value::f64(n as f64).map_err(|_| wrong(kind))?
+            // The store's own rule for an integer where an f64 is declared.
+            Input::Integer(n) if *kind == ParamKind::Value(ValueType::F64) => {
+                match Value::I64(n).widened_for(ValueType::F64) {
+                    widened @ Value::F64(_) => widened,
+                    _ => return Err(wrong(kind)),
+                }
             }
             Input::String(s)
                 if matches!(kind, ParamKind::Scalar | ParamKind::Value(ValueType::Str)) =>

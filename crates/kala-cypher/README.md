@@ -182,6 +182,17 @@ Integer is a type error. On the CLI, an untyped `--param` is an integer when
 it parses as one, and a float only when it looks numeric (`1.5`, `.5`, `2e3`),
 so `nan`, `inf` and `Infinity` stay strings.
 
+Writing an integer to an attribute declared `f64` stores that `f64`: an
+integer literal (`SET n.weight = 1`, a CREATE or MERGE property map), a
+scalar parameter (`$w`), a list element (`$ws[i]`) and a map-row field
+(`row.w`) are all widened on write when |n| <= 2^53. It is the same rule,
+and the same code, as for Datalog write forms and `[:migrate]`, so the same
+number written in either language has the same bytes. A larger integer is an
+error naming the attribute. The value is never stored as an integer and cast
+on read: an attribute has one type. Nothing else changes: an integer written
+to an undeclared attribute still declares it `i64`, an `i64` attribute still
+refuses a float, and reads and comparisons do not convert.
+
 The CLI uses `kala query WORLD --lang cypher QUERY` and
 `kala explain WORLD --lang cypher QUERY`; its default remains Datalog.
 Unprefixed Bolt RUN text selects Cypher, as does `// kala:cypher` on the first
@@ -232,7 +243,12 @@ SET n.name = row.name AT TICK row.tick
 For example, pass `rows=[{"handle":"kael","name":"Kael","tick":-20}]`.
 Read a field with `row.key` in a read or write expression. A missing field
 yields NULL. A field holds a scalar, NULL or a list of scalars. Its type must
-agree across rows that supply a non-NULL value. Keys are data, including
+agree across rows that supply a non-NULL value, except that integers and
+floats are one numeric field (`[{"w":1},{"w":2.5}]` is fine). Where such a
+field is then used as an integer, the row that holds a float fails on its
+own: `row 1: write tick requires an integer or NULL (field `t`)` for a
+write tick, the attribute's type error after `row 1:` for an `i64`
+attribute. Keys are data, including
 keys that happen to share a graph property's name. Maps must arrive through
 a direct parameter UNWIND. Returning, comparing or storing the row itself,
 nesting maps and `SET n += row` are errors. With a map-row variable in

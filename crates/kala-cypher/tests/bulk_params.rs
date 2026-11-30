@@ -767,3 +767,201 @@ fn a_write_tick_alias_must_come_from_an_allowed_tick_expression() {
         "accepted graph-derived ticks: {accepted:?}"
     );
 }
+
+fn weighed() -> World {
+    let mut w = World::in_memory(Schema::new().node_type("NPC")).unwrap();
+    kala_datalog::apply::execute(
+        &mut w,
+        &kala_datalog::parse_write(
+            "[[:attribute :weight :f64] [:attribute :age :i64] [:create :NPC :rook] [:create :NPC :wren]]",
+        )
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    w
+}
+
+fn weight(w: &World, handle: &str, tick: i64) -> Vec<Value> {
+    w.as_of(w.entity_by_handle(handle).unwrap(), "weight", Tick(tick))
+        .unwrap()
+}
+
+#[test]
+fn an_integer_written_to_an_f64_attribute_is_stored_as_that_f64() {
+    let f = |x: f64| Value::f64(x).unwrap();
+    let mut w = weighed();
+    // An integer literal: SET, a CREATE property map, MERGE … ON CREATE SET.
+    write(
+        &mut w,
+        "MATCH (n {kala_handle:'rook'}) SET n.weight = 1 AT TICK 1",
+        &QueryParams::new(),
+    )
+    .unwrap();
+    assert_eq!(weight(&w, "rook", 1), [f(1.0)]);
+    write(
+        &mut w,
+        "CREATE (:NPC {kala_handle:'made', weight: 2}) AT TICK 1",
+        &QueryParams::new(),
+    )
+    .unwrap();
+    assert_eq!(weight(&w, "made", 1), [f(2.0)]);
+    write(
+        &mut w,
+        "MERGE (n:NPC {kala_handle:'merged'}) ON CREATE SET n.weight = 3 AT TICK 1",
+        &QueryParams::new(),
+    )
+    .unwrap();
+    assert_eq!(weight(&w, "merged", 1), [f(3.0)]);
+
+    // A scalar parameter and a list element.
+    let mut p = QueryParams::new();
+    p.insert("w".into(), Value::I64(4).into());
+    p.insert(
+        "ws".into(),
+        Datum::List(vec![Value::I64(5).into(), Value::I64(6).into()]),
+    );
+    write(
+        &mut w,
+        "MATCH (n {kala_handle:'rook'}) SET n.weight = $w AT TICK 2",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(weight(&w, "rook", 2), [f(4.0)]);
+    write(
+        &mut w,
+        "MATCH (n {kala_handle:'rook'}) SET n.weight = $ws[1] AT TICK 3",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(weight(&w, "rook", 3), [f(6.0)]);
+
+    // A map-row field, with integers and floats mixed in one numeric field.
+    let rows = typed_rows(vec![
+        vec![("h", Value::Str("rook".into())), ("w", Value::I64(7))],
+        vec![("h", Value::Str("wren".into())), ("w", f(2.5))],
+    ]);
+    write(
+        &mut w,
+        "UNWIND $rows AS row MATCH (n {kala_handle: row.h}) SET n.weight = row.w AT TICK 4",
+        &rows,
+    )
+    .unwrap();
+    assert_eq!(weight(&w, "rook", 4), [f(7.0)]);
+    assert_eq!(weight(&w, "wren", 4), [f(2.5)]);
+
+    // An integer an f64 cannot hold exactly stays an error naming the attribute.
+    let before = w.latest_tx();
+    for n in [(1i64 << 53) + 1, -(1i64 << 53) - 1] {
+        let error = write(
+            &mut w,
+            &format!("MATCH (n {{kala_handle:'rook'}}) SET n.weight = {n} AT TICK 5"),
+            &QueryParams::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("\"weight\""), "{error}");
+    }
+    assert_eq!(w.latest_tx(), before);
+    write(
+        &mut w,
+        &format!(
+            "MATCH (n {{kala_handle:'rook'}}) SET n.weight = {} AT TICK 5",
+            1i64 << 53
+        ),
+        &QueryParams::new(),
+    )
+    .unwrap();
+
+    // Nothing else changes: an undeclared attribute still infers i64, and
+    // an i64 attribute still refuses a float.
+    write(
+        &mut w,
+        "MATCH (n {kala_handle:'rook'}) SET n.size = 1 AT TICK 6",
+        &QueryParams::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        w.attribute("size").unwrap().value_type,
+        kala_core::ValueType::I64
+    );
+    assert!(
+        write(
+            &mut w,
+            "MATCH (n {kala_handle:'rook'}) SET n.age = 1.5 AT TICK 6",
+            &QueryParams::new(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_mixed_numeric_field_fails_at_the_row_holding_the_float_where_an_integer_is_required() {
+    let f = |x: f64| Value::f64(x).unwrap();
+    let s = |text: &str| Value::Str(text.into());
+    let rows = typed_rows(vec![
+        vec![("h", s("rook")), ("n", Value::I64(1))],
+        vec![("h", s("wren")), ("n", f(2.5))],
+    ]);
+    let mut w = weighed();
+    let before = w.latest_tx();
+    let error = write(
+        &mut w,
+        "UNWIND $rows AS row MATCH (m {kala_handle: row.h}) SET m.weight = 1 AT TICK row.n",
+        &rows,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.starts_with("row 1: ") && error.contains("field `n`"),
+        "{error}"
+    );
+    let error = write(
+        &mut w,
+        "UNWIND $rows AS row MATCH (m {kala_handle: row.h}) SET m.age = row.n AT TICK 1",
+        &rows,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.starts_with("row 1: ") && error.contains("\"age\""),
+        "{error}"
+    );
+    assert_eq!(w.latest_tx(), before);
+    // Any other mix in one field is still refused when the table is built.
+    let mut p = QueryParams::new();
+    let mixed = [Value::I64(1), s("two")]
+        .map(|v| BTreeMap::from([("n".to_owned(), Datum::from(v))]))
+        .to_vec();
+    let error = p.insert_rows("rows".into(), mixed).unwrap_err().to_string();
+    assert!(error.contains("mixed types at row 1 key n"), "{error}");
+}
+
+#[test]
+fn datalog_and_cypher_store_the_same_bytes_for_an_integer_on_an_f64_attribute() {
+    let mut by_cypher = weighed();
+    write(
+        &mut by_cypher,
+        "MATCH (n {kala_handle:'rook'}) SET n.weight = 5 AT TICK 9",
+        &QueryParams::new(),
+    )
+    .unwrap();
+    for form in [
+        "[:set :rook :weight 5 :at 9]",
+        "[:set :rook :weight 5.0 :at 9]",
+        "[:assert :rook :weight 5 :at 9]",
+    ] {
+        let mut by_datalog = weighed();
+        kala_datalog::apply::execute(
+            &mut by_datalog,
+            &kala_datalog::parse_write(form).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            by_datalog.entries().collect::<Vec<_>>(),
+            by_cypher.entries().collect::<Vec<_>>(),
+            "{form}"
+        );
+    }
+}
