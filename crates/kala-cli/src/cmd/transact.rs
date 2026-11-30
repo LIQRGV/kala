@@ -605,12 +605,24 @@ fn execute_cypher_then(
     use kala_lang::write::{
         Failure, StatementError, compile_statement, run_statement, stage_statement,
     };
-    let compiled = compile_statement(world, stmt).map_err(|e| user(e.to_string()))?;
-    let params = lang.write_params(world, compiled.parameter_kinds(), given)?;
+    // Compile and bind inside the transaction: `begin` is where this
+    // handle catches up with other processes' commits, and the reading part
+    // runs on that world, so its plan and the parameters' kinds must come
+    // from the same one (as the Datalog path binds after `begin`).
+    let mut binding = None;
     let staged = (|| {
         let mut tx = world.begin();
         tx.set_concurrency(mode);
-        let input = run_statement(tx.base_world(), stmt, compiled, &params, Default::default())?;
+        let view = tx.base_world();
+        let compiled = compile_statement(view, stmt)?;
+        let params = match lang.write_params(view, compiled.parameter_kinds(), given) {
+            Ok(params) => params,
+            Err(error) => {
+                binding = Some(error);
+                return Err(StatementError::Invalid(String::new()));
+            }
+        };
+        let input = run_statement(view, stmt, compiled, &params, Default::default())?;
         let staged = stage_statement(&mut tx, stmt, input, &params)?;
         staged_hook();
         let result = tx.commit().map_err(|error| {
@@ -628,6 +640,9 @@ fn execute_cypher_then(
         })?;
         Ok((staged, result))
     })();
+    if let Some(error) = binding {
+        return Err(error);
+    }
     let (mut staged, result) = match staged {
         Ok(ok) => ok,
         Err(
@@ -1084,6 +1099,38 @@ mod tests {
             let report = again.unwrap_or_else(|e| panic!("{mine}: {e:?}"));
             assert!(report.latest_tick_moved.is_none(), "{mine}");
         }
+    }
+
+    /// A Cypher statement is compiled and its `--param` values are bound on
+    /// the world its transaction reads, which includes what another process
+    /// committed since this handle last looked.
+    #[test]
+    fn a_cypher_statement_is_compiled_and_bound_on_its_transactions_world() {
+        let lang = super::super::language::front_end("cypher").unwrap();
+        let (_dir, _path, mut a, mut b) = pair();
+        // `b` has not seen this: a new ref attribute, held by Greg.
+        execute(
+            &mut a,
+            &parse_write("[[:attribute :mentor :ref] [:assert :greg :mentor :varrow :at 610]]")
+                .unwrap(),
+            None,
+            Concurrency::Optimistic,
+        )
+        .ok()
+        .unwrap();
+        let kala_lang::Statement::CypherWrite(stmt) = kala_lang::classify(
+            &kala_lang::Cypher,
+            "MATCH (n {mentor: $p}) SET n.tag = 'found' AT TICK 700",
+            &kala_lang::refuse_nothing,
+        )
+        .unwrap() else {
+            panic!("expected a write statement");
+        };
+        let given = [("p".to_owned(), "varrow".to_owned())];
+        let report = execute_cypher(&mut b, &stmt, Concurrency::Optimistic, lang, &given)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        // `$p` is a handle for the ref attribute the reading part compares.
+        assert_eq!(report.changed, 1);
     }
 
     /// A Cypher statement with `--param` values conflicts like its literal
