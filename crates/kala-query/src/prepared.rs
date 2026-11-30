@@ -21,6 +21,8 @@ pub enum ParamKind {
     Value(ValueType),
     /// A tick (`:at ?t`, `(at ?t ..)`): an `i64`.
     Tick,
+    /// A trailing write tick: an `i64` or NULL for the default tick.
+    NullableTick,
     /// A canon (`:canon ?c`): a non-negative `i64`.
     Canon,
 }

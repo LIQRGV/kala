@@ -52,7 +52,7 @@ impl Language {
         self.0
             .parameter_policy()
             .bind_write_text(world, kinds, given)
-            .map_err(|e| self.bind_error(e, given))
+            .map_err(|e| self.bind_error(e, kinds, given))
     }
     /// Parses the `--param` texts by the kinds the prepared query declares:
     /// each a scalar of its inferred kind, or (where the language's
@@ -66,36 +66,64 @@ impl Language {
         self.0
             .parameter_policy()
             .bind_text(world, kinds, given)
-            .map_err(|e| self.bind_error(e, given))
+            .map_err(|e| self.bind_error(e, kinds, given))
     }
     /// A binding error as the author reads it. The shared seam names the
     /// parameter and the kind its position takes, never the value (over
     /// Bolt it may be a secret). Here the author typed the value, so a
     /// refused scalar text is quoted back, as the slice-5 arguments of that
     /// kind are.
-    fn bind_error(&self, error: BindError, given: &[(String, String)]) -> CliError {
+    fn bind_error(
+        &self,
+        error: BindError,
+        kinds: &[(String, ParamKind)],
+        given: &[(String, String)],
+    ) -> CliError {
         use kala_core::ValueType;
         let policy = self.0.parameter_policy();
-        let BindError::Type { name, kind } = &error else {
+        let BindError::Type { name, kind, field } = &error else {
             return CliError::User(error.to_string());
         };
-        let bare = |n: &str| n.trim_start_matches(['?', '$']).to_owned();
+        let bare_name = name.trim_start_matches(['?', '$']);
         let text = given
             .iter()
-            .find(|(n, _)| bare(n) == bare(name))
-            .map(|(_, text)| text)
-            // A list or a quoted JSON text is not one scalar to quote back.
-            .filter(|text| !policy.text_is_json(kind, text));
+            .find(|(n, _)| n.trim_start_matches(['?', '$']) == bare_name)
+            .map(|(_, text)| text);
         let Some(text) = text else {
             return CliError::User(error.to_string());
         };
         let name = escape::value(name);
+        if let Some(field) = field {
+            if matches!(kind, ParamKind::Entity | ParamKind::Value(ValueType::Ref))
+                && let Ok(table) = serde_json::from_str::<serde_json::Value>(text)
+                && let Some(value) = table
+                    .get(field.row)
+                    .and_then(|row| row.get(&field.key))
+                    .and_then(serde_json::Value::as_str)
+            {
+                let value = escape::value(value);
+                let key = escape::value(&field.key);
+                return CliError::User(format!(
+                    "unknown entity `{value}`: not a handle or an ID of this world (parameter `{name}`, row {}, field `{key}`)",
+                    field.row,
+                ));
+            }
+            return CliError::User(error.to_string());
+        }
+        // A list or a quoted JSON text is not one scalar to quote back.
+        let parameter_kind = kinds
+            .iter()
+            .find(|(n, _)| n == bare_name)
+            .map_or(kind, |(_, kind)| kind);
+        if policy.text_is_json(parameter_kind, text) {
+            return CliError::User(error.to_string());
+        }
         let text = escape::value(text);
         CliError::User(match kind {
             ParamKind::Entity | ParamKind::Value(ValueType::Ref) => format!(
                 "unknown entity `{text}`: not a handle or an ID of this world (parameter `{name}`)"
             ),
-            ParamKind::Tick | ParamKind::Canon => format!(
+            ParamKind::Tick | ParamKind::NullableTick | ParamKind::Canon => format!(
                 "`{text}` is not {} for parameter `{name}`",
                 kala_lang::params::expected(kind)
             ),

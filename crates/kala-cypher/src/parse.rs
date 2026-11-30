@@ -20,7 +20,20 @@ pub(crate) fn parse(text: &str) -> Result<Statement, CypherError> {
     let mut statement = p.query()?;
     // Which `variable.key` is a row field is known only after the whole
     // statement is read (a later use can disqualify the parameter).
-    row_params::resolve(&mut statement).map_err(|property| {
+    let indexed_property = row_params::resolve(&mut statement);
+    if let Some(offset) = p.write_tick_at
+        && let Statement::Write(write) = &statement
+        && let Some(tick) = &write.tick
+        && !writes::valid_write_tick(tick, &write.read.clauses)
+    {
+        return Err(CypherError::new(
+            text,
+            offset,
+            ErrorKind::Syntax,
+            writes::WRITE_TICK_RULE,
+        ));
+    }
+    indexed_property.map_err(|property| {
         let offset = p
             .property_indexes
             .iter()
@@ -33,24 +46,6 @@ pub(crate) fn parse(text: &str) -> Result<Statement, CypherError> {
             "[ is not supported yet on a graph property (its values are an unordered set); index a list parameter, a list variable or a row field",
         )
     })?;
-    // A `variable.key` in a write tick was admitted as a row field. If it
-    // is still a property now, the variable holds something else (entities
-    // of a list, a value a WITH renamed) and the tick would be read from
-    // the graph.
-    if let Statement::Write(write) = &statement
-        && let Some(tick) = &write.tick
-    {
-        let mut properties = Vec::new();
-        tick.attributes(&mut properties);
-        if !properties.is_empty() {
-            return Err(CypherError::new(
-                text,
-                p.write_tick_at.unwrap_or(0),
-                ErrorKind::Syntax,
-                writes::WRITE_TICK_RULE,
-            ));
-        }
-    }
     Ok(statement)
 }
 struct Parser<'a> {
@@ -199,7 +194,24 @@ impl Parser<'_> {
             return Err(self.unsupported("MATCH, OPTIONAL MATCH, WITH, UNWIND or a procedure"));
         }
         let mut q = if self.kw("RETURN") {
-            self.projection(false)?
+            let offset = self.token().start;
+            let q = self.projection(false)?;
+            if q.include_all {
+                let message = if q.items.iter().any(|i| has_aggregate(&i.expr))
+                    && row_params::has_visible_row(&mut clauses)
+                {
+                    kala_query::MAP_ROW_ACCESS_RULE
+                } else {
+                    "variable-length relationships and RETURN * are not supported yet"
+                };
+                return Err(CypherError::new(
+                    self.text,
+                    offset,
+                    ErrorKind::Syntax,
+                    message,
+                ));
+            }
+            q
         } else if let Some(Clause::Source(source)) = clauses.last() {
             Query {
                 include_all: false,
@@ -335,7 +347,7 @@ impl Parser<'_> {
     }
     fn projection(&mut self, with: bool) -> Result<Query, CypherError> {
         let distinct = self.kw("DISTINCT");
-        let include_all = with && self.sym("*");
+        let include_all = self.sym("*");
         let items = if include_all {
             if self.sym(",") {
                 self.return_items(with)?

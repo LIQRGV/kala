@@ -355,9 +355,12 @@ escaped with `kala_core::must_escape` rules.
 
 RUN parameters use the front-end's inferred kinds: integers for ticks/i64,
 floats for f64, booleans, strings for strings, handles or readable IDs for
-entities, and a nonnegative integer or `tx#N`/`N` string for canon. No numeric
-coercion; NaN, byte arrays and other mismatched types are TypeError. Cypher
-value parameters also accept NULL and lists. A direct UNWIND source accepts a list of row maps. Read ticks and canon retain their scalar kinds. Undeclared params are
+entities, and a nonnegative integer or `tx#N`/`N` string for canon. Integers from
+−2⁵³ through 2⁵³ can supply an f64. NaN, byte arrays and other mismatched types
+are TypeError. Cypher value parameters also accept NULL and lists. A direct
+UNWIND source accepts a list of row maps. A bare trailing Cypher write tick
+accepts NULL for the statement default. Read ticks and canon retain their
+scalar kinds. Undeclared params are
 ignored. Fields omit the variable's `?`; aggregate names retain their text.
 
 ## Errors and limits

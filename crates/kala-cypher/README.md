@@ -235,7 +235,10 @@ yields NULL. A field holds a scalar, NULL or a list of scalars. Its type must
 agree across rows that supply a non-NULL value. Keys are data, including
 keys that happen to share a graph property's name. Maps must arrive through
 a direct parameter UNWIND. Returning, comparing or storing the row itself,
-nesting maps and `SET n += row` are errors. `UNWIND … CREATE` requires both
+nesting maps and `SET n += row` are errors. With a map-row variable in
+scope, `WITH DISTINCT *` and wildcard projections with aggregates are
+refused. To group by a field, project it explicitly, as in
+`WITH row.name AS name, count(*) AS count`. `UNWIND … CREATE` requires both
 `read` and `write` over Bolt.
 
 A row table is limited to 10,000 rows and to 16 MiB of memory once bound:
@@ -317,23 +320,28 @@ relationships and omit a nodes-deleted counter.
 
 A read-side `AT TICK` takes one integer literal or parameter. After the
 write clauses, `AT TICK` takes one of: an integer literal, a parameter, a
-variable bound by `UNWIND` or `WITH`, a row field (`row.tick`), an indexed
+variable bound by `UNWIND` over a parameter or literal list, a `WITH` alias
+of an allowed tick expression, a row field (`row.tick`), an indexed
 list parameter (`$ticks[i]`), or NULL. Anything else (an aggregate, a
 function call, a graph property such as `n.age`) is a syntax error at the
 tick. `row.tick` must really be a row field: if the UNWIND variable is also
 used whole (so it holds values or entities, not map rows) or was renamed by
-a WITH, `variable.key` would be a graph property and gets the same error. Each integer selects that row's write tick.
-NULL uses the read-side tick if supplied, then the transaction default,
-then the transaction's starting latest tick. A trailing integer literal or
-scalar tick parameter also supplies the MATCH tick when MATCH has none.
+a WITH, `variable.key` would be a graph property and gets the same error.
+Each integer selects that row's write tick. NULL behaves like an omitted
+write tick. The reading pipeline's explicit tick takes precedence, then
+the last explicit MATCH tick, the transaction default, and the
+transaction's starting latest tick. A trailing integer literal or scalar
+tick parameter also supplies the MATCH tick when MATCH has none.
 
 Bolt's write summary reports `kala.tick_min`, `kala.tick_max` and
 `kala.tick_count` for the reported operations. Each operation counts once,
 including a no-op. A same-tick conflict names the subject, the attribute,
 the tick and what holds it: the occupying entry with its `[:correct …]`
-form, or the earlier staged operation. In a map-row write or a write with a
-per-row tick the same message starts with the row it happened on, as do a
-non-integer row tick and a refused row value. `row 3: …` is the zero-based
+form, or the earlier staged operation. Bolt omits supplied values from
+parameterized row conflict diagnostics. A staging error in a statement
+with a reading part starts with the row it happened on, as does a
+non-integer per-row tick. A bare tick parameter of the wrong type is
+refused during binding and names the parameter. `row 3: …` is the zero-based
 element of the statement's UNWIND source: the fourth map of `$rows`, even
 when a MATCH after the UNWIND dropped earlier rows, or the fourth element of
 a list when the UNWIND is the whole reading part. When the row cannot be

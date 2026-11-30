@@ -585,3 +585,185 @@ fn a_write_tick_cannot_read_a_property_of_an_unwound_entity() {
     )
     .unwrap();
 }
+
+#[test]
+fn omitted_and_null_write_ticks_use_the_last_match_tick() {
+    let mut ticks = Vec::new();
+    for read_tick in ["9", "$read_tick"] {
+        for write_tick in ["", " AT TICK NULL", " AT TICK row.t"] {
+            let mut world = World::in_memory(Schema::new().node_type("NPC")).unwrap();
+            world.create_entity("NPC", Some("rook")).unwrap();
+            world.create_entity("NPC", Some("wren")).unwrap();
+            let mut params = typed_rows(vec![vec![]]);
+            if read_tick.starts_with('$') {
+                params.insert("read_tick".into(), Value::I64(9).into());
+            }
+            let text = format!(
+                "UNWIND $rows AS row MATCH (a {{kala_handle:'rook'}}) AT TICK 5 MATCH (b {{kala_handle:'wren'}}) AT TICK {read_tick} SET a.score = 1{write_tick}"
+            );
+            let report = write(&mut world, &text, &params).unwrap();
+            assert_eq!(report.changed, 1, "{text}");
+            ticks.push(report.ops.last().unwrap().tick);
+            let rook = world.entity_by_handle("rook").unwrap();
+            assert_eq!(
+                world.history(rook, "score").unwrap()[0].tick,
+                *ticks.last().unwrap()
+            );
+        }
+    }
+    assert_eq!(
+        ticks,
+        [Tick(9); 6],
+        "omitted, NULL and missing field for literal then parameter read tick"
+    );
+}
+
+#[test]
+fn every_staging_error_for_a_read_row_keeps_its_message_and_origin() {
+    let s = |text: &str| Value::Str(text.into());
+    let long = "x".repeat(300);
+    let mut missing_prefixes = Vec::new();
+    for (text, params, row, reason) in [
+        (
+            "UNWIND $rows AS row MERGE (n:NPC {kala_handle: row.h})",
+            typed_rows(vec![vec![("h", s("wren"))], vec![]]),
+            "row 1: ",
+            "kala_handle requires a string",
+        ),
+        (
+            "UNWIND $rows AS row MATCH (n {kala_handle: row.h}) SET n.flag = row.v",
+            typed_rows(vec![
+                vec![("h", s("missing")), ("v", s("bad"))],
+                vec![("h", s("rook")), ("v", s("bad"))],
+            ]),
+            "row 1: ",
+            "op 1 (:set): attribute \"flag\" holds Bool values, got a Str value",
+        ),
+        (
+            "UNWIND $rows AS row WITH row.h AS h, row.v AS v MATCH (n {kala_handle:h}) SET n.name = v",
+            typed_rows(vec![
+                vec![("h", s("rook")), ("v", s("Rook"))],
+                vec![("h", s("finch")), ("v", s(&long))],
+            ]),
+            "result row 1: ",
+            "op 2 (:set): invalid value: string of 300 bytes exceeds the 256-byte limit for indexed attributes",
+        ),
+    ] {
+        let mut world = World::in_memory(Schema::new().node_type("NPC")).unwrap();
+        let setup = kala_datalog::parse_write(
+            "[[:create :NPC :rook] [:create :NPC :finch] [:attribute :flag :bool] [:attribute :name :string]]",
+        )
+        .unwrap();
+        kala_datalog::apply::execute(&mut world, &setup, None).unwrap();
+        let before = world.latest_tx();
+        let error = write(&mut world, text, &params).unwrap_err().to_string();
+        assert!(error.contains(reason), "{text}: {error}");
+        assert_eq!(world.latest_tx(), before, "{text}");
+        if error != format!("{row}{reason}") {
+            missing_prefixes.push((row, error));
+        }
+    }
+    assert!(missing_prefixes.is_empty(), "{missing_prefixes:?}");
+}
+
+#[test]
+fn map_rows_cannot_group_by_star_but_can_group_by_a_field() {
+    let world = World::in_memory(Schema::new()).unwrap();
+    let params = typed_rows(vec![vec![("a", Value::I64(1))]; 2]);
+    let run = |text| {
+        let prepared = kala_cypher::prepare(&world, text).map_err(|err| err.to_string())?;
+        kala_query::run_with(&world, &prepared.plan, &params, RunOptions::default())
+            .map(|(result, _)| result.rows)
+            .map_err(|err| err.to_string())
+    };
+    let rows = run("UNWIND $rows AS row WITH row.a AS a, count(*) AS c RETURN a, c").unwrap();
+    assert_eq!(rows, [vec![Value::I64(1), Value::I64(2)]]);
+    let distinct = run("UNWIND $rows AS row WITH DISTINCT * RETURN row.a").unwrap_err();
+    assert_eq!(
+        run("UNWIND $rows AS row WITH *, count(*) AS c RETURN row.a, c"),
+        Err(distinct.clone())
+    );
+    let error = run("UNWIND $rows AS row RETURN *, count(*) AS c").unwrap_err();
+    assert!(
+        error.contains(distinct.strip_prefix("type mismatch: ").unwrap()),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_bare_trailing_tick_type_error_names_the_parameter_but_allows_null() {
+    let mut world = World::in_memory(Schema::new().node_type("NPC")).unwrap();
+    world.create_entity("NPC", Some("rook")).unwrap();
+    let text = "MATCH (n {kala_handle:'rook'}) SET n.flag = true AT TICK $t";
+    let mut params = QueryParams::new();
+    params.insert("t".into(), Value::Str("soon".into()).into());
+    let error = write(&mut world, text, &params).unwrap_err().to_string();
+    assert!(error.contains("parameter $t"), "{error}");
+    params.insert("t".into(), Datum::Null);
+    assert_eq!(write(&mut world, text, &params).unwrap().changed, 1);
+}
+
+#[test]
+fn a_write_tick_alias_must_come_from_an_allowed_tick_expression() {
+    let mut world = World::in_memory(Schema::new().node_type("NPC")).unwrap();
+    let mut params = typed_rows(vec![vec![("tick", Value::I64(i64::MAX))]]);
+    params.insert(
+        "ticks".into(),
+        Datum::List(vec![Value::I64(i64::MIN).into()]),
+    );
+    params.insert("t".into(), Value::I64(0).into());
+    for (text, tick) in [
+        (
+            "UNWIND $ticks AS t CREATE (:NPC {flag:true}) AT TICK t",
+            i64::MIN,
+        ),
+        (
+            "UNWIND $rows AS row WITH row.tick AS t WITH t AS u CREATE (:NPC {flag:true}) AT TICK u",
+            i64::MAX,
+        ),
+        (
+            "UNWIND [-1] AS i WITH *, $ticks[0] AS t CREATE (:NPC {flag:true}) AT TICK t",
+            i64::MIN,
+        ),
+        ("WITH $t AS t CREATE (:NPC {flag:true}) AT TICK t", 0),
+        ("WITH -1 AS t CREATE (:NPC {flag:true}) AT TICK t", -1),
+    ] {
+        let report = write(&mut world, text, &params).unwrap();
+        assert_eq!(report.ops.last().unwrap().tick, Tick(tick), "{text}");
+    }
+
+    let mut accepted = Vec::new();
+    for text in [
+        "MATCH (n:NPC) WITH n, n.score AS t SET n.flag = true AT TICK t",
+        "MATCH (n:NPC) WITH n, n.score AS t WITH n, t AS u SET n.flag = true AT TICK u",
+        "MATCH (n:NPC) WITH n, count(*) AS t SET n.flag = true AT TICK t",
+        "MATCH (n:NPC) WITH n, size(n.name) AS t SET n.flag = true AT TICK t",
+        "MATCH (n:NPC) UNWIND [n.score] AS t SET n.flag = true AT TICK t",
+        "MATCH (n:NPC) WITH n, n.score AS t SET n.flag = true AT TICK $ticks[t]",
+        "UNWIND $ids AS p MATCH (n:NPC {located_in: p}) WITH n, p.age AS t SET n.flag = true AT TICK t",
+    ] {
+        match kala_cypher::parse_statement(text) {
+            Ok(_) => accepted.push(text),
+            Err(error) => {
+                assert_eq!(
+                    error.kind,
+                    kala_cypher::ErrorKind::Syntax,
+                    "{text}: {error}"
+                );
+                assert!(
+                    error.message.contains("AT TICK on a write takes"),
+                    "{text}: {error}"
+                );
+                assert_eq!(
+                    error.offset,
+                    text.rfind("AT TICK ").unwrap() + 8,
+                    "{text}: {error}"
+                );
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted graph-derived ticks: {accepted:?}"
+    );
+}

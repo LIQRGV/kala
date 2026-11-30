@@ -1070,6 +1070,38 @@ fn bulk_params_duplicate_handle_is_refused_without_echoing_the_supplied_value() 
 }
 
 #[test]
+fn bulk_params_row_conflict_keeps_the_row_and_omits_parameter_values() {
+    let server = writable_server();
+    let mut c = Client::ready(&server);
+    let before = world(&server).latest_tx();
+    let handle = "private_row_handle";
+    let names = ["private_row_first", "private_row_second"];
+    let tick = -1_049_381;
+    let rows = names.map(|name| {
+        map(&[
+            ("handle", string(handle)),
+            ("name", string(name)),
+            ("tick", Value::Integer(tick)),
+        ])
+    });
+    let (code, message) = failure(
+        &mut c,
+        "UNWIND $rows AS row MERGE (n:NPC {kala_handle: row.handle}) SET n.name = row.name AT TICK row.tick",
+        supplied_rows(rows.to_vec()),
+        map(&[]),
+    );
+    assert_eq!(code, "Neo.ClientError.Schema.ConstraintValidationFailed");
+    assert!(
+        message.contains("row 1: ") && message.contains("same-tick conflict"),
+        "{message}"
+    );
+    for value in [handle, names[0], names[1], &tick.to_string()] {
+        assert!(!message.contains(value), "{message}");
+    }
+    assert_eq!(world(&server).latest_tx(), before);
+}
+
+#[test]
 fn bulk_params_blind_write_reports_schema_type_failures_like_literal_writes() {
     let server = socket_server(true, false);
     let mut c = login(&server, "writer");
@@ -1155,6 +1187,59 @@ fn bulk_params_binding_error_names_the_parameter_and_kind_never_the_value() {
         );
         assert!(!message.contains("client_only_marker"), "{text}: {message}");
     }
+
+    let query = "UNWIND $rows AS row MATCH (n {located_in: row.place}) RETURN n";
+    let (_, message) = failure(
+        &mut c,
+        query,
+        supplied_rows(vec![
+            map(&[]),
+            map(&[("place", string("client_only_marker"))]),
+        ]),
+        map(&[]),
+    );
+    assert!(
+        message.contains("`$rows`") && message.contains("row 1, field `place`"),
+        "{message}"
+    );
+    assert!(!message.contains("client_only_marker"), "{message}");
+
+    let (_, message) = failure(
+        &mut c,
+        query,
+        supplied_rows(vec![map(&[("client_only_key", Value::Float(f64::NAN))])]),
+        map(&[]),
+    );
+    assert!(message.contains("`$rows`"), "{message}");
+    assert!(!message.contains("client_only_key"), "{message}");
+}
+
+#[test]
+fn bulk_params_trailing_tick_refuses_a_string_without_echoing_it() {
+    let server = writable_server();
+    let mut c = Client::ready(&server);
+    let original = world(&server);
+    let before = original.latest_tx();
+    let default = original.latest_tick();
+    let read_tick = "MATCH (a {kala_handle:'greg'}) AT TICK $t SET a.score = 1";
+    let write_tick = "MATCH (a {kala_handle:'greg'}) SET a.score = 1 AT TICK $t";
+    let value = "5";
+    let read = failure(&mut c, read_tick, map(&[("t", string(value))]), map(&[]));
+    let write = failure(&mut c, write_tick, map(&[("t", string(value))]), map(&[]));
+    assert_eq!(read.0, "Neo.ClientError.Statement.TypeError", "{read:?}");
+    assert!(
+        read.1.contains("`$t`") && read.1.contains("a tick"),
+        "{read:?}"
+    );
+    assert_eq!(write, read);
+    assert!(!write.1.contains(value), "{write:?}");
+    assert_eq!(world(&server).latest_tx(), before);
+
+    c.run(write_tick, map(&[("t", Value::Null)]), map(&[]));
+    c.pull(-1);
+    let committed = world(&server);
+    let greg = committed.entity_by_handle("greg").unwrap();
+    assert_eq!(committed.history(greg, "score").unwrap()[0].tick, default);
 }
 
 #[test]

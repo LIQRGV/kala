@@ -330,7 +330,7 @@ fn a_row_field_compared_with_a_ref_attribute_names_an_entity_like_a_scalar_param
             ],
         );
         assert!(
-            unknown.contains("wrong type for query parameter `$rows`: expected an entity"),
+            unknown.contains("unknown entity `nowhere`"),
             "{query}: {unknown}"
         );
     }
@@ -386,6 +386,55 @@ fn a_row_field_compared_with_a_ref_attribute_names_an_entity_like_a_scalar_param
         both.contains("row field") && both.contains("entity") && both.contains("x"),
         "{both}"
     );
+}
+
+#[test]
+fn bulk_params_refused_row_entity_quotes_only_the_field_value() {
+    let fx = common::varrow();
+    let input = fx.dir.path().join("by-place.cypher");
+    fs::write(
+        &input,
+        "UNWIND $rows AS row MATCH (c {located_in: row.place}) SET c.census = 1 AT TICK row.t",
+    )
+    .unwrap();
+    for param in [
+        r#"rows= [{"place":"nowhere","t":-260}]"#,
+        r#"rows=[{"place":"nowhere","t":-260}]"#,
+    ] {
+        let output = transact(&fx.path, &input, &["--param", param]);
+        assert_eq!(code(&output), 1);
+        let error = stderr(&output);
+        assert!(
+            error.contains("unknown entity `nowhere`")
+                && error.contains("parameter `$rows`")
+                && error.contains("row 0")
+                && error.contains("field `place`"),
+            "{error}"
+        );
+        assert!(!error.contains("-260"), "{error}");
+    }
+}
+
+#[test]
+fn bulk_params_trailing_tick_error_matches_the_read_tick_error() {
+    let fx = common::varrow();
+    let input = fx.dir.path().join("tick.cypher");
+    let error = |query: &str| {
+        fs::write(&input, query).unwrap();
+        let output = transact(&fx.path, &input, &["--param", "t=abc"]);
+        assert_eq!(code(&output), 1);
+        stderr(&output)
+    };
+    let read = error("MATCH (a {kala_handle:'greg'}) AT TICK $t SET a.score = 1");
+    let write = error("MATCH (a {kala_handle:'greg'}) SET a.score = 1 AT TICK $t");
+    assert!(
+        read.contains("`abc` is not a tick (a signed 64-bit integer) for parameter `$t`"),
+        "{read}"
+    );
+    assert_eq!(write, read);
+
+    let output = transact(&fx.path, &input, &["--param", "t=null"]);
+    assert_eq!(code(&output), 0, "{}", stderr(&output));
 }
 
 #[test]

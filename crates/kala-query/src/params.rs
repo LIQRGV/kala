@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 
 /// Maximum number of map rows a parameter can supply.
 pub const MAX_MAP_ROWS: usize = 10_000;
+/// Rejection of a map row used as an ordinary expression value.
+pub const MAP_ROW_ACCESS_RULE: &str =
+    "map rows are only allowed as a direct UNWIND source and must be accessed through row.key";
 /// Byte budget shared by write parameter expansion and transaction staging.
 pub const MAX_STAGED_BYTES: usize = 16 * 1024 * 1024;
 /// One client-supplied row. Keys belong to the parameter, not the schema.

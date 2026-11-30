@@ -33,7 +33,8 @@ pub use rows::{
 
 mod params;
 pub use params::{
-    MAX_MAP_ROWS, MAX_STAGED_BYTES, ParameterInput, ParameterRow, ParameterValue, QueryParams,
+    MAP_ROW_ACCESS_RULE, MAX_MAP_ROWS, MAX_STAGED_BYTES, ParameterInput, ParameterRow,
+    ParameterValue, QueryParams,
 };
 
 mod sources;

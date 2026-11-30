@@ -150,7 +150,7 @@ pub struct WriteStatement {
     pub(crate) writes: Vec<Update>,
     pub(crate) tick: Option<Expr<String>>,
     /// An authored read tick also supplies the fallback of a NULL write tick.
-    pub(crate) has_read_tick: bool,
+    pub(crate) read_tick: Option<Term>,
     pub(crate) returns: Vec<Item>,
     pub(crate) params: Vec<String>,
 }

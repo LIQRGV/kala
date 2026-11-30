@@ -10,7 +10,8 @@ use kala_core::{
     },
 };
 use kala_query::{
-    Datum, Expr, ParameterInput, ParameterValue, Prepared, QueryError, ResultSet, RunOptions,
+    Datum, Expr, ParamKind, ParameterInput, ParameterValue, Prepared, QueryError, ResultSet,
+    RunOptions, Term,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -41,11 +42,14 @@ pub enum WriteError {
     RowConflict {
         row: RowRef,
         cause: Box<native::WriteError>,
+        parameterized: bool,
     },
-    /// A store diagnostic whose original text would include a row value.
+    /// An error while staging a row of the reading pipeline.
     RowData {
         row: RowRef,
         cause: Box<WriteError>,
+        parameterized: bool,
+        map_rows: bool,
     },
 }
 impl fmt::Display for WriteError {
@@ -69,11 +73,20 @@ impl fmt::Display for WriteError {
             ),
             Self::Stage(e) => e.fmt(f),
             Self::Invalid(s) => f.write_str(s),
-            Self::RowData { row, cause } => {
-                write!(f, "{row}: {}", cause.data_rule().unwrap_or("write refused"))
+            Self::RowData {
+                row,
+                cause,
+                map_rows,
+                ..
+            } => {
+                if *map_rows && let Some(rule) = cause.data_rule() {
+                    write!(f, "{row}: {rule}")
+                } else {
+                    write!(f, "{row}: {cause}")
+                }
             }
             Self::RowTick { row } => write!(f, "{row}: write tick requires an integer or NULL"),
-            Self::RowConflict { row, cause } => write!(f, "{row}: {cause}"),
+            Self::RowConflict { row, cause, .. } => write!(f, "{row}: {cause}"),
         }
     }
 }
@@ -147,8 +160,8 @@ impl RowOrigin {
 }
 
 impl WriteError {
-    /// Descriptions of rules that normally quote the offending stored data.
-    fn data_rule(&self) -> Option<&'static str> {
+    /// Value-free wording for rules that normally quote offending data.
+    pub fn data_rule(&self) -> Option<&'static str> {
         use kala_core::Error;
         let store = match self {
             Self::Stage(native::WriteError {
@@ -264,9 +277,9 @@ pub struct CompiledWrite {
 }
 
 impl CompiledWrite {
-    /// Every parameter of the statement, in lexical order, with the kind the
-    /// reading part's compilation computed for it. A parameter used only as
-    /// a write value is a scalar (or NULL / a list); a write tick is a tick.
+    /// Every parameter in order of first appearance. The reading pipeline
+    /// determines its kind, except a write-only value is a scalar (or NULL
+    /// or a list) and a bare trailing write tick is an integer or NULL.
     pub fn parameter_kinds(&self) -> &[(String, kala_query::ParamKind)] {
         &self.kinds
     }
@@ -335,15 +348,35 @@ pub fn compile(world: &World, stmt: &WriteStatement) -> Result<CompiledWrite> {
         .params
         .iter()
         .map(|name| {
-            let kind = prepared
+            let inferred = prepared
                 .params
                 .iter()
                 .find(|(n, _)| n == name)
                 .map(|(_, kind)| kind.clone())
-                .unwrap_or(kala_query::ParamKind::Scalar);
-            (name.clone(), kind)
+                .unwrap_or(ParamKind::Scalar);
+            let kind = if matches!(&stmt.read_tick, Some(Term::Param(p)) if p == name) {
+                ParamKind::Tick
+            } else if matches!(&stmt.tick, Some(Expr::Param(p)) if p == name) {
+                match inferred {
+                    ParamKind::Tick => ParamKind::Tick,
+                    ParamKind::Scalar | ParamKind::Value(kala_core::ValueType::I64) => {
+                        ParamKind::NullableTick
+                    }
+                    _ => {
+                        return Err(WriteError::Syntax(CypherError::new(
+                            "",
+                            0,
+                            crate::ErrorKind::Type,
+                            "incompatible parameter uses",
+                        )));
+                    }
+                }
+            } else {
+                inferred
+            };
+            Ok((name.clone(), kind))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     Ok(CompiledWrite {
         prepared,
         property_columns: props,
@@ -419,9 +452,7 @@ pub fn run<'a>(
     for (name, kind) in compiled.parameter_kinds() {
         if let Some(ParameterValue::Rows(rows)) = params.binding(name) {
             if !matches!(kind, kala_query::ParamKind::Unwind(_)) {
-                return Err(invalid(
-                    "map rows are only allowed as a direct UNWIND source and must be accessed through row.key",
-                ));
+                return Err(invalid(kala_query::MAP_ROW_ACCESS_RULE));
             }
             if rows.len() > MAX_WRITE_ROWS {
                 return Err(row_limit());
@@ -436,25 +467,28 @@ pub fn run<'a>(
     // A trailing scalar tick historically supplied the read snapshot too.
     // NULL leaves that snapshot at its default. A row expression can only
     // affect writes because its inputs do not exist until after the read.
-    if !stmt.has_read_tick
-        && let Some(Expr::Param(name)) = &stmt.tick
-    {
+    if let Some(Expr::Param(name)) = &stmt.tick {
         match params.binding(name) {
             Some(
                 ParameterValue::Scalar(Value::I64(t))
                 | ParameterValue::Datum(Datum::Value(Value::I64(t))),
             ) => {
-                prepared.plan.default_tick = kala_query::TickSource::Const(Tick(*t));
+                if stmt.read_tick.is_none() {
+                    prepared.plan.default_tick = kala_query::TickSource::Const(Tick(*t));
+                }
             }
             Some(ParameterValue::Datum(Datum::Null)) => {}
-            // One tick for the whole statement: every row is its first.
-            _ => {
-                return Err(WriteError::RowTick {
-                    row: RowRef::Input(0),
-                });
-            }
+            _ => return Err(tick_parameter_type(name).into()),
         }
     }
+    let read_tick = match &stmt.read_tick {
+        Some(Term::Const(Value::I64(t))) => Some(Tick(*t)),
+        Some(Term::Param(name)) => match params.get(name) {
+            Some(Value::I64(t)) => Some(Tick(*t)),
+            _ => return Err(tick_parameter_type(name).into()),
+        },
+        _ => None,
+    };
     // The 10,000-row limit is on the rows that reach the write clauses: the
     // run is refused before it builds a larger answer. Intermediate
     // operators keep the caller's own row limit, so a selective MATCH over
@@ -495,7 +529,7 @@ pub fn run<'a>(
         for (i, row) in result.rows.iter_mut().enumerate() {
             row_ticks.push(match row.pop() {
                 Some(Datum::Value(Value::I64(t))) => Some(Tick(t)),
-                Some(Datum::Null) => stmt.has_read_tick.then_some(result.tick),
+                Some(Datum::Null) => read_tick,
                 _ => {
                     let row = origin.row(i, |var| {
                         let column = columns.iter().position(|c| c.0 == var)?;
@@ -520,6 +554,13 @@ pub fn run<'a>(
         bytes,
         steps: usage.steps,
     })
+}
+
+fn tick_parameter_type(name: &str) -> QueryError {
+    QueryError::ParamType {
+        name: name.to_owned(),
+        expected: "a tick (a signed 64-bit integer)".into(),
+    }
 }
 
 fn row_limit() -> WriteError {
@@ -737,12 +778,10 @@ fn apply(
     let width = input.property_columns.len();
     let each = |writer: &mut Writer<'_, '_>| -> Result<()> {
         for (i, mut data) in input.result.rows.into_iter().enumerate() {
-            current_row = RowRef::Result(i);
             let at = input.row_ticks.get(i).copied().flatten();
             writer.tick = writer.tx.report_tick(at);
             writer.stager.set_row_tick(writer.tx, at);
             writer.snapshot = data.split_off(data.len() - width);
-            writer.step()?;
             let mut row: Row = input
                 .result
                 .columns
@@ -751,6 +790,7 @@ fn apply(
                 .zip(data)
                 .collect();
             current_row = origin.row(i, |var| row.get(var));
+            writer.step()?;
             for clause in &stmt.writes {
                 writer.step()?;
                 match clause {
@@ -847,33 +887,38 @@ fn apply(
         Ok(())
     };
     if let Err(error) = each(&mut writer) {
-        let has_rows = stmt
-            .params
-            .iter()
-            .any(|p| matches!(params.binding(p), Some(ParameterValue::Rows(_))));
+        let has_reading_part = stmt.has_reading_part();
+        let parameterized = !stmt.params.is_empty();
         let per_row_tick = stmt
             .tick
             .as_ref()
             .is_some_and(|e| !matches!(e, Expr::Value(_) | Expr::Param(_) | Expr::Null));
         let error = match error {
             WriteError::Stage(cause)
-                if (has_rows || per_row_tick)
+                if (has_reading_part || per_row_tick)
                     && matches!(cause.cause, native::Failure::SameTick(_)) =>
             {
                 return Err(WriteError::RowConflict {
                     row: current_row,
                     cause: Box::new(cause),
+                    parameterized,
                 });
             }
             other => other,
         };
-        if has_rows && error.data_rule().is_some() {
+        let error = writer.limit(error);
+        if has_reading_part {
             return Err(WriteError::RowData {
                 row: current_row,
                 cause: Box::new(error),
+                parameterized,
+                map_rows: stmt
+                    .params
+                    .iter()
+                    .any(|p| matches!(params.binding(p), Some(ParameterValue::Rows(_)))),
             });
         }
-        return Err(writer.limit(error));
+        return Err(error);
     }
     writer.meter.check()?;
     Ok(WriteResult {

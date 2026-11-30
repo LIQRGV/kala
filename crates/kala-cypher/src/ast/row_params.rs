@@ -30,13 +30,8 @@ pub(crate) fn resolve(statement: &mut Statement) -> Result<(), (String, String)>
 }
 
 impl Usage {
-    fn statement(&mut self, statement: &mut Statement, lower: bool) {
-        let query = match statement {
-            Statement::Read(q) => q,
-            Statement::Write(w) => &mut w.read,
-            Statement::Concurrency(_) => return,
-        };
-        for clause in &mut query.clauses {
+    fn clauses(&mut self, clauses: &mut [Clause], lower: bool) {
+        for clause in clauses {
             match clause {
                 Clause::Unwind(expr, var) => {
                     if let Expr::Param(p) = expr {
@@ -59,9 +54,6 @@ impl Usage {
                     self.term(m.canon.as_ref());
                 }
                 Clause::With(q, predicate) => {
-                    if q.include_all && q.distinct {
-                        self.ordinary.extend(self.rows.values().cloned());
-                    }
                     self.projection(q, lower);
                     if !q.include_all {
                         self.rows.clear();
@@ -79,6 +71,14 @@ impl Usage {
                 }
             }
         }
+    }
+    fn statement(&mut self, statement: &mut Statement, lower: bool) {
+        let query = match statement {
+            Statement::Read(q) => q,
+            Statement::Write(w) => &mut w.read,
+            Statement::Concurrency(_) => return,
+        };
+        self.clauses(&mut query.clauses, lower);
         match statement {
             Statement::Read(q) => self.projection(q, lower),
             Statement::Write(w) => {
@@ -161,6 +161,11 @@ impl Usage {
         }
     }
     fn projection(&mut self, q: &mut Query, lower: bool) {
+        if q.include_all
+            && (q.distinct || q.items.iter().any(|i| crate::parse::has_aggregate(&i.expr)))
+        {
+            self.ordinary.extend(self.rows.values().cloned());
+        }
         for i in &mut q.items {
             self.expr(&mut i.expr, lower);
         }
@@ -226,4 +231,11 @@ impl Usage {
             _ => {}
         }
     }
+}
+
+/// Whether a direct parameter UNWIND could supply a row to this projection.
+pub(crate) fn has_visible_row(clauses: &mut [Clause]) -> bool {
+    let mut usage = Usage::default();
+    usage.clauses(clauses, false);
+    !usage.rows.is_empty()
 }

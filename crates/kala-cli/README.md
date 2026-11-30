@@ -936,6 +936,8 @@ of `kala transact` count toward the 16 MiB transaction budget, in either
 language.
 A refused value names its parameter and the kind its position takes
 (``unknown entity `gregg`: not a handle or an ID of this world (parameter `?who`)``).
+For an unknown entity in a map row, the message quotes the individual
+field value and identifies the parameter, zero-based row index and field.
 JSON keeps the existing document/column/row shape; NULL cells are
 `{"type":"null","value":null}` and lists are `{"type":"list","value":[...]}`
 containing typed cells. Output preserves ORDER BY and duplicate Cypher rows.

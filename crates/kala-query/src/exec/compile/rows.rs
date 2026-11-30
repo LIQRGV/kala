@@ -459,7 +459,9 @@ impl Compiler<'_, '_> {
                 }
                 Ok(v)
             }
-            ParameterValue::Rows(_) => Err(QueryError::TypeMismatch("map rows are only allowed as a direct UNWIND source and must be accessed through row.key".into())),
+            ParameterValue::Rows(_) => {
+                Err(QueryError::TypeMismatch(crate::MAP_ROW_ACCESS_RULE.into()))
+            }
             _ => Err(QueryError::TypeMismatch(
                 "unsupported parameter value".into(),
             )),

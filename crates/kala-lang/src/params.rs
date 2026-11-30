@@ -97,7 +97,7 @@ impl ParamPolicy {
                 xs.len().saturating_mul(std::mem::size_of::<ParameterRow>()),
             )?;
             let mut rows = Vec::with_capacity(xs.len());
-            for x in *xs {
+            for (index, x) in xs.iter().enumerate() {
                 let Input::Map(fields) = x.input() else {
                     return Err(BindError::Invalid(
                         "an UNWIND table requires a map at every row",
@@ -116,15 +116,17 @@ impl ParamPolicy {
                     )?;
                     // A field takes the kind its position gives it, as a
                     // scalar parameter there would; any other is a scalar.
-                    let kind = kinds
-                        .iter()
-                        .find(|(field, _)| field == key)
-                        .map_or(&ParamKind::Scalar, |(_, kind)| kind);
+                    let declared = kinds.iter().find(|(field, _)| field == key);
+                    let kind = declared.map_or(&ParamKind::Scalar, |(_, kind)| kind);
                     // `field_bytes` has charged this field's list already.
                     let mut charged = usize::MAX;
                     row.insert(
                         key.clone(),
-                        self.datum(world, kind, input, 0, &mut charged)?,
+                        self.datum(world, kind, input, 0, &mut charged)
+                            .map_err(|error| match declared {
+                                Some((field, _)) => error.at_field(index, field),
+                                None => error,
+                            })?,
                     );
                 }
                 rows.push(row);
@@ -151,9 +153,14 @@ impl ParamPolicy {
         if depth > 32 {
             return Err(wrong(kind));
         }
-        let collections = !matches!(kind, ParamKind::Tick | ParamKind::Canon);
+        let collections = !matches!(
+            kind,
+            ParamKind::Tick | ParamKind::NullableTick | ParamKind::Canon
+        );
         let v = match value {
-            Input::Null if collections && self.nulls => return Ok(Datum::Null),
+            Input::Null if self.nulls && (collections || *kind == ParamKind::NullableTick) => {
+                return Ok(Datum::Null);
+            }
             Input::List(xs) if collections && self.lists => {
                 // Charged before the list is built: each element becomes a
                 // whole `Datum`, however small it was on the wire.
@@ -176,7 +183,10 @@ impl ParamPolicy {
             Input::Integer(n)
                 if matches!(
                     kind,
-                    ParamKind::Scalar | ParamKind::Tick | ParamKind::Value(ValueType::I64)
+                    ParamKind::Scalar
+                        | ParamKind::Tick
+                        | ParamKind::NullableTick
+                        | ParamKind::Value(ValueType::I64)
                 ) || (*kind == ParamKind::Canon && n >= 0) =>
             {
                 Value::I64(n)
@@ -229,6 +239,7 @@ fn wrong(kind: &ParamKind) -> BindError {
     BindError::Type {
         name: String::new(),
         kind: kind.clone(),
+        field: None,
     }
 }
 
@@ -301,13 +312,36 @@ pub enum BindError {
     Type {
         name: String,
         kind: ParamKind,
+        field: Option<RowField>,
     },
     Invalid(&'static str),
 }
+
+/// Location of a refused map-row field, without the supplied value.
+#[derive(Debug)]
+pub struct RowField {
+    pub row: usize,
+    pub key: String,
+}
+
 impl BindError {
     fn named(self, name: String) -> Self {
         match self {
-            Self::Type { kind, .. } => Self::Type { name, kind },
+            Self::Type { kind, field, .. } => Self::Type { name, kind, field },
+            other => other,
+        }
+    }
+
+    fn at_field(self, row: usize, key: &str) -> Self {
+        match self {
+            Self::Type { name, kind, .. } => Self::Type {
+                name,
+                kind,
+                field: Some(RowField {
+                    row,
+                    key: key.to_owned(),
+                }),
+            },
             other => other,
         }
     }
@@ -325,7 +359,7 @@ pub fn expected(kind: &ParamKind) -> &'static str {
         ParamKind::Value(ValueType::I64) => "an i64",
         ParamKind::Value(ValueType::F64) => "an f64",
         ParamKind::Value(ValueType::Bool) => "a bool (`true` or `false`)",
-        ParamKind::Tick => "a tick (a signed 64-bit integer)",
+        ParamKind::Tick | ParamKind::NullableTick => "a tick (a signed 64-bit integer)",
         ParamKind::Canon => "a canon (`tx#N` or `N`)",
     }
 }
@@ -341,11 +375,22 @@ impl std::fmt::Display for BindError {
                 )
             }
             Self::Duplicate(name) => write!(f, "parameter `{name}` is given twice"),
-            Self::Type { name, kind } => write!(
-                f,
-                "wrong type for query parameter `{name}`: expected {}",
-                expected(kind)
-            ),
+            Self::Type { name, kind, field } => {
+                write!(
+                    f,
+                    "wrong type for query parameter `{name}`: expected {}",
+                    expected(kind)
+                )?;
+                if let Some(field) = field {
+                    write!(
+                        f,
+                        " at row {}, field `{}`",
+                        field.row,
+                        kala_core::Echo(&field.key)
+                    )?;
+                }
+                Ok(())
+            }
             Self::Row(message) => f.write_str(message),
             Self::Invalid(message) => f.write_str(message),
         }
@@ -452,7 +497,7 @@ impl ParamPolicy {
                 .or_else(|| s.parse().map(Input::Bool).ok())
                 .or_else(|| numeric_float(s).map(Input::Float))
                 .unwrap_or(Input::String(s)),
-            ParamKind::Tick | ParamKind::Value(ValueType::I64) => {
+            ParamKind::Tick | ParamKind::NullableTick | ParamKind::Value(ValueType::I64) => {
                 Input::Integer(s.parse().map_err(|_| wrong(kind))?)
             }
             ParamKind::Value(ValueType::F64) => Input::Float(s.parse().map_err(|_| wrong(kind))?),
@@ -472,6 +517,9 @@ impl ParamPolicy {
     pub fn text_is_json(self, kind: &ParamKind, s: &str) -> bool {
         if !self.lists || matches!(kind, ParamKind::Tick | ParamKind::Canon) {
             return false;
+        }
+        if *kind == ParamKind::NullableTick {
+            return s == "null";
         }
         if matches!(kind, ParamKind::Unwind(_)) {
             return s == "null" || s.trim_start().starts_with(['[', '{', '"']);
