@@ -594,7 +594,15 @@ fn omitted_and_null_write_ticks_use_the_last_match_tick() {
             let mut world = World::in_memory(Schema::new().node_type("NPC")).unwrap();
             world.create_entity("NPC", Some("rook")).unwrap();
             world.create_entity("NPC", Some("wren")).unwrap();
-            let mut params = typed_rows(vec![vec![]]);
+            // Only a NULL the client wrote means "no tick"; see the test of
+            // a missing field below.
+            let mut params = QueryParams::new();
+            params
+                .insert_rows(
+                    "rows".into(),
+                    vec![BTreeMap::from([("t".into(), Datum::Null)])],
+                )
+                .unwrap();
             if read_tick.starts_with('$') {
                 params.insert("read_tick".into(), Value::I64(9).into());
             }
@@ -614,7 +622,7 @@ fn omitted_and_null_write_ticks_use_the_last_match_tick() {
     assert_eq!(
         ticks,
         [Tick(9); 6],
-        "omitted, NULL and missing field for literal then parameter read tick"
+        "omitted, NULL and a NULL field for literal then parameter read tick"
     );
 }
 
@@ -963,5 +971,195 @@ fn datalog_and_cypher_store_the_same_bytes_for_an_integer_on_an_f64_attribute() 
             by_cypher.entries().collect::<Vec<_>>(),
             "{form}"
         );
+    }
+}
+
+/// A write tick that is not there is not "no tick": a misspelled key or a
+/// tick list shorter than the rows would put the write at the default tick
+/// without a word. Only a NULL the client wrote falls back.
+#[test]
+fn a_missing_write_tick_is_an_error_and_only_a_written_null_falls_back() {
+    let s = |text: &str| Value::Str(text.into());
+    let world = || {
+        let mut w = World::in_memory(Schema::new().node_type("NPC")).unwrap();
+        w.create_entity("NPC", Some("rook")).unwrap();
+        w.create_entity("NPC", Some("wren")).unwrap();
+        w
+    };
+    let fails = |text: &str, params: &QueryParams| {
+        let mut w = world();
+        let error = write(&mut w, text, params).expect_err(text).to_string();
+        let rook = w.entity_by_handle("rook").unwrap();
+        assert!(
+            w.history(rook, "score").is_err() || w.history(rook, "score").unwrap().is_empty(),
+            "{text}: something was written"
+        );
+        error
+    };
+    const FIELD: &str =
+        "UNWIND $rows AS row MATCH (a {kala_handle: row.h}) SET a.score = 1 AT TICK row.t";
+
+    // A misspelled key: every row lacks it.
+    let error = fails(
+        "UNWIND $rows AS row MATCH (a {kala_handle: row.h}) SET a.score = 1 AT TICK row.tik",
+        &typed_rows(vec![vec![("h", s("rook")), ("tick", Value::I64(5))]]),
+    );
+    assert_eq!(
+        error,
+        "row 0: write tick field `tik` is missing from the row (write NULL for no tick)"
+    );
+    // One row lacks it; the row is the supplied one although the MATCH drops row 0.
+    let error = fails(
+        FIELD,
+        &typed_rows(vec![
+            vec![("h", s("nobody")), ("t", Value::I64(5))],
+            vec![("h", s("rook"))],
+        ]),
+    );
+    assert!(
+        error.starts_with("row 1: write tick field `t` is missing"),
+        "{error}"
+    );
+    // The only statement shape with no MATCH.
+    let error = fails(
+        "UNWIND $rows AS row MERGE (n:NPC {kala_handle: row.h}) SET n.score = 1 AT TICK row.t",
+        &typed_rows(vec![
+            vec![("h", s("rook")), ("t", Value::I64(5))],
+            vec![("h", s("wren"))],
+        ]),
+    );
+    assert!(
+        error.starts_with("row 1: write tick field `t` is missing"),
+        "{error}"
+    );
+
+    // A written NULL is "no tick": the default, here the world's latest tick.
+    let mut params = QueryParams::new();
+    params
+        .insert_rows(
+            "rows".into(),
+            vec![BTreeMap::from([
+                ("h".into(), Datum::Value(s("rook"))),
+                ("t".into(), Datum::Null),
+            ])],
+        )
+        .unwrap();
+    let mut w = world();
+    let report = write(&mut w, FIELD, &params).unwrap();
+    assert_eq!(
+        (report.changed, report.ops.last().unwrap().tick),
+        (1, Tick(0))
+    );
+
+    // A list index: outside the list, or itself NULL, is missing too.
+    const INDEXED: &str =
+        "UNWIND $is AS i MATCH (a {kala_handle: $hs[i]}) SET a.score = 1 AT TICK $ts[i]";
+    let lists = |is: Vec<Datum>, ts: Vec<Datum>| {
+        let mut p = QueryParams::new();
+        p.insert("is".into(), Datum::List(is));
+        p.insert(
+            "hs".into(),
+            Datum::List(vec![Datum::Value(s("rook")), Datum::Value(s("wren"))]),
+        );
+        p.insert("ts".into(), Datum::List(ts));
+        p
+    };
+    let i = |n: i64| Datum::Value(Value::I64(n));
+    let error = fails(INDEXED, &lists(vec![i(0), i(1)], vec![i(5)]));
+    assert_eq!(
+        error,
+        "result row 1: write tick index is NULL or outside the list `$ts` (write NULL for no tick)"
+    );
+    let error = fails(
+        "UNWIND $is AS i MATCH (a {kala_handle: 'rook'}) SET a.score = 1 AT TICK $ts[i]",
+        &lists(vec![i(-3)], vec![i(5), i(6)]),
+    );
+    assert!(error.contains("outside the list `$ts`"), "{error}");
+    // In range, from either end, and a NULL element the client wrote.
+    for (is, ts, ticks) in [
+        (vec![i(0), i(1)], vec![i(5), i(6)], vec![Tick(5), Tick(6)]),
+        (vec![i(-1)], vec![i(5), i(6)], vec![Tick(6)]),
+        (
+            vec![i(0), i(1)],
+            vec![i(5), Datum::Null],
+            vec![Tick(5), Tick(0)],
+        ),
+    ] {
+        let mut w = world();
+        let report = write(&mut w, INDEXED, &lists(is, ts)).unwrap();
+        assert_eq!(
+            report.ops.iter().map(|op| op.tick).collect::<Vec<_>>(),
+            ticks
+        );
+    }
+    // A literal and a parameter offset.
+    let error = fails(
+        "MATCH (a {kala_handle: 'rook'}) SET a.score = 1 AT TICK $ts[2]",
+        &lists(vec![], vec![i(5)]),
+    );
+    assert!(error.contains("outside the list `$ts`"), "{error}");
+    let mut p = lists(vec![], vec![i(5)]);
+    p.insert("n".into(), i(4));
+    let error = fails(
+        "MATCH (a {kala_handle: 'rook'}) SET a.score = 1 AT TICK $ts[$n]",
+        &p,
+    );
+    assert!(error.contains("outside the list `$ts`"), "{error}");
+    // The whole list NULL is a NULL the client wrote.
+    let mut p = QueryParams::new();
+    p.insert("ts".into(), Datum::Null);
+    let mut w = world();
+    let report = write(
+        &mut w,
+        "MATCH (a {kala_handle: 'rook'}) SET a.score = 1 AT TICK $ts[0]",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(report.ops.last().unwrap().tick, Tick(0));
+}
+
+/// The numbers the READMEs and the guide give for the primitive limit: it
+/// is shared by all rows, so it caps rows at 10,000 / primitives per row.
+#[test]
+fn the_primitive_limit_divides_by_the_primitives_one_row_writes() {
+    let sets = (1..=16)
+        .map(|i| format!("n.p{i} = row.v"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for (statement, accepted) in [
+        (
+            "UNWIND $rows AS row MERGE (n:NPC {kala_handle: row.h}) ON CREATE SET n.name = row.h AT TICK row.tick".to_owned(),
+            5_000,
+        ),
+        (
+            format!("UNWIND $rows AS row MERGE (n:NPC {{kala_handle: row.h}}) SET {sets} AT TICK row.tick"),
+            588,
+        ),
+    ] {
+        for count in [accepted, accepted + 1] {
+            let mut w = World::in_memory(Schema::new().node_type("NPC")).unwrap();
+            let rows = (0..count)
+                .map(|i| {
+                    BTreeMap::from([
+                        ("h".to_owned(), Value::Str(format!("n{i}")).into()),
+                        ("v".to_owned(), Value::I64(1).into()),
+                        ("tick".to_owned(), Value::I64(0).into()),
+                    ])
+                })
+                .collect();
+            let mut p = QueryParams::new();
+            p.insert_rows("rows".into(), rows).unwrap();
+            let outcome = write(&mut w, &statement, &p).map_err(|e| e.to_string());
+            if count == accepted {
+                outcome.unwrap();
+            } else {
+                let error = outcome.unwrap_err();
+                assert!(
+                    error.starts_with(&format!("row {accepted}: "))
+                        && error.ends_with("statement exceeds the 10000-primitive write limit"),
+                    "{error}"
+                );
+            }
+        }
     }
 }

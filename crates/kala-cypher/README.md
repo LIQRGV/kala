@@ -213,7 +213,27 @@ pipeline on one snapshot, then applies the write clauses once per row in
 order. A statement starting with a write has one input row. Each statement
 allows 10,000 input rows and 10,000 write primitives. The row limit counts
 the rows that reach the write clauses, not the rows a MATCH scans on the
-way. The reads that SET, REMOVE and DELETE make are bounded by 256 index
+way.
+
+The primitive limit is shared by all rows, so it is usually the one an
+import meets first. Every node a CREATE or MERGE names, every relationship,
+every label and every property written counts one, also when it changes
+nothing; a SET that replaces a value counts two (a retract and an assert),
+and a list counts each member it adds or removes. A statement therefore
+takes 10,000 divided by the primitives of one row:
+
+| One row writes | Primitives | Rows per statement |
+|---|---|---|
+| `MERGE (n {kala_handle: row.h})` | 1 | 10,000 |
+| `MERGE … SET n.name = row.name` | 2 | 5,000 |
+| `MERGE …` and 7 new properties | 8 | 1,250 |
+| `MERGE …` and 16 new properties | 17 | 588 |
+
+The row that passes the limit fails with `row N: … statement exceeds the
+10000-primitive write limit` and nothing is written. Split a larger import
+over statements (several can share one transaction).
+
+The reads that SET, REMOVE and DELETE make are bounded by 256 index
 keys per primitive (2,560,000 a statement) and by the statement's step
 budget and deadline; one SET takes at most 256 values for a property. Each
 limit has its own error message. A failure rolls back
@@ -242,7 +262,7 @@ SET n.name = row.name AT TICK row.tick
 
 For example, pass `rows=[{"handle":"kael","name":"Kael","tick":-20}]`.
 Read a field with `row.key` in a read or write expression. A missing field
-yields NULL. A field holds a scalar, NULL or a list of scalars. Its type must
+yields NULL, except as a write tick (below). A field holds a scalar, NULL or a list of scalars. Its type must
 agree across rows that supply a non-NULL value, except that integers and
 floats are one numeric field (`[{"w":1},{"w":2.5}]` is fine). Where such a
 field is then used as an integer, the row that holds a float fails on its
@@ -264,7 +284,18 @@ a string value (a list field: 72 bytes an element). That is 10,000 rows of
 rows with 8-byte keys and strings, and 10,000 rows of 8 fields comfortably.
 A larger table is refused before anything runs; split it over statements.
 (Over Bolt the RUN is also charged while it is decoded, at a lower rate; see
-the Bolt README.)
+the Bolt README.) The primitive limit above usually ends a table sooner.
+
+A write tick that is not there is an error, never the default tick: `AT
+TICK row.tik` on a row with no `tik` key fails with `row 0: write tick
+field `tik` is missing from the row (write NULL for no tick)`, and `AT TICK
+$ticks[i]` with `i` NULL or outside the list fails with `row 1: write tick
+index is NULL or outside the list `$ticks` (write NULL for no tick)`.
+Nothing is written. Only a NULL the client wrote means "no tick": a literal
+`AT TICK NULL`, a NULL parameter, a NULL field (`{"tick": null}`) or a NULL
+list element. A tick that passes through a WITH alias (`WITH row.tick AS t …
+AT TICK t`) is an ordinary value by then: a missing field is NULL there and
+the write uses the default tick.
 
 Parameters take the kind their position gives them, as in a read query: a
 handle string given where the reading part compares a ref attribute

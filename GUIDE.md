@@ -587,6 +587,13 @@ kala transact --lang cypher varrow.kala import.cypher \
 The first run creates the character and asserts the name. The second finds
 the character and appends nothing.
 
+One statement writes at most 10,000 things, counted over all rows: here
+each row is a character and a name, so one statement takes 5,000 rows.
+With more properties per row it takes fewer (16 properties: 588 rows).
+Split a larger import over several statements. A row without a `tick` key
+is an error; write `"tick": null` for a row that should use the default
+tick.
+
 ## Write through a Neo4j driver
 
 With `kala serve worlds --default-db varrow`, a local bootstrap root account can

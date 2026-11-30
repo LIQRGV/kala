@@ -885,8 +885,12 @@ memory budget`; nothing is mistyped, a cap was passed) and the connection
 stays usable. Binding charges list parameters the same way
 against the 16 MiB transaction budget.
 
-A table of map rows has two limits: 10,000 rows, and those two 16 MiB
-budgets, charged at the size the table really takes in memory:
+A table of map rows has three limits. The statement's 10,000 write
+primitives are shared by all rows and usually bind first: a row that merges
+a node and sets 16 properties is 17 primitives, so one statement takes 588
+such rows (see "Writing a world" in the Cypher README for the count). Then
+10,000 rows, and those two 16 MiB budgets, charged at the size the table
+really takes in memory:
 
 | Step | Per row | Per field |
 |---|---|---|

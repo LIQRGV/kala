@@ -37,6 +37,12 @@ pub enum WriteError {
         /// The row field the tick was read from (`AT TICK row.t`).
         field: Option<String>,
     },
+    /// The row whose tick is not there: a key the row lacks, or an offset
+    /// outside the tick list. Only a NULL the client wrote means "no tick".
+    RowTickMissing {
+        row: RowRef,
+        source: MissingTick,
+    },
     /// A same-tick conflict in a statement driven by rows, with the row
     /// that met it. The cause keeps what an author
     /// needs to resolve it: the subject, attribute, tick, and the entry
@@ -83,8 +89,100 @@ impl fmt::Display for WriteError {
                     None => Ok(()),
                 }
             }
+            Self::RowTickMissing { row, source } => {
+                match source {
+                    MissingTick::Field(key) => write!(
+                        f,
+                        "{row}: write tick field `{}` is missing from the row",
+                        kala_core::Echo(key)
+                    )?,
+                    MissingTick::Index(list) => write!(
+                        f,
+                        "{row}: write tick index is NULL or outside the list `${}`",
+                        kala_core::Echo(list)
+                    )?,
+                }
+                f.write_str(" (write NULL for no tick)")
+            }
             Self::RowConflict { row, cause } => write!(f, "{row}: {cause}"),
         }
+    }
+}
+/// Where a write tick was looked for and not found. The offset itself is a
+/// parameter value and is never quoted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MissingTick {
+    /// `AT TICK row.key`: the row has no such key.
+    Field(String),
+    /// `AT TICK $list[i]`: `i` is NULL or outside the named list.
+    Index(String),
+}
+
+/// Why a row's write tick evaluated to NULL, when that is because it is
+/// absent and not because the client wrote NULL. A tick that reaches the
+/// write through a WITH alias is an ordinary value by then and is not traced.
+fn missing_tick(
+    stmt: &WriteStatement,
+    params: &dyn ParameterInput,
+    columns: &[kala_query::Var],
+    row: &[Datum],
+) -> Option<MissingTick> {
+    let column = |var: &str| row.get(columns.iter().position(|c| c.0 == var)?);
+    // `None`: the row is not a map this statement can look into.
+    let field = |parameter: &str, var: &str, key: &str| -> Option<Option<&Datum>> {
+        let ParameterValue::Rows(rows) = params.binding(parameter)? else {
+            return None;
+        };
+        let Datum::Value(Value::I64(i)) = column(var)? else {
+            return None;
+        };
+        Some(rows.get(usize::try_from(*i).ok()?)?.get(key))
+    };
+    match stmt.tick.as_ref()? {
+        Expr::RowField {
+            parameter,
+            row: var,
+            key,
+        } => field(parameter, var, key)?
+            .is_none()
+            .then(|| MissingTick::Field(key.clone())),
+        Expr::ListIndex(list, index) => {
+            let Expr::Param(name) = &**list else {
+                return None;
+            };
+            // A NULL list is a NULL the client wrote.
+            let ParameterValue::Datum(Datum::List(ticks)) = params.binding(name)? else {
+                return None;
+            };
+            let offset = match &**index {
+                Expr::Value(v) => Some(Datum::Value(v.clone())),
+                Expr::Param(p) => Some(match params.binding(p)? {
+                    ParameterValue::Scalar(v) => Datum::Value(v.clone()),
+                    ParameterValue::Datum(d) => d.clone(),
+                    ParameterValue::Rows(_) => return None,
+                }),
+                Expr::Var(var) => Some(column(var)?.clone()),
+                Expr::RowField {
+                    parameter,
+                    row: var,
+                    key,
+                } => field(parameter, var, key)?.cloned(),
+                _ => return None,
+            };
+            match offset {
+                Some(Datum::Value(Value::I64(i)))
+                    if kala_query::rows::list_element(ticks, i).is_some() =>
+                {
+                    None
+                }
+                Some(Datum::Value(Value::I64(_)) | Datum::Null) | None => {
+                    Some(MissingTick::Index(name.clone()))
+                }
+                // Not an integer: the executor has refused it already.
+                Some(_) => None,
+            }
+        }
+        _ => None,
     }
 }
 /// Which row a write error is about, zero-based. The write clauses run once
@@ -501,7 +599,16 @@ pub fn run<'a>(
         for (i, row) in result.rows.iter_mut().enumerate() {
             row_ticks.push(match row.pop() {
                 Some(Datum::Value(Value::I64(t))) => Some(Tick(t)),
-                Some(Datum::Null) => read_tick,
+                Some(Datum::Null) => match missing_tick(stmt, params, columns, row) {
+                    Some(source) => {
+                        let row = origin.row(i, |var| {
+                            let column = columns.iter().position(|c| c.0 == var)?;
+                            row.get(column)
+                        });
+                        return Err(WriteError::RowTickMissing { row, source });
+                    }
+                    None => read_tick,
+                },
                 _ => {
                     let row = origin.row(i, |var| {
                         let column = columns.iter().position(|c| c.0 == var)?;

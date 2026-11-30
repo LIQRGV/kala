@@ -135,7 +135,8 @@ pub(crate) fn statement_error(error: write::StatementError, read: bool) -> Failu
             }
             failure
         }
-        e @ write::StatementError::RowTick { .. } => Failure::new(TYPE, e.to_string()),
+        e @ (write::StatementError::RowTick { .. }
+        | write::StatementError::RowTickMissing { .. }) => Failure::new(TYPE, e.to_string()),
         e @ write::StatementError::RowConflict { .. } => {
             store_rule(CONSTRAINT, e.to_string(), read)
         }
