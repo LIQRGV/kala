@@ -137,7 +137,16 @@ fn value(
 /// either, and guessing "string" would store a loader's relationships as
 /// text. The failure aborts the transaction, so nothing of the form is
 /// written.
-fn attribute_value(tx: &Txn<'_>, v: &WriteValue, name: &str) -> Result<Value, Failure> {
+///
+/// Only an operation that can declare the attribute (`declares`: an assert,
+/// a non-empty `:set`) is refused. A retract declares nothing: on an
+/// undeclared attribute it is the "0 changed" no-op its literal form is.
+fn attribute_value(
+    tx: &Txn<'_>,
+    v: &WriteValue,
+    name: &str,
+    declares: bool,
+) -> Result<Value, Failure> {
     let WriteValue::Bound(bound, parameter) = v else {
         return value(tx, v, None);
     };
@@ -149,7 +158,7 @@ fn attribute_value(tx: &Txn<'_>, v: &WriteValue, name: &str) -> Result<Value, Fa
             .ok()
             .map(|(d, _)| d.value_type)
     });
-    if expected.is_none() && matches!(bound, Value::Str(_)) {
+    if declares && expected.is_none() && matches!(bound, Value::Str(_)) {
         return Err(Failure::UntypedString {
             parameter: parameter.clone(),
             attribute: name.to_owned(),
@@ -277,7 +286,7 @@ pub fn stage_with(
                     ..
                 } => {
                     let e = subject(tx, s).map_err(error)?;
-                    let v = attribute_value(tx, v, &attr.name).map_err(error)?;
+                    let v = attribute_value(tx, v, &attr.name, *op == Op::Assert).map_err(error)?;
                     stager.fact(tx, e, &attr.name, v, *op, *at, *precision)?;
                 }
                 WriteOp::Set {
@@ -304,7 +313,7 @@ pub fn stage_with(
                                 .checked_sub(s.len())
                                 .ok_or_else(|| error(Failure::Limit))?;
                         }
-                        resolved.push(attribute_value(tx, v, &attr.name).map_err(error)?);
+                        resolved.push(attribute_value(tx, v, &attr.name, true).map_err(error)?);
                     }
                     stager.set(tx, e, &attr.name, &resolved, *at, *precision)?;
                 }

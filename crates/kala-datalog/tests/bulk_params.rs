@@ -219,7 +219,6 @@ fn a_string_parameter_for_an_undeclared_attribute_is_refused_and_writes_nothing(
     let before = world.latest_tx();
     for text in [
         "[:assert ?a :friend_of ?b :at 700]",
-        "[:retract ?a :friend_of ?b :at 700]",
         "[:set ?a :friend_of ?b :at 700]",
         "[:set ?a :friend_of [?b] :at 700]",
         // The first use decides; a literal after it cannot rescue it.
@@ -463,5 +462,31 @@ fn negative_entry_parameter_points_to_the_correction_target() {
     assert!(
         message.contains("bytes 10..12") && message.contains("?e"),
         "{message}"
+    );
+}
+
+#[test]
+fn a_parameterized_retract_of_an_undeclared_attribute_is_the_literal_no_op() {
+    let params = Params::from([
+        ("who".into(), Value::Str("rook".into())),
+        ("v".into(), Value::Str("abc".into())),
+    ]);
+    let (mut bound, mut plain) = (two_birds(), two_birds());
+    let form = template("[:retract ?who :nothere ?v :at 5]")
+        .bind(&bound, &params)
+        .unwrap();
+    let report = execute(&mut bound, &form, None).unwrap();
+    let literal = execute(
+        &mut plain,
+        &parse_write("[:retract :rook :nothere \"abc\" :at 5]").unwrap(),
+        None,
+    )
+    .unwrap();
+    assert_eq!((report.changed, report.declared), (0, 0));
+    assert_eq!(report.changed, literal.changed);
+    assert!(bound.attribute("nothere").is_none());
+    assert_eq!(
+        bound.entries().collect::<Vec<_>>(),
+        plain.entries().collect::<Vec<_>>()
     );
 }
