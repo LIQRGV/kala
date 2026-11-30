@@ -124,56 +124,18 @@ pub(crate) fn write_error(error: write::WriteError, read: bool) -> Failure {
 }
 pub(crate) fn statement_error(error: write::StatementError, read: bool) -> Failure {
     match error {
-        write::StatementError::RowData {
-            row,
-            cause,
-            parameterized,
-            ..
-        } => {
-            let rule = match cause.as_ref() {
-                write::StatementError::Stage(write::WriteError {
-                    cause: write::Failure::SetTooManyHeld { .. },
-                    ..
-                }) if parameterized => {
-                    Some("the property holds more values than one SET can replace")
-                }
-                cause if parameterized => cause.data_rule(),
-                _ => None,
-            };
+        // A row's error is its cause's own diagnostic after the row. The
+        // one rule for writes applies to it unchanged: with `read` (which
+        // every statement that has rows needs) the store rule's message,
+        // parameters or not; without it the cause's reduced diagnostic.
+        write::StatementError::RowData { row, cause } => {
             let mut failure = statement_error(*cause, read);
             if read {
-                failure.message = format!("{row}: {}", rule.unwrap_or(&failure.message));
+                failure.message = format!("{row}: {}", failure.message);
             }
             failure
         }
         e @ write::StatementError::RowTick { .. } => Failure::new(TYPE, e.to_string()),
-        write::StatementError::RowConflict {
-            row,
-            cause,
-            parameterized: true,
-        } => {
-            let mut message = format!("{row}: same-tick conflict");
-            if let write::Failure::SameTick(conflict) = &cause.cause {
-                use std::fmt::Write as _;
-                let _ = write!(
-                    message,
-                    " on attribute \"{}\"",
-                    kala_core::Echo(&conflict.attr)
-                );
-                if let Some(write::Occupant {
-                    by: write::OccupiedBy::Entry(id),
-                    ..
-                }) = &conflict.occupant
-                {
-                    let _ = write!(
-                        message,
-                        " at entry#{}: use [:correct {} :delete] to remove the conflicting operation",
-                        id.0, id.0
-                    );
-                }
-            }
-            store_rule(CONSTRAINT, message, read)
-        }
         e @ write::StatementError::RowConflict { .. } => {
             store_rule(CONSTRAINT, e.to_string(), read)
         }

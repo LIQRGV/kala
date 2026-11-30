@@ -42,14 +42,14 @@ pub enum WriteError {
     RowConflict {
         row: RowRef,
         cause: Box<native::WriteError>,
-        parameterized: bool,
     },
-    /// An error while staging a row of the reading pipeline.
+    /// An error while staging a row of the reading pipeline: the cause's
+    /// own message, after the row. A statement with a reading part needs
+    /// `read`, so nothing here is hidden from its author; an adapter
+    /// reduces the whole failure for an identity without `read`.
     RowData {
         row: RowRef,
         cause: Box<WriteError>,
-        parameterized: bool,
-        map_rows: bool,
     },
 }
 impl fmt::Display for WriteError {
@@ -73,20 +73,9 @@ impl fmt::Display for WriteError {
             ),
             Self::Stage(e) => e.fmt(f),
             Self::Invalid(s) => f.write_str(s),
-            Self::RowData {
-                row,
-                cause,
-                map_rows,
-                ..
-            } => {
-                if *map_rows && let Some(rule) = cause.data_rule() {
-                    write!(f, "{row}: {rule}")
-                } else {
-                    write!(f, "{row}: {cause}")
-                }
-            }
+            Self::RowData { row, cause } => write!(f, "{row}: {cause}"),
             Self::RowTick { row } => write!(f, "{row}: write tick requires an integer or NULL"),
-            Self::RowConflict { row, cause, .. } => write!(f, "{row}: {cause}"),
+            Self::RowConflict { row, cause } => write!(f, "{row}: {cause}"),
         }
     }
 }
@@ -159,31 +148,6 @@ impl RowOrigin {
     }
 }
 
-impl WriteError {
-    /// Value-free wording for rules that normally quote offending data.
-    pub fn data_rule(&self) -> Option<&'static str> {
-        use kala_core::Error;
-        let store = match self {
-            Self::Stage(native::WriteError {
-                cause: native::Failure::UnknownEntity(_),
-                ..
-            }) => return Some("unknown entity in a reference field"),
-            Self::Stage(native::WriteError {
-                cause: native::Failure::Store(e),
-                ..
-            })
-            | Self::Store(e) => e,
-            _ => return None,
-        };
-        Some(match store {
-            Error::DuplicateHandle(_) => "the supplied handle is already in use",
-            Error::HandleTypeMismatch { .. } => "the supplied handle belongs to another node type",
-            Error::InvalidHandle(_) | Error::DottedName(_) => "invalid handle",
-            Error::ConnectedEntity { .. } => "the node still has an asserted relationship",
-            _ => return None,
-        })
-    }
-}
 impl std::error::Error for WriteError {}
 impl From<CypherError> for WriteError {
     fn from(e: CypherError) -> Self {
@@ -888,7 +852,6 @@ fn apply(
     };
     if let Err(error) = each(&mut writer) {
         let has_reading_part = stmt.has_reading_part();
-        let parameterized = !stmt.params.is_empty();
         let per_row_tick = stmt
             .tick
             .as_ref()
@@ -901,7 +864,6 @@ fn apply(
                 return Err(WriteError::RowConflict {
                     row: current_row,
                     cause: Box::new(cause),
-                    parameterized,
                 });
             }
             other => other,
@@ -911,11 +873,6 @@ fn apply(
             return Err(WriteError::RowData {
                 row: current_row,
                 cause: Box::new(error),
-                parameterized,
-                map_rows: stmt
-                    .params
-                    .iter()
-                    .any(|p| matches!(params.binding(p), Some(ParameterValue::Rows(_)))),
             });
         }
         return Err(error);

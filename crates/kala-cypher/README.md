@@ -337,10 +337,13 @@ Bolt's write summary reports `kala.tick_min`, `kala.tick_max` and
 `kala.tick_count` for the reported operations. Each operation counts once,
 including a no-op. A same-tick conflict names the subject, the attribute,
 the tick and what holds it: the occupying entry with its `[:correct …]`
-form, or the earlier staged operation. Bolt omits supplied values from
-parameterized row conflict diagnostics. A staging error in a statement
-with a reading part starts with the row it happened on, as does a
-non-integer per-row tick. A bare tick parameter of the wrong type is
+form, or the earlier staged operation. A staging error in a statement
+with a reading part starts with the row it happened on, followed by the
+store rule's own message, the same with or without parameters (``result row
+0: unknown entity `nowhere` ``, `row 1: op 2 (:create): handle "kael" is
+already in use`): such a statement needs `read`, so nothing is withheld from
+its author, over Bolt or on the CLI. A non-integer per-row tick names its
+row too. A bare tick parameter of the wrong type is
 refused during binding and names the parameter. `row 3: …` is the zero-based
 element of the statement's UNWIND source: the fourth map of `$rows`, even
 when a MATCH after the UNWIND dropped earlier rows, or the fourth element of

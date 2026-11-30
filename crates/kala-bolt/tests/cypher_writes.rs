@@ -1054,7 +1054,7 @@ fn bulk_params_returned_nodes_and_properties_use_each_rows_tick() {
 }
 
 #[test]
-fn bulk_params_duplicate_handle_is_refused_without_echoing_the_supplied_value() {
+fn bulk_params_duplicate_handle_names_the_handle_for_a_reader() {
     let server = writable_server();
     let mut c = Client::ready(&server);
     let before = world(&server).latest_tx();
@@ -1065,12 +1065,17 @@ fn bulk_params_duplicate_handle_is_refused_without_echoing_the_supplied_value() 
         supplied_rows(vec![row.clone(), row]),
         map(&[]),
     );
-    assert!(!message.contains("client_only_marker"));
+    // A statement with rows needs `read`, and its author supplied the
+    // handle: the store rule's own message, after the row.
+    assert_eq!(
+        message,
+        "row 1: op 2 (:create): handle \"client_only_marker\" is already in use"
+    );
     assert_eq!(world(&server).latest_tx(), before);
 }
 
 #[test]
-fn bulk_params_row_conflict_keeps_the_row_and_omits_parameter_values() {
+fn bulk_params_row_conflict_keeps_the_row_and_the_whole_diagnosis() {
     let server = writable_server();
     let mut c = Client::ready(&server);
     let before = world(&server).latest_tx();
@@ -1095,8 +1100,9 @@ fn bulk_params_row_conflict_keeps_the_row_and_omits_parameter_values() {
         message.contains("row 1: ") && message.contains("same-tick conflict"),
         "{message}"
     );
-    for value in [handle, names[0], names[1], &tick.to_string()] {
-        assert!(!message.contains(value), "{message}");
+    // The subject, the tick and what holds it: the literal form's message.
+    for value in [handle, "\"name\"", names[0], &format!("at tick {tick}")] {
+        assert!(message.contains(value), "{message}");
     }
     assert_eq!(world(&server).latest_tx(), before);
 }
@@ -1630,4 +1636,59 @@ fn bulk_params_ten_thousand_rows_of_sixteen_fields_fit_the_parameter_budget() {
     );
     assert_eq!(code, "Neo.ClientError.Statement.TypeError", "{message}");
     assert!(message.contains("parameter memory budget"), "{message}");
+}
+
+#[test]
+fn bulk_params_a_reader_gets_the_store_rules_own_message_with_or_without_parameters() {
+    let server = writable_server();
+    let mut c = Client::ready(&server);
+    c.query("MATCH (n {kala_handle:'greg'}) SET n.motto = 'first' AT TICK 900");
+    let before = world(&server).latest_tx();
+    for (literal, parameterized, params, parts) in [
+        (
+            "MATCH (n {kala_handle:'greg'}) SET n.located_in = 'nowhere' AT TICK 700",
+            "MATCH (n {kala_handle:'greg'}) SET n.located_in = 'nowhere' AT TICK $t",
+            map(&[("t", Value::Integer(700))]),
+            vec!["result row 0: ", "unknown entity `nowhere`"],
+        ),
+        (
+            "MATCH (n {kala_handle:'greg'}) SET n.located_in = 'nowhere' AT TICK 700",
+            "MATCH (n {kala_handle:'greg'}) SET n.located_in = $place AT TICK 700",
+            map(&[("place", string("nowhere"))]),
+            vec!["result row 0: ", "unknown entity `nowhere`"],
+        ),
+        (
+            "MATCH (n {kala_handle:'greg'}) SET n.motto = 'second' AT TICK 900",
+            "MATCH (n {kala_handle:'greg'}) SET n.motto = $v AT TICK 900",
+            map(&[("v", string("second"))]),
+            vec![
+                "result row 0: ",
+                "same-tick conflict",
+                "greg",
+                "\"motto\"",
+                "at tick 900",
+                "entry#",
+                "[:correct ",
+                ":delete]",
+            ],
+        ),
+        (
+            "UNWIND ['greg'] AS h CREATE (:CHARACTER {kala_handle: h})",
+            "UNWIND $rows AS row CREATE (:CHARACTER {kala_handle: row.handle})",
+            supplied_rows(vec![map(&[("handle", string("greg"))])]),
+            vec!["row 0: ", "handle \"greg\" is already in use"],
+        ),
+    ] {
+        let plain = failure(&mut c, literal, map(&[]), map(&[]));
+        let bound = failure(&mut c, parameterized, params, map(&[]));
+        assert_eq!(bound, plain, "{parameterized}");
+        for part in parts {
+            assert!(
+                bound.1.contains(part),
+                "{parameterized}: missing {part:?}: {}",
+                bound.1
+            );
+        }
+    }
+    assert_eq!(world(&server).latest_tx(), before);
 }

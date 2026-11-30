@@ -753,7 +753,10 @@ the diagnostics of its literal form. An identity that holds `read` gets the
 store rule's own message (the subject, attribute, tick and occupying entry of
 a same-tick conflict, the handle that already exists, the conflict sentence
 naming what the transaction read); a write-only identity gets the reduced
-message above for both. Parameter values are never logged, and a parameter
+message above for both. A statement with a reading part (UNWIND, MATCH)
+already needs `read`, so its errors are never reduced: they are the store
+rule's message after `row N:` or `result row N:`. Parameter values are
+never logged, and a parameter
 refused while it is bound is described by its name and expected kind, never
 by its value.
 Overlap descriptions contain only `overlap details require read privilege`.

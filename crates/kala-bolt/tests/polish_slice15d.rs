@@ -206,10 +206,9 @@ fn a_handle_string_written_to_a_ref_attribute_resolves_to_the_entity() {
         map(&[("place", string("nowhere"))]),
     );
     assert_eq!(
-        message, "result row 0: unknown entity in a reference field",
+        message, "result row 0: unknown entity `nowhere`",
         "{code}: {message}"
     );
-    assert!(!message.contains("nowhere"), "{code}: {message}");
     assert!(!code.starts_with("Neo.TransientError"), "{code}");
     assert!(log_bytes(&server) == before);
 
