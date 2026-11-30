@@ -11,6 +11,8 @@ pub struct WriteTemplate {
     prototype: WriteTxn,
     source: Option<Form>,
     uses: Vec<ParameterUse>,
+    /// The text the form was read from, to locate errors raised at binding.
+    text: std::sync::Arc<str>,
 }
 
 #[derive(Debug)]
@@ -29,7 +31,7 @@ enum Requirement {
 }
 
 impl WriteTemplate {
-    pub(super) fn prepare(form: Form) -> Result<Self, DatalogError> {
+    pub(super) fn prepare(form: Form, text: std::sync::Arc<str>) -> Result<Self, DatalogError> {
         fn has_variable(f: &Form) -> bool {
             match f {
                 Form::Atom { tok, .. } => matches!(tok, Tok::Var(_)),
@@ -55,6 +57,7 @@ impl WriteTemplate {
             prototype,
             source,
             uses,
+            text,
         })
     }
 
@@ -96,7 +99,9 @@ impl WriteTemplate {
                 .collect();
             convert(&kinds)?
         };
-        let kinds = self.parameter_kinds(world, &targets).map_err(error)?;
+        let kinds = self
+            .parameter_kinds(world, &targets)
+            .map_err(|e| error(e.locate(&self.text)))?;
         convert(&kinds.into_iter().collect::<Vec<_>>())
     }
 
@@ -123,14 +128,21 @@ impl WriteTemplate {
             if *previous == ParamKind::Scalar {
                 *previous = kind;
             } else if *previous != kind && kind != ParamKind::Scalar {
-                if matches!(
-                    (&*previous, &kind),
-                    (ParamKind::Tick, ParamKind::Value(ValueType::I64))
-                        | (ParamKind::Value(ValueType::I64), ParamKind::Tick)
-                ) {
-                    *previous = ParamKind::Tick;
+                // One integer may be a tick, an i64 value and an f64 value
+                // at once, as the literal `5` may: it is bound as an
+                // integer (so a float is refused by name) and the stager
+                // widens it where the attribute is f64.
+                let integer =
+                    |k: &ParamKind| matches!(k, ParamKind::Tick | ParamKind::Value(ValueType::I64));
+                let number = |k: &ParamKind| integer(k) || *k == ParamKind::Value(ValueType::F64);
+                if number(previous) && number(&kind) && (integer(previous) || integer(&kind)) {
+                    *previous = if *previous == ParamKind::Tick || kind == ParamKind::Tick {
+                        ParamKind::Tick
+                    } else {
+                        ParamKind::Value(ValueType::I64)
+                    };
                 } else {
-                    return Err(wrong_type(usage.span));
+                    return Err(conflicting(&usage.name, previous, &kind, usage.span));
                 }
             }
         }
@@ -155,18 +167,22 @@ impl WriteTemplate {
         params: &dyn ParameterInput,
         remaining: &mut usize,
     ) -> Result<WriteTxn, DatalogError> {
-        match &self.source {
-            None => Ok(self.prototype.clone()),
-            Some(f) => transaction(
-                f.clone(),
-                false,
-                &mut Bindings::Values {
-                    kinds: &self.parameter_kinds(world, params)?,
-                    params,
-                    remaining,
-                },
-            ),
-        }
+        let Some(f) = &self.source else {
+            return Ok(self.prototype.clone());
+        };
+        self.parameter_kinds(world, params)
+            .and_then(|kinds| {
+                transaction(
+                    f.clone(),
+                    false,
+                    &mut Bindings::Values {
+                        kinds: &kinds,
+                        params,
+                        remaining,
+                    },
+                )
+            })
+            .map_err(|e| e.locate(&self.text))
     }
 }
 
@@ -227,13 +243,51 @@ pub(super) enum Bindings<'a> {
     Literal,
     Discover {
         uses: &'a mut Vec<ParameterUse>,
-        declarations: BTreeMap<String, ValueType>,
+        declarations: BTreeMap<String, Declared>,
     },
     Values {
         kinds: &'a BTreeMap<String, ParamKind>,
         params: &'a dyn ParameterInput,
         remaining: &'a mut usize,
     },
+}
+
+/// What an earlier operation of the form makes of an attribute name, when
+/// that differs from what the world says before the form runs.
+#[derive(Debug)]
+pub(super) enum Declared {
+    /// `[:attribute name type]`, or `[:migrate name type]`.
+    Type(ValueType),
+    /// `[:rename old name]`: the type the world gives `old`.
+    SameAs(String),
+    /// A name a rename freed: whatever the transaction's schema says when
+    /// the operation is staged.
+    Unsettled,
+}
+
+fn kind_name(kind: &ParamKind) -> &'static str {
+    match kind {
+        ParamKind::Tick | ParamKind::NullableTick => "a tick",
+        ParamKind::Canon => "a canon",
+        ParamKind::Entity | ParamKind::Value(ValueType::Ref) => "an entity",
+        ParamKind::Value(ValueType::Str) => "a string",
+        ParamKind::Value(ValueType::I64) => "an i64",
+        ParamKind::Value(ValueType::F64) => "an f64",
+        ParamKind::Value(ValueType::Bool) => "a bool",
+        ParamKind::Scalar | ParamKind::Unwind(_) => "a scalar",
+    }
+}
+
+fn conflicting(name: &str, first: &ParamKind, second: &ParamKind, span: Span) -> DatalogError {
+    DatalogError::new(
+        ErrorKind::TypeMismatch,
+        Some(span),
+        format!(
+            "write parameter ?{name} is used both as {} and as {}; use two parameters",
+            kind_name(first),
+            kind_name(second)
+        ),
+    )
 }
 
 fn wrong_type(span: Span) -> DatalogError {
@@ -262,13 +316,37 @@ fn wrong_entry(name: &str, span: Span) -> DatalogError {
 
 impl Bindings<'_> {
     /// Later operations bind against an explicit declaration in this form.
+    ///
+    /// Every operation that changes what a name means is followed: a
+    /// declaration and a migration to a type give that type, a rename
+    /// carries the old name's type to the new one and frees the old name.
+    /// A parameter typed by the world as it was before the form would be
+    /// converted for an attribute that no longer exists in that shape.
     pub(super) fn note_declaration(&mut self, op: &crate::ast::WriteOp) {
-        if let Self::Discover { declarations, .. } = self
-            && let crate::ast::WriteOp::Attribute {
+        use crate::ast::WriteOp;
+        let Self::Discover { declarations, .. } = self else {
+            return;
+        };
+        match op {
+            WriteOp::Attribute {
                 name, value_type, ..
-            } = op
-        {
-            declarations.insert(name.clone(), *value_type);
+            } => {
+                declarations.insert(name.clone(), Declared::Type(*value_type));
+            }
+            // A migration without a type keeps the one the name has.
+            WriteOp::Migrate { name, options, .. } => {
+                if let Some(value_type) = options.value_type {
+                    declarations.insert(name.clone(), Declared::Type(value_type));
+                }
+            }
+            WriteOp::Rename { old, new, .. } => {
+                let carried = declarations
+                    .remove(old)
+                    .unwrap_or_else(|| Declared::SameAs(old.clone()));
+                declarations.insert(new.clone(), carried);
+                declarations.insert(old.clone(), Declared::Unsettled);
+            }
+            _ => {}
         }
     }
 
@@ -302,10 +380,12 @@ impl Bindings<'_> {
                             Requirement::CorrectionParameter(name.to_owned(), span)
                         }
                         Position::Correction(entry, None) => Requirement::Correction(entry),
-                        Position::Attribute(name) => declarations.get(name).map_or_else(
-                            || Requirement::Attribute(name.to_owned()),
-                            |ty| Requirement::Known(value_kind(*ty)),
-                        ),
+                        Position::Attribute(name) => match declarations.get(name) {
+                            None => Requirement::Attribute(name.to_owned()),
+                            Some(Declared::Type(ty)) => Requirement::Known(value_kind(*ty)),
+                            Some(Declared::SameAs(old)) => Requirement::Attribute(old.clone()),
+                            Some(Declared::Unsettled) => Requirement::Known(ParamKind::Scalar),
+                        },
                         _ => Requirement::Known(kind),
                     },
                 });

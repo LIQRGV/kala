@@ -120,7 +120,12 @@ pub fn prepare_write_forms(
     text: &str,
 ) -> Result<impl Iterator<Item = Result<WriteTemplate, DatalogError>> + '_, DatalogError> {
     size(text)?;
-    Ok(forms(text, false, WriteTemplate::prepare))
+    // Shared by the templates, so an error raised when one is bound later
+    // can still be located in the text.
+    let source: std::sync::Arc<str> = text.into();
+    Ok(forms(text, false, move |f| {
+        WriteTemplate::prepare(f, source.clone())
+    }))
 }
 
 fn forms<'a, T>(

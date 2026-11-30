@@ -460,7 +460,7 @@ fn negative_entry_parameter_points_to_the_correction_target() {
     assert_eq!(error.kind, kala_datalog::ErrorKind::TypeMismatch);
     let message = error.to_string();
     assert!(
-        message.contains("bytes 10..12") && message.contains("?e"),
+        message.starts_with("line 1, column 11: ") && message.contains("?e"),
         "{message}"
     );
 }
@@ -521,4 +521,169 @@ fn an_undefined_id_is_reported_as_the_author_wrote_it() {
     ))
     .unwrap();
     assert_eq!(execute(&mut world, &form, None).unwrap().changed, 1);
+}
+
+/// Bind `text` as a transport does: the kinds the template asks for, then
+/// the typed values. Returns the kinds and the outcome of executing it.
+fn kinds_and_outcome(
+    world: &mut World,
+    text: &str,
+    params: &Params,
+) -> (
+    Vec<(String, kala_datalog::ParamKind)>,
+    Result<usize, String>,
+) {
+    let t = template(text);
+    let mut kinds_seen = Vec::new();
+    let bound = t.bind_parameters(
+        world,
+        |kinds| {
+            kinds_seen = kinds.to_vec();
+            Ok::<_, kala_datalog::DatalogError>(kala_query::QueryParams::from(params.clone()))
+        },
+        |e| e,
+    );
+    let outcome = bound
+        .and_then(|p| t.bind(world, &p))
+        .map_err(|e| e.to_string())
+        .and_then(|form| {
+            execute(world, &form, None)
+                .map(|report| report.changed)
+                .map_err(|e| e.to_string())
+        });
+    (kinds_seen, outcome)
+}
+
+fn tamed() -> World {
+    let mut w = two_birds();
+    execute(
+        &mut w,
+        &parse_write(
+            "[[:attribute :tame :bool] [:attribute :w :f64] [:assert :rook :tame true :at 1]]",
+        )
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    w
+}
+
+#[test]
+fn a_parameter_follows_a_schema_change_made_earlier_in_the_same_form() {
+    use kala_core::ValueType;
+    use kala_datalog::ParamKind;
+    let kind_of = |kinds: &[(String, ParamKind)], name: &str| {
+        kinds.iter().find(|(n, _)| n == name).unwrap().1.clone()
+    };
+    let v = |value: Value| Params::from([("v".into(), value)]);
+    // Migrated to string: the parameter is text, not the old bool.
+    let mut w = tamed();
+    let (kinds, outcome) = kinds_and_outcome(
+        &mut w,
+        "[[:migrate :tame :string] [:assert :wren :tame ?v :at 5]]",
+        &v(Value::Str("yes".into())),
+    );
+    assert_eq!(kind_of(&kinds, "v"), ParamKind::Value(ValueType::Str));
+    outcome.unwrap();
+    let wren = w.entity_by_handle("wren").unwrap();
+    assert_eq!(
+        w.as_of(wren, "tame", kala_core::Tick(5)).unwrap(),
+        [Value::Str("yes".into())]
+    );
+    // Renamed: the new name has the old type.
+    let mut w = tamed();
+    let (kinds, outcome) = kinds_and_outcome(
+        &mut w,
+        "[[:rename :tame :docile] [:assert :wren :docile ?v :at 5]]",
+        &v(Value::Bool(true)),
+    );
+    assert_eq!(kind_of(&kinds, "v"), ParamKind::Value(ValueType::Bool));
+    outcome.unwrap();
+    // The old name, declared again with another type, has that type.
+    let mut w = tamed();
+    let (kinds, outcome) = kinds_and_outcome(
+        &mut w,
+        "[[:rename :tame :docile] [:attribute :tame :string] [:assert :wren :tame ?v :at 5]]",
+        &v(Value::Str("very".into())),
+    );
+    assert_eq!(kind_of(&kinds, "v"), ParamKind::Value(ValueType::Str));
+    outcome.unwrap();
+    // The old name, free again and not declared: decided when staged.
+    let mut w = tamed();
+    let (kinds, outcome) = kinds_and_outcome(
+        &mut w,
+        "[[:rename :tame :docile] [:assert :wren :tame ?v :at 5]]",
+        &v(Value::I64(3)),
+    );
+    assert_eq!(kind_of(&kinds, "v"), ParamKind::Scalar);
+    outcome.unwrap();
+    assert_eq!(w.attribute("tame").unwrap().value_type, ValueType::I64);
+}
+
+#[test]
+fn one_integer_parameter_serves_as_tick_and_as_i64_and_f64_value() {
+    use kala_datalog::ParamKind;
+    let params = Params::from([
+        ("e".into(), Value::Str("wren".into())),
+        ("t".into(), Value::I64(5)),
+    ]);
+    let (mut bound, mut plain) = (tamed(), tamed());
+    let (kinds, outcome) = kinds_and_outcome(
+        &mut bound,
+        "[[:assert ?e :w ?t :at ?t] [:assert ?e :age ?t]]",
+        &params,
+    );
+    assert_eq!(
+        kinds.iter().find(|(n, _)| n == "t").unwrap().1,
+        ParamKind::Tick,
+        "an integer kind, so a float is refused at binding by name"
+    );
+    outcome.unwrap();
+    execute(
+        &mut plain,
+        &parse_write("[[:assert :wren :w 5 :at 5] [:assert :wren :age 5]]").unwrap(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        bound.entries().collect::<Vec<_>>(),
+        plain.entries().collect::<Vec<_>>()
+    );
+    // Without a tick or i64 use, an f64 position alone keeps its kind.
+    let (kinds, _) = kinds_and_outcome(&mut tamed(), "[:assert ?e :w ?t :at 5]", &params);
+    assert_eq!(
+        kinds.iter().find(|(n, _)| n == "t").unwrap().1,
+        ParamKind::Value(kala_core::ValueType::F64)
+    );
+}
+
+#[test]
+fn bind_errors_are_located_and_a_conflict_names_the_parameter_and_both_kinds() {
+    let mut w = tamed();
+    let text = "[:assert :rook :tame true :at 2]\n  [:correct ?n :delete]";
+    let t = kala_datalog::prepare_write_forms(text)
+        .unwrap()
+        .nth(1)
+        .unwrap()
+        .unwrap();
+    let error = t
+        .bind(&w, &Params::from([("n".into(), Value::I64(-3))]))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "line 2, column 13: write parameter ?n requires a non-negative entry number"
+    );
+    let missing = t.bind(&w, &Params::new()).unwrap_err().to_string();
+    assert!(missing.starts_with("line 2, column 13: "), "{missing}");
+    let (_, outcome) = kinds_and_outcome(
+        &mut w,
+        "[[:assert :wren :tame ?x :at 2] [:assert ?x :age 3 :at ?x]]",
+        &Params::from([("x".into(), Value::I64(1))]),
+    );
+    let conflict = outcome.unwrap_err();
+    assert!(conflict.starts_with("line 1, column "), "{conflict}");
+    for part in ["?x", "a bool", "a string"] {
+        assert!(conflict.contains(part), "missing {part}: {conflict}");
+    }
 }
