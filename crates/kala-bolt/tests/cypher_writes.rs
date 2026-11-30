@@ -1733,3 +1733,66 @@ fn bulk_params_datalog_write_names_a_parameter_its_forms_do_not_use() {
     assert_eq!(message, "unknown parameter ?extra for write forms");
     assert_eq!(world(&server).latest_tx(), before);
 }
+
+#[test]
+fn bulk_params_a_string_that_is_a_defined_id_names_that_id_before_a_handle() {
+    let server = writable_server();
+    let mut c = Client::ready(&server);
+    let (varrow, id) = {
+        let w = world(&server);
+        let varrow = w.entity_by_handle("varrow").unwrap();
+        (varrow, w.format_id(varrow))
+    };
+    // A decoy whose handle is spelled like Varrow's ID (not refused).
+    c.run(
+        "// kala:datalog\n[:create :PLACE ?h]",
+        map(&[("h", string(&id))]),
+        map(&[]),
+    );
+    c.pull(-1);
+    let decoy = world(&server).entity_by_handle(&id).unwrap();
+    assert_ne!(decoy, varrow);
+    let p = || map(&[("p", string(&id))]);
+
+    // Reads: Cypher and Datalog.
+    c.run(
+        "MATCH (n:CHARACTER) WHERE n.located_in = $p RETURN count(*)",
+        p(),
+        map(&[]),
+    );
+    assert_eq!(c.pull(-1).0, vec![vec![Value::Integer(4)]]);
+    c.run(
+        "// kala:datalog\n[:find (count ?e) :in ?p :where [?e :located_in ?p]]",
+        p(),
+        map(&[]),
+    );
+    assert_eq!(c.pull(-1).0, vec![vec![Value::Integer(4)]]);
+
+    // Writes: a Cypher value, a Datalog value and a Datalog subject.
+    c.run(
+        "MATCH (n {kala_handle:'greg'}) SET n.located_in = $p AT TICK 960",
+        p(),
+        map(&[]),
+    );
+    c.pull(-1);
+    c.run(
+        "// kala:datalog\n[[:set :edwin :located_in ?p :at 961] [:assert ?p :alias \"by id\" :at 961]]",
+        p(),
+        map(&[]),
+    );
+    c.pull(-1);
+    let w = world(&server);
+    for (who, tick) in [("greg", 960), ("edwin", 961)] {
+        assert_eq!(
+            w.as_of(w.entity_by_handle(who).unwrap(), "located_in", Tick(tick))
+                .unwrap(),
+            [kala_core::Value::Ref(varrow)],
+            "{who}"
+        );
+    }
+    assert_eq!(
+        w.as_of(varrow, "alias", Tick(961)).unwrap(),
+        [kala_core::Value::Str("by id".into())]
+    );
+    assert!(w.as_of(decoy, "alias", Tick(961)).unwrap().is_empty());
+}

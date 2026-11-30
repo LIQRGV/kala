@@ -7,7 +7,7 @@ A write form accepts `?name` wherever it takes a handle, a value, an entry numbe
  [:assert ?who :name ?display :at ?tick]]
 ```
 
-Supply `who` as a handle string, `display` as the name to store and `tick` as a signed 64-bit integer. A reference may also use a formatted ID such as `NPC#1`. Resolution sees handles created earlier in the transaction. Strings preserve their quotes, brackets and newlines.
+Supply `who` as a handle string, `display` as the name to store and `tick` as a signed 64-bit integer. A reference may also use a formatted ID such as `NPC#1`. The ID wins: a string that parses as an ID the transaction can see is that entity, and only otherwise a handle, even when some handle is spelled the same way (in queries, `kala query --param` and Cypher too). Resolution sees handles created earlier in the transaction. Strings preserve their quotes, brackets and newlines.
 
 Over Bolt, send the form as a Datalog statement and the values in the driver's parameter map. For a local file, pass `--param who=rook --param display=Rook --param tick=-17` to `kala transact`. In the REPL, use `.param` as for queries.
 

@@ -63,8 +63,10 @@ fn kind(op: &WriteOp) -> &'static str {
 /// that names nothing is the literal form's unknown-entity error, shown as
 /// the literal would be written (`:gregg`, `CHARACTER#99`).
 fn bound_reference(tx: &Txn<'_>, name: &str) -> Result<EntityId, Failure> {
-    tx.entity_by_handle(name)
-        .or_else(|| defined_id(tx, name))
+    // ID first: a string that is a defined ID names that entity, even if
+    // some handle is spelled the same way.
+    defined_id(tx, name)
+        .or_else(|| tx.entity_by_handle(name))
         .ok_or_else(|| {
             Failure::UnknownEntity(if name.contains('#') {
                 name.to_owned()

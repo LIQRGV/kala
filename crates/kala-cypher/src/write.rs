@@ -1179,7 +1179,13 @@ impl Writer<'_, '_> {
         }
         for value in values {
             if let Value::Str(handle) = value {
-                let Some(entity) = self.tx.entity_by_handle(handle) else {
+                // ID first, as wherever a string names an entity: a
+                // defined ID is that entity, anything else is a handle.
+                let by_id = self
+                    .tx
+                    .parse_id(handle)
+                    .filter(|id| self.tx.is_defined(*id));
+                let Some(entity) = by_id.or_else(|| self.tx.entity_by_handle(handle)) else {
                     self.tx.abort();
                     return Err(native::WriteError {
                         operation: None,

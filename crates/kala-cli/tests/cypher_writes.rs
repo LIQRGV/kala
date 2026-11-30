@@ -579,3 +579,38 @@ fn a_refused_text_parameter_names_the_parameter_its_kind_and_the_offending_text(
         "{o}"
     );
 }
+
+#[test]
+fn a_param_that_is_a_defined_id_names_that_id_before_a_handle_of_the_same_spelling() {
+    let fx = common::varrow();
+    let varrow = fx.mem.entity_by_handle("varrow").unwrap();
+    let id = fx.mem.format_id(varrow);
+    let input = fx.dir.path().join("decoy");
+    fs::write(&input, "[:create :PLACE ?h]").unwrap();
+    let h = format!("h={id}");
+    let o = fx.run("transact", &[input.to_str().unwrap(), "--param", &h]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let p = format!("p={id}");
+    for (lang, query) in [
+        (
+            "cypher",
+            "MATCH (n:CHARACTER) WHERE n.located_in = $p RETURN count(*)",
+        ),
+        (
+            "datalog",
+            "[:find (count ?e) :in ?p :where [?e :located_in ?p]]",
+        ),
+    ] {
+        let found = fx.json("query", &["--lang", lang, query, "--param", &p]);
+        assert_eq!(found["rows"][0][0]["value"], 4, "{lang}");
+    }
+    // A Datalog write's subject, through `kala transact`.
+    fs::write(&input, "[:assert ?h :alias \"by id\" :at 961]").unwrap();
+    let o = fx.run("transact", &[input.to_str().unwrap(), "--param", &h]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let w = kala_core::World::open_read_only(&fx.path).unwrap();
+    assert_eq!(
+        w.as_of(varrow, "alias", kala_core::Tick(961)).unwrap(),
+        [kala_core::Value::Str("by id".into())]
+    );
+}

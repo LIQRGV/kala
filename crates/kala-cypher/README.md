@@ -272,7 +272,11 @@ handle string given where the reading part compares a ref attribute
 wrong type is a type error before anything runs. A string written to a ref
 attribute (`SET c.located_in = $place`, `SET c.located_in = 'varrow'`, a
 CREATE property map) is a handle too, as in a Datalog form; a handle nobody
-holds is the `unknown entity` error.
+holds is the `unknown entity` error. Wherever a string names an entity (a
+parameter or row field compared with a ref attribute, a string written to
+one), a formatted ID that the world defines (`PLACE#3`) is that entity
+first; any other text is a handle, including a handle spelled like an ID
+that is not defined.
 
 A row field behaves the same. Where the reading part compares it with a ref
 attribute (`MATCH (c {located_in: row.place})`, `WHERE c.located_in =

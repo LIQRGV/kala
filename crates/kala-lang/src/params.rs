@@ -210,11 +210,14 @@ impl ParamPolicy {
             Input::String(s)
                 if matches!(kind, ParamKind::Entity | ParamKind::Value(ValueType::Ref)) =>
             {
+                // ID first: a string that parses as an ID this world
+                // defines is that entity; anything else is a handle (also
+                // a handle that happens to be spelled like an ID).
                 Value::Ref(
                     world
-                        .entity_by_handle(s)
-                        .or_else(|| world.parse_id(s))
+                        .parse_id(s)
                         .filter(|id| world.is_defined(*id))
+                        .or_else(|| world.entity_by_handle(s))
                         .ok_or_else(|| wrong(kind))?,
                 )
             }
