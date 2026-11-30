@@ -418,3 +418,50 @@ fn an_earlier_op_that_declares_nothing_does_not_type_a_string_parameter() {
         );
     }
 }
+
+#[test]
+fn integer_parameter_follows_a_float_attribute_inferred_in_the_same_form() {
+    let mut bound = two_birds();
+    let mut plain = two_birds();
+    let params = Params::from([
+        ("who".into(), Value::Str("rook".into())),
+        ("f".into(), Value::I64(2)),
+    ]);
+    let form = template("[[:assert :rook :w 1.5 :at 5] [:assert ?who :w ?f :at 6]]")
+        .bind(&bound, &params)
+        .unwrap();
+    let result = execute(&mut bound, &form, None);
+    assert!(
+        result.is_ok(),
+        "exact integer should stage as f64: {result:?}"
+    );
+
+    execute(
+        &mut plain,
+        &parse_write("[[:assert :rook :w 1.5 :at 5] [:assert :rook :w 2.0 :at 6]]").unwrap(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        bound.entries().collect::<Vec<_>>(),
+        plain.entries().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn negative_entry_parameter_points_to_the_correction_target() {
+    let world = two_birds();
+    let params = Params::from([
+        ("e".into(), Value::I64(-3)),
+        ("v".into(), Value::Str("Zed".into())),
+    ]);
+    let error = template("[:correct ?e :replace :value ?v]")
+        .bind(&world, &params)
+        .unwrap_err();
+    assert_eq!(error.kind, kala_datalog::ErrorKind::TypeMismatch);
+    let message = error.to_string();
+    assert!(
+        message.contains("bytes 10..12") && message.contains("?e"),
+        "{message}"
+    );
+}

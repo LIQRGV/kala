@@ -760,7 +760,7 @@ fn correct_op(mut args: Args, vars: &mut Bindings<'_>) -> Result<WriteOp, Datalo
         Form::Atom {
             tok: Tok::Var(name),
             ..
-        } => Some(name.clone()),
+        } => Some((name.clone(), es)),
         _ => None,
     };
     let n = if let Some(kala_core::Value::I64(n)) = vars.take(&f, Position::Entry)? {
@@ -787,7 +787,12 @@ fn correct_op(mut args: Args, vars: &mut Bindings<'_>) -> Result<WriteOp, Datalo
         }
         "replace" => Some(options(
             args.it,
-            Some((EntryId(n), target_parameter.as_deref())),
+            Some((
+                EntryId(n),
+                target_parameter
+                    .as_ref()
+                    .map(|(name, span)| (name.as_str(), *span)),
+            )),
             span,
             vars,
         )?),
@@ -806,7 +811,7 @@ fn correct_op(mut args: Args, vars: &mut Bindings<'_>) -> Result<WriteOp, Datalo
 }
 fn options(
     mut it: impl Iterator<Item = Form>,
-    entry: Option<(EntryId, Option<&str>)>,
+    entry: Option<(EntryId, Option<(&str, Span)>)>,
     span: Span,
     vars: &mut Bindings<'_>,
 ) -> Result<Replacement, DatalogError> {

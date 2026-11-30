@@ -23,7 +23,7 @@ pub(super) struct ParameterUse {
 #[derive(Debug)]
 enum Requirement {
     Correction(EntryId),
-    CorrectionParameter(String),
+    CorrectionParameter(String, Span),
     Attribute(String),
     Known(ParamKind),
 }
@@ -83,7 +83,7 @@ impl WriteTemplate {
             .uses
             .iter()
             .filter_map(|u| match &u.kind {
-                Requirement::CorrectionParameter(name) => Some(name),
+                Requirement::CorrectionParameter(name, _) => Some(name),
                 _ => None,
             })
             .collect();
@@ -109,12 +109,12 @@ impl WriteTemplate {
         for usage in &self.uses {
             let kind = match &usage.kind {
                 Requirement::Correction(entry) => correction_kind(world, *entry),
-                Requirement::CorrectionParameter(name) => match targets.get(name) {
+                Requirement::CorrectionParameter(name, span) => match targets.get(name) {
                     Some(Value::I64(n)) if *n >= 0 => {
                         correction_kind(world, EntryId(n.unsigned_abs()))
                     }
-                    None if !targets.contains_key(name) => return Err(missing(name, usage.span)),
-                    _ => return Err(wrong_type(usage.span)),
+                    None if !targets.contains_key(name) => return Err(missing(name, *span)),
+                    _ => return Err(wrong_entry(name, *span)),
                 },
                 Requirement::Known(kind) => kind.clone(),
                 Requirement::Attribute(attr) => attribute_kind(world, attr),
@@ -209,7 +209,7 @@ pub(super) enum Position<'a> {
     Tick,
     Entry,
     Attribute(&'a str),
-    Correction(EntryId, Option<&'a str>),
+    Correction(EntryId, Option<(&'a str, Span)>),
 }
 
 impl Position<'_> {
@@ -252,6 +252,14 @@ fn missing(name: &str, span: Span) -> DatalogError {
     )
 }
 
+fn wrong_entry(name: &str, span: Span) -> DatalogError {
+    DatalogError::new(
+        ErrorKind::TypeMismatch,
+        Some(span),
+        format!("write parameter ?{name} requires a non-negative entry number"),
+    )
+}
+
 impl Bindings<'_> {
     /// Later operations bind against an explicit declaration in this form.
     pub(super) fn note_declaration(&mut self, op: &crate::ast::WriteOp) {
@@ -290,8 +298,8 @@ impl Bindings<'_> {
                     name: name.clone(),
                     span: *span,
                     kind: match position {
-                        Position::Correction(_, Some(name)) => {
-                            Requirement::CorrectionParameter(name.to_owned())
+                        Position::Correction(_, Some((name, span))) => {
+                            Requirement::CorrectionParameter(name.to_owned(), span)
                         }
                         Position::Correction(entry, None) => Requirement::Correction(entry),
                         Position::Attribute(name) => declarations.get(name).map_or_else(
@@ -322,9 +330,10 @@ impl Bindings<'_> {
                     ParamKind::Scalar => true,
                     _ => false,
                 };
-                if !correct
-                    || (matches!(position, Position::Entry) && matches!(v, Value::I64(n) if *n < 0))
-                {
+                if matches!(position, Position::Entry) && matches!(v, Value::I64(n) if *n < 0) {
+                    return Err(wrong_entry(name, *span));
+                }
+                if !correct {
                     return Err(wrong_type(*span));
                 }
                 let size = match v {

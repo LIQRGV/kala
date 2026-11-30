@@ -155,6 +155,13 @@ fn attribute_value(tx: &Txn<'_>, v: &WriteValue, name: &str) -> Result<Value, Fa
             attribute: name.to_owned(),
         });
     }
+    if expected == Some(kala_core::ValueType::F64)
+        && let Value::I64(n) = bound
+        && n.unsigned_abs() <= 1 << 53
+    {
+        #[allow(clippy::cast_precision_loss)] // Same exact range as parameter binding.
+        return Value::f64(*n as f64).map_err(|e| Failure::Store(kala_core::Error::Value(e)));
+    }
     value(tx, v, expected)
 }
 
