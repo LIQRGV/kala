@@ -64,7 +64,7 @@ fn kind(op: &WriteOp) -> &'static str {
 /// the literal would be written (`:gregg`, `CHARACTER#99`).
 fn bound_reference(tx: &Txn<'_>, name: &str) -> Result<EntityId, Failure> {
     tx.entity_by_handle(name)
-        .or_else(|| tx.parse_id(name))
+        .or_else(|| defined_id(tx, name))
         .ok_or_else(|| {
             Failure::UnknownEntity(if name.contains('#') {
                 name.to_owned()
@@ -74,6 +74,13 @@ fn bound_reference(tx: &Txn<'_>, name: &str) -> Result<EntityId, Failure> {
         })
 }
 
+/// A formatted ID (`CHARACTER#7`, `edge#9`) that names something this
+/// transaction can see. An ID nothing defines is refused here, in the
+/// author's spelling, rather than later by the store as a raw number.
+fn defined_id(tx: &Txn<'_>, id: &str) -> Option<EntityId> {
+    tx.parse_id(id).filter(|id| tx.is_defined(*id))
+}
+
 fn reference(tx: &Txn<'_>, i: &Item) -> Result<EntityId, Failure> {
     match i {
         // The edge grammar reserves a string endpoint for an already-bound parameter.
@@ -81,9 +88,7 @@ fn reference(tx: &Txn<'_>, i: &Item) -> Result<EntityId, Failure> {
         Item::Keyword(s, _) => tx
             .entity_by_handle(s)
             .ok_or_else(|| Failure::UnknownEntity(format!(":{s}"))),
-        Item::Id(s, _) => tx
-            .parse_id(s)
-            .ok_or_else(|| Failure::UnknownEntity(s.clone())),
+        Item::Id(s, _) => defined_id(tx, s).ok_or_else(|| Failure::UnknownEntity(s.clone())),
         _ => Err(Failure::ExpectedReference),
     }
 }
@@ -92,9 +97,9 @@ fn subject(tx: &Txn<'_>, v: &WriteValue) -> Result<EntityId, Failure> {
         WriteValue::Bound(Value::Str(s), _) => bound_reference(tx, s),
         WriteValue::Bound(Value::Ref(id), _) => Ok(*id),
         WriteValue::Bound(..) => Err(Failure::ExpectedReference),
-        WriteValue::Scalar(Item::Id(s, _)) => tx
-            .parse_id(s)
-            .ok_or_else(|| Failure::UnknownEntity(s.clone())),
+        WriteValue::Scalar(Item::Id(s, _)) => {
+            defined_id(tx, s).ok_or_else(|| Failure::UnknownEntity(s.clone()))
+        }
         WriteValue::Scalar(i) => reference(tx, i),
         WriteValue::Edge {
             source,

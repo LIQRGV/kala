@@ -490,3 +490,35 @@ fn a_parameterized_retract_of_an_undeclared_attribute_is_the_literal_no_op() {
         plain.entries().collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn an_undefined_id_is_reported_as_the_author_wrote_it() {
+    let params = Params::from([("who".into(), Value::Str("NPC#99".into()))]);
+    for text in [
+        "[[:attribute :knows :ref] [:assert :rook :knows [:id \"NPC#99\"] :at 1]]",
+        "[[:attribute :knows :ref] [:assert :rook :knows ?who :at 1]]",
+        "[:assert [:id \"NPC#99\"] :age 3 :at 1]",
+        "[:assert ?who :age 3 :at 1]",
+    ] {
+        let mut world = two_birds();
+        let form = template(text).bind(&world, &params).unwrap();
+        let error = execute(&mut world, &form, None).unwrap_err().to_string();
+        assert!(
+            error.ends_with("unknown entity `NPC#99`"),
+            "{text}: {error}"
+        );
+        assert!(!error.contains("EntityId("), "{text}: {error}");
+    }
+    // An ID this transaction defined itself is known.
+    let mut world = two_birds();
+    let next = world.format_id(world.entity_by_handle("wren").unwrap());
+    let next = format!(
+        "NPC#{}",
+        next.rsplit('#').next().unwrap().parse::<u64>().unwrap() + 1
+    );
+    let form = parse_write(&format!(
+        "[[:create :NPC :finch] [:assert [:id \"{next}\"] :age 3 :at 1]]"
+    ))
+    .unwrap();
+    assert_eq!(execute(&mut world, &form, None).unwrap().changed, 1);
+}
