@@ -122,11 +122,10 @@ impl ParamPolicy {
                     let mut charged = usize::MAX;
                     row.insert(
                         key.clone(),
+                        // Whatever kind the field has, a refusal says
+                        // which row and key (never the value).
                         self.datum(world, kind, input, 0, &mut charged)
-                            .map_err(|error| match declared {
-                                Some((field, _)) => error.at_field(index, field),
-                                None => error,
-                            })?,
+                            .map_err(|error| error.at_field(index, key))?,
                     );
                 }
                 rows.push(row);

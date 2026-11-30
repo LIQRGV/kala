@@ -1216,8 +1216,29 @@ fn bulk_params_binding_error_names_the_parameter_and_kind_never_the_value() {
         supplied_rows(vec![map(&[("client_only_key", Value::Float(f64::NAN))])]),
         map(&[]),
     );
-    assert!(message.contains("`$rows`"), "{message}");
-    assert!(!message.contains("client_only_key"), "{message}");
+    // Any field, also one whose position gives it no kind: the row and the
+    // key locate it (a key is part of the statement's shape), never the value.
+    assert!(
+        message.contains("`$rows`") && message.contains("row 0, field `client_only_key`"),
+        "{message}"
+    );
+    // A driver temporal type (a PackStream Date structure) in the third row.
+    let (code, message) = failure(
+        &mut c,
+        "UNWIND $rows AS row RETURN row.born",
+        supplied_rows(vec![
+            map(&[("born", Value::Integer(1))]),
+            map(&[]),
+            map(&[("born", Value::Structure(0x44, vec![Value::Integer(19_000)]))]),
+        ]),
+        map(&[]),
+    );
+    assert_eq!(code, "Neo.ClientError.Statement.TypeError", "{message}");
+    assert!(
+        message.contains("`$rows`") && message.contains("row 2, field `born`"),
+        "{message}"
+    );
+    assert!(!message.contains("19000"), "{message}");
 }
 
 #[test]
