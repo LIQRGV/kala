@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-const WRITE_TICK_RULE: &str = "AT TICK on a write takes an integer literal, a parameter, a variable bound by UNWIND or WITH, a row field (row.tick), an indexed list parameter ($ticks[i]) or NULL";
+pub(super) const WRITE_TICK_RULE: &str = "AT TICK on a write takes an integer literal, a parameter, a variable bound by UNWIND or WITH, a row field (row.tick), an indexed list parameter ($ticks[i]) or NULL";
 const NARROW_MERGE: &str = "MERGE matches nodes by kala_handle only; put other properties in ON CREATE SET / ON MATCH SET or use MATCH … SET";
 
 impl Parser<'_> {
@@ -59,6 +59,7 @@ impl Parser<'_> {
         let explicit_write_tick = if self.kw("AT") {
             self.need_kw("TICK")?;
             let start = self.token().start;
+            self.write_tick_at = Some(start);
             // Whatever else stands here, the author needs the rule.
             match self.item().ok() {
                 Some(tick) if write_tick_shape(&tick, &row_bindings(&clauses)) => Some(tick),

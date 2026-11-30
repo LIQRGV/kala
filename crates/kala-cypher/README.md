@@ -311,7 +311,9 @@ write clauses, `AT TICK` takes one of: an integer literal, a parameter, a
 variable bound by `UNWIND` or `WITH`, a row field (`row.tick`), an indexed
 list parameter (`$ticks[i]`), or NULL. Anything else (an aggregate, a
 function call, a graph property such as `n.age`) is a syntax error at the
-tick. Each integer selects that row's write tick.
+tick. `row.tick` must really be a row field: if the UNWIND variable is also
+used whole (so it holds values or entities, not map rows) or was renamed by
+a WITH, `variable.key` would be a graph property and gets the same error. Each integer selects that row's write tick.
 NULL uses the read-side tick if supplied, then the transaction default,
 then the transaction's starting latest tick. A trailing integer literal or
 scalar tick parameter also supplies the MATCH tick when MATCH has none.

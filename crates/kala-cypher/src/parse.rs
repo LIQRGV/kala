@@ -15,6 +15,7 @@ pub(crate) fn parse(text: &str) -> Result<Statement, CypherError> {
         copied: 0,
         write_values: false,
         property_indexes: Vec::new(),
+        write_tick_at: None,
     };
     let mut statement = p.query()?;
     // Which `variable.key` is a row field is known only after the whole
@@ -32,6 +33,24 @@ pub(crate) fn parse(text: &str) -> Result<Statement, CypherError> {
             "[ is not supported yet on a graph property (its values are an unordered set); index a list parameter, a list variable or a row field",
         )
     })?;
+    // A `variable.key` in a write tick was admitted as a row field. If it
+    // is still a property now, the variable holds something else (entities
+    // of a list, a value a WITH renamed) and the tick would be read from
+    // the graph.
+    if let Statement::Write(write) = &statement
+        && let Some(tick) = &write.tick
+    {
+        let mut properties = Vec::new();
+        tick.attributes(&mut properties);
+        if !properties.is_empty() {
+            return Err(CypherError::new(
+                text,
+                p.write_tick_at.unwrap_or(0),
+                ErrorKind::Syntax,
+                writes::WRITE_TICK_RULE,
+            ));
+        }
+    }
     Ok(statement)
 }
 struct Parser<'a> {
@@ -46,6 +65,8 @@ struct Parser<'a> {
     write_values: bool,
     /// Where each `[` follows or holds a `variable.key`, with that operand.
     property_indexes: Vec<(usize, (String, String))>,
+    /// Where a write's own `AT TICK` expression starts.
+    write_tick_at: Option<usize>,
 }
 /// How much a query's comparison chains may duplicate in total: a middle
 /// operand is copied into two comparisons, and nested chains would otherwise

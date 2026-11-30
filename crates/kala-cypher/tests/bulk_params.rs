@@ -557,3 +557,31 @@ fn a_row_error_names_the_input_row_or_says_result_row_when_it_cannot_be_traced()
     );
     assert!(error.starts_with("result row 1: "), "{error}");
 }
+
+#[test]
+fn a_write_tick_cannot_read_a_property_of_an_unwound_entity() {
+    // `p` is used whole, so it holds values (here: entities), not map rows:
+    // `p.age` would be a graph property read choosing the write's tick.
+    for text in [
+        "UNWIND $ids AS p MATCH (m:NPC) WHERE m.located_in = p SET m.flag = true AT TICK p.age",
+        "UNWIND $ids AS p MATCH (m:NPC {located_in: p}) SET m.flag = true AT TICK p.age",
+        "UNWIND $ids AS p MATCH (m:NPC) SET m.flag = true AT TICK p.age RETURN p",
+        "UNWIND $rows AS row WITH row AS r MATCH (m:NPC) SET m.flag = true AT TICK row.tick",
+    ] {
+        let error = kala_cypher::parse_statement(text).expect_err(text);
+        assert!(
+            error.message.contains("AT TICK on a write takes"),
+            "{text}: {error}"
+        );
+        assert_eq!(
+            error.offset,
+            text.find("p.age").or(text.find("row.tick")).unwrap(),
+            "{text}"
+        );
+    }
+    // A real row field still is one.
+    kala_cypher::parse_statement(
+        "UNWIND $rows AS row MATCH (m:NPC {kala_handle: row.h}) SET m.flag = true AT TICK row.tick",
+    )
+    .unwrap();
+}
