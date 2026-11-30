@@ -116,8 +116,13 @@ twice in one clause is a syntax error); a later MATCH reusing `r` constrains it
 to the same edge.
 
 `kala_handle` is the permanent, read-only world handle, looked up through the
-handle index for a string literal or a `$parameter`; `handle` is ordinary
-data. Unknown labels/types match nothing; unknown properties yield NULL,
+handle index when a pattern's property map gives it a string literal, a
+`$parameter`, a value an earlier clause bound (`UNWIND $hs AS h MATCH (n
+{kala_handle: h})`) or a map row's field (`UNWIND $rows AS row MATCH (a
+{kala_handle: row.src}), (b {kala_handle: row.dst})`): one lookup per row,
+whatever the world's size. A `WHERE n.kala_handle = …` comparison is an
+ordinary filter over the nodes the pattern scans, for every kind of value;
+put the handle in the property map. `handle` is ordinary data. Unknown labels/types match nothing; unknown properties yield NULL,
 including names not yet defined at the requested canon. Name resolution uses
 the latest name table, as elsewhere in Kala.
 

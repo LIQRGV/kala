@@ -822,6 +822,24 @@ impl Compiler<'_> {
                         handles.insert((position, i));
                         continue;
                     }
+                    // A map row's field: evaluate it into a slot of the row,
+                    // then seek by it, as for a bound value. Without this
+                    // every row would scan every node.
+                    Expr::RowField { parameter, key, .. } => {
+                        if self.bound.contains(v) {
+                            continue;
+                        }
+                        self.field(parameter, key, ValueType::Str)?;
+                        let field = self.expr(value)?;
+                        let handle = self.bind_fresh(field);
+                        self.row(RowAction::NodeByHandle {
+                            var: v.clone(),
+                            handle,
+                        });
+                        self.bound.insert(v.clone());
+                        handles.insert((position, i));
+                        continue;
+                    }
                     // Other values stay ordinary (never-equal) property filters.
                     _ => continue,
                 };

@@ -363,3 +363,94 @@ fn a_row_field_compared_with_a_ref_attribute_is_typed_as_an_entity() {
         );
     }
 }
+
+fn rows_of(fields: &[(&str, Vec<String>)]) -> QueryParams {
+    let n = fields[0].1.len();
+    let rows = (0..n)
+        .map(|i| {
+            fields
+                .iter()
+                .map(|(key, column)| ((*key).to_owned(), Value::Str(column[i].clone()).into()))
+                .collect::<BTreeMap<String, Datum>>()
+        })
+        .collect();
+    let mut p = QueryParams::new();
+    p.insert_rows("rows".into(), rows).unwrap();
+    p
+}
+
+#[test]
+fn a_row_field_handle_seeks_its_node_instead_of_scanning_every_node() {
+    let mut w = World::in_memory(Schema::new().node_type("NPC")).unwrap();
+    // More nodes than 40 rows could scan under the 100,000-row limit.
+    for chunk in 0..31 {
+        let ops: String = (0..100)
+            .map(|i| format!("[:create :NPC :npc_{}]", chunk * 100 + i))
+            .collect();
+        kala_datalog::apply::execute(
+            &mut w,
+            &kala_datalog::parse_write(&format!("[{ops}]")).unwrap(),
+            None,
+        )
+        .unwrap();
+    }
+    let explain = |text: &str| {
+        kala_cypher::prepare(&w, text)
+            .unwrap_or_else(|e| panic!("{text}: {e}"))
+            .plan
+            .explain(&w)
+    };
+    let one = explain("UNWIND $rows AS row MATCH (n {kala_handle: row.h}) RETURN n");
+    assert!(one.contains("Row seek ?n by handle"), "{one}");
+    assert!(!one.contains("Row nodes"), "{one}");
+    let two = explain(
+        "UNWIND $rows AS row MATCH (a {kala_handle: row.src}), (b {kala_handle: row.dst}) RETURN a, b",
+    );
+    assert!(
+        two.contains("Row seek ?a by handle") && two.contains("Row seek ?b by handle"),
+        "{two}"
+    );
+    assert!(!two.contains("Row nodes"), "{two}");
+
+    let handles = |from: usize| {
+        (0..40)
+            .map(|i| format!("npc_{}", from + i))
+            .collect::<Vec<_>>()
+    };
+    let found = kala_query::run_with(
+        &w,
+        &kala_cypher::prepare(
+            &w,
+            "UNWIND $rows AS row MATCH (n {kala_handle: row.h}) RETURN n",
+        )
+        .unwrap()
+        .plan,
+        &rows_of(&[("h", handles(0))]),
+        RunOptions::default(),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(found.rows.len(), 40);
+
+    // The loader's edge import, and MERGE by a row's handle.
+    let params = rows_of(&[("src", handles(0)), ("dst", handles(1000))]);
+    let report = write(
+        &mut w,
+        "UNWIND $rows AS row MATCH (a {kala_handle: row.src}), (b {kala_handle: row.dst}) CREATE (a)-[:knows]->(b) AT TICK 5",
+        &params,
+    )
+    .unwrap();
+    assert_eq!(report.changed, 40);
+    let (a, b) = (
+        w.entity_by_handle("npc_39").unwrap(),
+        w.entity_by_handle("npc_1039").unwrap(),
+    );
+    assert_eq!(w.as_of(a, "knows", Tick(5)).unwrap(), [Value::Ref(b)]);
+    let merged = write(
+        &mut w,
+        "UNWIND $rows AS row MERGE (n:NPC {kala_handle: row.src}) SET n.seen = true AT TICK 6",
+        &params,
+    )
+    .unwrap();
+    assert_eq!(merged.changed, 40);
+}
