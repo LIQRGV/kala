@@ -31,6 +31,11 @@ impl Error {
     pub(crate) fn parameter_limit(&self) -> bool {
         matches!(*self, Self::ROW_COUNT | Self::ROW_BYTES)
     }
+    /// The parameters' decoded size passed the memory budget: a cap on the
+    /// request, where the row count is a property of the table's shape.
+    pub(crate) fn parameter_budget(&self) -> bool {
+        *self == Self::ROW_BYTES
+    }
 }
 
 /// Encode one value with the standard limits.

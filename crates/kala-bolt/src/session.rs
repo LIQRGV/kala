@@ -210,7 +210,12 @@ impl Session<'_> {
         let value = match value {
             Ok(v) => v,
             Err(e) if e.parameter_limit() => {
-                return Ok(Some(Err(Failure::new(crate::error::TYPE, e.0))));
+                let code = if e.parameter_budget() {
+                    INVALID
+                } else {
+                    crate::error::TYPE
+                };
+                return Ok(Some(Err(Failure::new(code, e.0))));
             }
             Err(_) => {
                 let _ = self.send(

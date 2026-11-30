@@ -370,6 +370,7 @@ ignored. Fields omit the variable's `?`; aggregate names retain their text.
 | Cypher/Datalog syntax or unsupported language | `Neo.ClientError.Statement.SyntaxError` (located when available) |
 | Missing parameter | `Neo.ClientError.Statement.ParameterMissing` |
 | Parameter type mismatch | `Neo.ClientError.Statement.TypeError` |
+| Parameters over the 16 MiB parameter memory budget (while decoding or binding) | `Neo.ClientError.Request.Invalid` |
 | Query/enrichment limits or cancellation | `Neo.ClientError.Statement.ExecutionFailed` |
 | Authentication failure | `Neo.ClientError.Security.Unauthorized` (connection closes) |
 | Missing database privilege | `Neo.ClientError.Security.Forbidden` |
@@ -873,8 +874,9 @@ allocating it, against a 16 MiB parameter memory budget: every list (plain,
 nested, or a table of map rows) at one decoded value per element, every
 string by its bytes, and map containers and field entries. A list of
 one-byte integers that fits the message limit can exceed it; that RUN is a
-TypeError (`RUN parameters exceed the parameter memory budget`) and the
-connection stays usable. Binding charges list parameters the same way
+`Neo.ClientError.Request.Invalid` (`RUN parameters exceed the parameter
+memory budget`; nothing is mistyped, a cap was passed) and the connection
+stays usable. Binding charges list parameters the same way
 against the 16 MiB transaction budget.
 
 A table of map rows has two limits: 10,000 rows, and those two 16 MiB
@@ -889,9 +891,10 @@ Binding is the tighter one. 10,000 rows of 16 fields fit while keys plus
 string values average about 7 bytes a field (3-character keys with integers
 and short strings); with 8-byte keys and 8-byte strings in half the fields a
 16-field table fits about 9,500 rows, an 8-field one all 10,000. A table
-over a budget is refused before it is materialized (`RUN parameters exceed
-the parameter memory budget` while decoding, `map rows exceed the 16 MiB
-parameter budget` while binding); send it in two statements. The idle clock starts when a
+over a budget is refused before it is materialized, as
+`Neo.ClientError.Request.Invalid` (`RUN parameters exceed the parameter
+memory budget` while decoding, `map rows exceed the 16 MiB parameter budget`
+or `list parameters exceed the 16 MiB parameter budget` while binding); send it in two statements. The idle clock starts when a
 response has been sent and stops when the next request has arrived: a statement
 or COMMIT that takes longer than `--tx-idle-timeout` is not idle and is bounded
 by `--tx-timeout` (or the client's shorter `tx_timeout`) only. A request's

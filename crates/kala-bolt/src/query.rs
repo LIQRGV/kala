@@ -394,10 +394,13 @@ pub(crate) fn parameters(
                 .transpose()
         })
         .map_err(|e| {
-            let code = if matches!(e, kala_lang::params::BindError::Missing(_)) {
-                MISSING
-            } else {
-                TYPE
+            use kala_lang::params::BindError;
+            let code = match e {
+                BindError::Missing(_) => MISSING,
+                // A cap on what a request may carry, like the other
+                // parameter and transaction caps; nothing is mistyped.
+                BindError::Budget(_) => crate::error::INVALID,
+                _ => TYPE,
             };
             Failure::new(code, e.to_string())
         })

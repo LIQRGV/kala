@@ -165,7 +165,7 @@ impl ParamPolicy {
                 // whole `Datum`, however small it was on the wire.
                 *remaining = remaining
                     .checked_sub(xs.len().saturating_mul(std::mem::size_of::<Datum>()))
-                    .ok_or(BindError::Invalid(
+                    .ok_or(BindError::Budget(
                         "list parameters exceed the 16 MiB parameter budget",
                     ))?;
                 return xs
@@ -243,7 +243,7 @@ fn wrong(kind: &ParamKind) -> BindError {
 }
 
 fn charge_map(remaining: &mut usize, size: usize) -> Result<(), BindError> {
-    *remaining = remaining.checked_sub(size).ok_or(BindError::Invalid(
+    *remaining = remaining.checked_sub(size).ok_or(BindError::Budget(
         "map rows exceed the 16 MiB parameter budget",
     ))?;
     Ok(())
@@ -314,6 +314,9 @@ pub enum BindError {
         field: Option<RowField>,
     },
     Invalid(&'static str),
+    /// The supplied parameters would take more memory than a statement may
+    /// bind. Nothing is mistyped: a cap on the request, not a type error.
+    Budget(&'static str),
 }
 
 /// Location of a refused map-row field, without the supplied value.
@@ -391,7 +394,7 @@ impl std::fmt::Display for BindError {
                 Ok(())
             }
             Self::Row(message) => f.write_str(message),
-            Self::Invalid(message) => f.write_str(message),
+            Self::Invalid(message) | Self::Budget(message) => f.write_str(message),
         }
     }
 }
@@ -610,7 +613,7 @@ mod tests {
         assert!(matches!(convert(flat.clone(), 4 * cell), Ok(0)));
         assert!(matches!(
             convert(flat, 4 * cell - 1),
-            Err(BindError::Invalid(message)) if message.contains("parameter budget")
+            Err(BindError::Budget(message)) if message.contains("parameter budget")
         ));
         // Two inner lists of two: 2 + 2 * 2 cells.
         let nested = serde_json::json!([[1, 2], [3, 4]]);

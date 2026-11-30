@@ -1548,15 +1548,19 @@ fn bulk_params_plain_list_parameters_count_against_the_run_parameter_budget() {
     // 600,000 one-byte integers fit in a 1 MiB message and decode to well
     // over the 16 MiB parameter budget.
     let (code, message) = failure(&mut c, size, list(600_000), map(&[]));
-    assert_eq!(code, "Neo.ClientError.Statement.TypeError", "{message}");
+    assert_eq!(code, "Neo.ClientError.Request.Invalid", "{message}");
     assert!(message.contains("parameter memory budget"), "{message}");
+    // A list that fits the decode budget and not the bind budget.
+    let (code, message) = failure(&mut c, size, list(300_000), map(&[]));
+    assert_eq!(code, "Neo.ClientError.Request.Invalid", "{message}");
+    assert!(message.contains("16 MiB parameter budget"), "{message}");
     // Nested lists are charged at every level.
     let nested = map(&[(
         "xs",
         Value::List(vec![Value::List(vec![Value::Integer(1); 60_000]); 10]),
     )]);
     let (code, message) = failure(&mut c, size, nested, map(&[]));
-    assert_eq!(code, "Neo.ClientError.Statement.TypeError", "{message}");
+    assert_eq!(code, "Neo.ClientError.Request.Invalid", "{message}");
     // The connection survives, and an ordinary bulk list is unaffected.
     c.run(size, list(100_000), map(&[]));
     assert_eq!(c.pull(-1).0, vec![vec![Value::Integer(100_000)]]);
@@ -1636,7 +1640,7 @@ fn bulk_params_ten_thousand_rows_of_sixteen_fields_fit_the_parameter_budget() {
         "UNWIND $rows AS row RETURN count(*)",
         wide_rows(10_000, 40),
     );
-    assert_eq!(code, "Neo.ClientError.Statement.TypeError", "{message}");
+    assert_eq!(code, "Neo.ClientError.Request.Invalid", "{message}");
     assert!(message.contains("parameter memory budget"), "{message}");
     assert_eq!(
         c.query("WITH 1 AS x RETURN x"),
@@ -1655,7 +1659,7 @@ fn bulk_params_ten_thousand_rows_of_sixteen_fields_fit_the_parameter_budget() {
         "UNWIND $rows AS row RETURN count(*)",
         supplied_rows(big),
     );
-    assert_eq!(code, "Neo.ClientError.Statement.TypeError", "{message}");
+    assert_eq!(code, "Neo.ClientError.Request.Invalid", "{message}");
     assert!(message.contains("parameter memory budget"), "{message}");
 }
 
