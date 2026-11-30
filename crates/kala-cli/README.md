@@ -931,6 +931,9 @@ A value is read as JSON only when it is exactly `null` or starts with `[` or
 `"`; a direct `UNWIND $rows` source (a list of map rows) is JSON when it
 starts, after any whitespace, with `[`, `{` or `"`. Any other text is the
 value itself, so `--param 'x={draft}'` and `--param 'note= [x'` are strings.
+The `--param` texts of one `kala query --lang cypher` may total 1 MiB; those
+of `kala transact` count toward the 16 MiB transaction budget, in either
+language.
 A refused value names its parameter and the kind its position takes
 (``unknown entity `gregg`: not a handle or an ID of this world (parameter `?who`)``).
 JSON keeps the existing document/column/row shape; NULL cells are

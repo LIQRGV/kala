@@ -403,7 +403,9 @@ impl ParamPolicy {
                 "parameters exceed the 16 MiB transaction limit",
             ));
         }
-        if self.lists && size > 1 << 20 {
+        // The 1 MiB cap is a query's. A write statement's parameters count
+        // toward the 16 MiB transaction budget checked above.
+        if reject_unused && self.lists && size > 1 << 20 {
             return Err(BindError::Invalid("query parameters exceed 1 MiB"));
         }
         let mut texts = std::collections::BTreeMap::new();
@@ -520,6 +522,30 @@ fn numeric_float(s: &str) -> Option<f64> {
 mod tests {
     use super::*;
     use kala_core::Schema;
+
+    #[test]
+    fn the_one_mebibyte_text_cap_is_for_queries_and_writes_use_the_transaction_budget() {
+        let world = World::in_memory(Schema::new()).unwrap();
+        let kinds = [("note".to_owned(), ParamKind::Scalar)];
+        let text = |bytes: usize| [("note".to_owned(), "x".repeat(bytes))];
+        for policy in [ParamPolicy::COLLECTIONS, ParamPolicy::SCALARS] {
+            // A write statement's parameters: up to the 16 MiB budget.
+            assert!(
+                policy
+                    .bind_write_text(&world, &kinds, &text((1 << 20) + 1))
+                    .is_ok()
+            );
+            let over = policy
+                .bind_write_text(&world, &kinds, &text(MAX_STAGED_BYTES + 1))
+                .unwrap_err();
+            assert!(over.to_string().contains("16 MiB"), "{over}");
+        }
+        // A Cypher query's parameters keep the 1 MiB cap.
+        let query = ParamPolicy::COLLECTIONS
+            .bind_text(&world, &kinds, &text(1 << 20))
+            .unwrap_err();
+        assert_eq!(query.to_string(), "query parameters exceed 1 MiB");
+    }
 
     #[test]
     fn a_list_parameter_is_charged_per_element_at_every_level() {
