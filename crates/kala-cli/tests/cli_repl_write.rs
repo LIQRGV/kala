@@ -504,3 +504,27 @@ fn bulk_params_local_errors_are_the_literal_forms() {
         stderr(&o)
     );
 }
+
+#[test]
+fn bulk_params_repl_reports_the_syntax_error_after_a_write_form() {
+    let f = build(EMPTY);
+    let before = std::fs::read(&f.path).unwrap();
+    let session = repl(
+        &f,
+        ".param who greg\n[:assert ?who :age 4 :at 301] garbage(\n.quit\n",
+        &["--write"],
+    );
+    let shown = format!("{}{}", stdout(&session), stderr(&session));
+    assert!(!shown.contains("expected one write transaction"), "{shown}");
+    assert!(shown.contains("line 1, column "), "{shown}");
+    assert_eq!(std::fs::read(&f.path).unwrap(), before);
+    // Two well-formed forms are still told apart from one.
+    let session = repl(
+        &f,
+        "[:assert :greg :age 4 :at 301] [:assert :greg :age 5 :at 302]\n.quit\n",
+        &["--write"],
+    );
+    let shown = format!("{}{}", stdout(&session), stderr(&session));
+    assert!(shown.contains("expected one write transaction"), "{shown}");
+    assert_eq!(std::fs::read(&f.path).unwrap(), before);
+}

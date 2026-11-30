@@ -249,7 +249,10 @@ impl<'a> Session<'a> {
                     .next()
                     .ok_or_else(|| user("expected a write form"))?
                     .map_err(|e| user(e.to_string()))?;
-                if forms.next().is_some() {
+                // What follows the form may be a second form or text that
+                // does not parse: say which.
+                if let Some(next) = forms.next() {
+                    next.map_err(|e| user(e.to_string()))?;
                     return Err(user("expected one write transaction"));
                 }
                 self.catch_up()?;
