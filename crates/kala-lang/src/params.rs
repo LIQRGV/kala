@@ -524,7 +524,19 @@ impl ParamPolicy {
             ParamKind::Tick | ParamKind::NullableTick | ParamKind::Value(ValueType::I64) => {
                 Input::Integer(s.parse().map_err(|_| wrong(kind))?)
             }
-            ParamKind::Value(ValueType::F64) => Input::Float(s.parse().map_err(|_| wrong(kind))?),
+            // Integer text is an integer first, so the one rule for an
+            // integer where an f64 is declared applies (exact up to 2^53):
+            // parsed straight to a float, `9007199254740993` would be
+            // silently rounded. Integer text too large for an i64 is no
+            // exact f64 either.
+            ParamKind::Value(ValueType::F64) => {
+                let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    Input::Integer(s.parse().map_err(|_| wrong(kind))?)
+                } else {
+                    Input::Float(s.parse().map_err(|_| wrong(kind))?)
+                }
+            }
             ParamKind::Value(ValueType::Bool) => Input::Bool(s.parse().map_err(|_| wrong(kind))?),
             ParamKind::Entity | ParamKind::Reference | ParamKind::Value(ValueType::Ref) => {
                 typed_id(s).map_or(Input::String(s), Input::Entity)

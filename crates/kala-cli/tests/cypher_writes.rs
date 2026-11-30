@@ -693,3 +693,53 @@ fn cli_parameter_text_that_parses_as_an_id_is_that_id_and_a_json_string_is_a_han
     let o = transact(&fx.path, &input, &["--param", "p=varrow"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
 }
+
+#[test]
+fn integer_text_for_an_f64_parameter_follows_the_exact_integer_rule() {
+    let fx = common::varrow();
+    let input = fx.dir.path().join("form");
+    fs::write(&input, "[:attribute :w :f64]").unwrap();
+    fx.text("transact", &[input.to_str().unwrap()]);
+    fs::write(&input, "[:assert :greg :w ?a :at ?t]").unwrap();
+    let run = |a: &str, t: &str| {
+        fx.run(
+            "transact",
+            &[
+                input.to_str().unwrap(),
+                "--param",
+                &format!("a={a}"),
+                "--param",
+                &format!("t={t}"),
+            ],
+        )
+    };
+    let before = fs::read(&fx.path).unwrap();
+    // 2^53 + 1 has no exact f64: refused, as the literal form is.
+    for a in [
+        "9007199254740993",
+        "-9007199254740993",
+        "99999999999999999999",
+    ] {
+        let o = run(a, "701");
+        assert_ne!(code(&o), 0, "{a} was accepted");
+        assert!(stderr(&o).contains("`?a`"), "{}", stderr(&o));
+    }
+    assert!(fs::read(&fx.path).unwrap() == before);
+    for (tick, a, stored) in [
+        (701, "9007199254740992", 9_007_199_254_740_992.0),
+        (702, "2", 2.0),
+        (703, "2.5", 2.5),
+        (704, "1e3", 1000.0),
+    ] {
+        let o = run(a, &tick.to_string());
+        assert_eq!(code(&o), 0, "{a}: {}", stderr(&o));
+        let w = kala_core::World::open_read_only(&fx.path).unwrap();
+        let greg = w.entity_by_handle("greg").unwrap();
+        assert!(
+            w.as_of(greg, "w", kala_core::Tick(tick))
+                .unwrap()
+                .contains(&kala_core::Value::f64(stored).unwrap()),
+            "{a}"
+        );
+    }
+}
