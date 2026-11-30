@@ -112,10 +112,11 @@ pub(crate) fn write_error(error: write::WriteError, read: bool) -> Failure {
             "the system database is written only with kala user",
         ),
         _ => {
-            let code = if matches!(error.cause, write::Failure::SameTick(_)) {
-                CONSTRAINT
-            } else {
-                SEMANTIC
+            let code = match error.cause {
+                write::Failure::SameTick(_) => CONSTRAINT,
+                // What a parameter may be, given the schema: a type error.
+                write::Failure::UntypedString { .. } => TYPE,
+                _ => SEMANTIC,
             };
             store_rule(code, error.to_string(), read)
         }

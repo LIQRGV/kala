@@ -89,9 +89,9 @@ fn reference(tx: &Txn<'_>, i: &Item) -> Result<EntityId, Failure> {
 }
 fn subject(tx: &Txn<'_>, v: &WriteValue) -> Result<EntityId, Failure> {
     match v {
-        WriteValue::Bound(Value::Str(s)) => bound_reference(tx, s),
-        WriteValue::Bound(Value::Ref(id)) => Ok(*id),
-        WriteValue::Bound(_) => Err(Failure::ExpectedReference),
+        WriteValue::Bound(Value::Str(s), _) => bound_reference(tx, s),
+        WriteValue::Bound(Value::Ref(id), _) => Ok(*id),
+        WriteValue::Bound(..) => Err(Failure::ExpectedReference),
         WriteValue::Scalar(Item::Id(s, _)) => tx
             .parse_id(s)
             .ok_or_else(|| Failure::UnknownEntity(s.clone())),
@@ -112,10 +112,10 @@ fn value(
     expected: Option<kala_core::ValueType>,
 ) -> Result<Value, Failure> {
     Ok(match v {
-        WriteValue::Bound(_) if expected == Some(kala_core::ValueType::Ref) => {
+        WriteValue::Bound(..) if expected == Some(kala_core::ValueType::Ref) => {
             Value::Ref(subject(tx, v)?)
         }
-        WriteValue::Bound(v) => v.clone(),
+        WriteValue::Bound(v, _) => v.clone(),
         WriteValue::Scalar(Item::Str(s, _)) => Value::Str(s.clone()),
         WriteValue::Scalar(Item::Int(n, _)) => Value::I64(*n),
         WriteValue::Scalar(Item::Float(n, _)) => {
@@ -126,19 +126,35 @@ fn value(
     })
 }
 
+/// The value an operation writes to attribute `name`, decided when the
+/// operation is staged: a parameter takes the type the transaction's schema
+/// gives the attribute at this moment, whatever earlier operations of the
+/// form (or earlier forms of the transaction) really declared.
+///
+/// A string parameter for an attribute nobody has defined by now is
+/// refused. A literal says what it is (`:edwin` declares a relationship,
+/// `"edwin"` a string property); a parameter holding `edwin` could be
+/// either, and guessing "string" would store a loader's relationships as
+/// text. The failure aborts the transaction, so nothing of the form is
+/// written.
 fn attribute_value(tx: &Txn<'_>, v: &WriteValue, name: &str) -> Result<Value, Failure> {
-    let expected = if matches!(v, WriteValue::Bound(_)) {
-        let world = tx.base_world();
-        world.attribute(name).map(|d| d.value_type).or_else(|| {
-            world
-                .at_canon(world.latest_tx())
-                .resolve_attribute(name)
-                .ok()
-                .map(|(d, _)| d.value_type)
-        })
-    } else {
-        None
+    let WriteValue::Bound(bound, parameter) = v else {
+        return value(tx, v, None);
     };
+    let world = tx.base_world();
+    let expected = world.attribute(name).map(|d| d.value_type).or_else(|| {
+        world
+            .at_canon(world.latest_tx())
+            .resolve_attribute(name)
+            .ok()
+            .map(|(d, _)| d.value_type)
+    });
+    if expected.is_none() && matches!(bound, Value::Str(_)) {
+        return Err(Failure::UntypedString {
+            parameter: parameter.clone(),
+            attribute: name.to_owned(),
+        });
+    }
     value(tx, v, expected)
 }
 
@@ -275,7 +291,7 @@ pub fn stage_with(
                     let mut resolved = Vec::with_capacity(values.len());
                     for v in values {
                         if let WriteValue::Scalar(Item::Str(s, _))
-                        | WriteValue::Bound(Value::Str(s)) = v
+                        | WriteValue::Bound(Value::Str(s), _) = v
                         {
                             remaining = remaining
                                 .checked_sub(s.len())

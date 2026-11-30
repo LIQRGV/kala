@@ -36,6 +36,13 @@ pub enum Failure {
     SystemWorld,
     /// Empty replacements cannot infer an attribute's type.
     EmptyUnknownAttribute(String),
+    /// A string supplied as a parameter for an attribute that is not
+    /// defined when the operation is staged: it cannot say whether it is a
+    /// handle (a relationship) or text, so nothing can be inferred from it.
+    UntypedString {
+        parameter: String,
+        attribute: String,
+    },
     /// Events can only be removed from canon through a correction.
     SetEvent(String),
     /// Replacement work exceeded the documented per-form budget.
@@ -112,6 +119,17 @@ impl std::fmt::Display for WriteError {
                 "cannot set unknown attribute :{} to []; declare it first",
                 crate::Echo(name)
             ),
+            Failure::UntypedString {
+                parameter,
+                attribute,
+            } => {
+                let attribute = crate::Echo(attribute);
+                write!(
+                    f,
+                    "string parameter ?{} is written to :{attribute}, which is not declared: a string cannot say whether it is a handle or text; declare the attribute first ([:attribute :{attribute} :ref] or [:attribute :{attribute} :string])",
+                    crate::Echo(parameter)
+                )
+            }
             Failure::SetEvent(name) => write!(
                 f,
                 "cannot set event :{}: events are never retracted; use [:correct …]",

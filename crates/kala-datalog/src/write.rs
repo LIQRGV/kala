@@ -250,7 +250,14 @@ fn value(
     vars: &mut Bindings<'_>,
 ) -> Result<WriteValue, DatalogError> {
     if let Some(v) = vars.take(&f, position)? {
-        return Ok(WriteValue::Bound(v));
+        let name = match &f {
+            Form::Atom {
+                tok: Tok::Var(name),
+                ..
+            } => name.clone(),
+            _ => String::new(),
+        };
+        return Ok(WriteValue::Bound(v, name));
     }
     if matches!(&f, Form::Seq { .. }) {
         let (items, span) = vector(f)?;

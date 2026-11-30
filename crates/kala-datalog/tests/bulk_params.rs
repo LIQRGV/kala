@@ -210,12 +210,12 @@ fn two_birds() -> World {
 }
 
 #[test]
-fn a_string_parameter_for_an_undeclared_attribute_is_refused_before_staging() {
+fn a_string_parameter_for_an_undeclared_attribute_is_refused_and_writes_nothing() {
     let pair = Params::from([
         ("a".into(), Value::Str("rook".into())),
         ("b".into(), Value::Str("wren".into())),
     ]);
-    let world = two_birds();
+    let mut world = two_birds();
     let before = world.latest_tx();
     for text in [
         "[:assert ?a :friend_of ?b :at 700]",
@@ -225,8 +225,17 @@ fn a_string_parameter_for_an_undeclared_attribute_is_refused_before_staging() {
         // The first use decides; a literal after it cannot rescue it.
         "[[:assert ?a :friend_of ?b :at 700] [:assert :rook :friend_of :wren :at 701]]",
     ] {
-        let error = template(text).bind(&world, &pair).unwrap_err();
-        assert_eq!(error.kind, kala_datalog::ErrorKind::TypeMismatch, "{text}");
+        // Decided when the operation is staged, on the schema the
+        // transaction has by then; the failed form writes nothing.
+        let form = template(text).bind(&world, &pair).unwrap();
+        let error = execute(&mut world, &form, None).unwrap_err();
+        assert!(
+            matches!(
+                error.cause,
+                kala_datalog::apply::Failure::UntypedString { .. }
+            ),
+            "{text}: {error}"
+        );
         let message = error.to_string();
         for part in [
             "?b",
@@ -353,4 +362,59 @@ fn a_string_parameter_follows_an_attribute_defined_earlier_in_the_form_or_the_tr
         bound.entries().collect::<Vec<_>>(),
         plain.entries().collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn an_earlier_op_that_declares_nothing_does_not_type_a_string_parameter() {
+    let params = Params::from([
+        ("a".into(), Value::Str("rook".into())),
+        ("n".into(), Value::I64(3)),
+    ]);
+    // A retract of an undeclared attribute is a "0 changed" no-op and an
+    // empty :set of one is an error: neither defines `:pal`.
+    for text in [
+        "[[:retract :rook :pal :wren :at 900] [:assert :wren :pal ?a :at 900]]",
+        "[[:retract :rook :pal \"wren\" :at 900] [:assert :wren :pal ?a :at 900]]",
+        "[[:retract :rook :pal ?n :at 900] [:assert :wren :pal ?a :at 900]]",
+        "[[:set :rook :pal [] :at 900] [:assert :wren :pal ?a :at 900]]",
+    ] {
+        let mut world = two_birds();
+        let before = world.latest_tx();
+        let form = template(text).bind(&world, &params);
+        let error = match form {
+            Ok(form) => execute(&mut world, &form, None).unwrap_err().to_string(),
+            Err(e) => e.to_string(),
+        };
+        assert_eq!(world.latest_tx(), before, "{text}");
+        assert!(world.attribute("pal").is_none(), "{text}");
+        if !text.contains(":set") {
+            for part in ["op 2 (:assert)", "?a", ":pal", "[:attribute :pal :ref]"] {
+                assert!(error.contains(part), "{text}: missing {part}: {error}");
+            }
+        }
+    }
+    // An op of the same vector that really declared it does type the string.
+    for (text, expected) in [
+        (
+            "[[:assert :rook :pal :wren :at 900] [:assert :wren :pal ?a :at 900]]",
+            Value::Ref(two_birds().entity_by_handle("rook").unwrap()),
+        ),
+        (
+            "[[:set :rook :pal [\"x\"] :at 900] [:assert :wren :pal ?a :at 900]]",
+            Value::Str("rook".into()),
+        ),
+        (
+            "[[:attribute :pal :string] [:retract :rook :pal \"x\" :at 900] [:assert :wren :pal ?a :at 900]]",
+            Value::Str("rook".into()),
+        ),
+    ] {
+        let mut world = two_birds();
+        apply_params(&mut world, text, &params);
+        let wren = world.entity_by_handle("wren").unwrap();
+        assert_eq!(
+            world.as_of(wren, "pal", kala_core::Tick(900)).unwrap(),
+            [expected],
+            "{text}"
+        );
+    }
 }
