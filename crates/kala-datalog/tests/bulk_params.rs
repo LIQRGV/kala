@@ -687,3 +687,71 @@ fn bind_errors_are_located_and_a_conflict_names_the_parameter_and_both_kinds() {
         assert!(conflict.contains(part), "missing {part}: {conflict}");
     }
 }
+
+#[test]
+fn a_correction_replacing_an_f64_value_with_an_integer_stores_that_f64() {
+    let weigh = || {
+        let mut w = tamed();
+        let report = execute(
+            &mut w,
+            &parse_write("[:assert :wren :w 1.5 :at 3]").unwrap(),
+            None,
+        )
+        .unwrap();
+        (w, report.entries[0])
+    };
+    let held = |w: &World| {
+        w.as_of(w.entity_by_handle("wren").unwrap(), "w", kala_core::Tick(3))
+            .unwrap()
+    };
+    // A literal, as a parameter already did.
+    let (mut literal, entry) = weigh();
+    execute(
+        &mut literal,
+        &parse_write(&format!("[:correct {} :replace :value 4]", entry.0)).unwrap(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(held(&literal), [Value::f64(4.0).unwrap()]);
+    let (mut bound, entry) = weigh();
+    let params = Params::from([
+        ("n".into(), Value::I64(i64::try_from(entry.0).unwrap())),
+        ("v".into(), Value::f64(4.0).unwrap()),
+    ]);
+    apply_params(&mut bound, "[:correct ?n :replace :value ?v]", &params);
+    assert_eq!(
+        bound.entries().collect::<Vec<_>>(),
+        literal.entries().collect::<Vec<_>>()
+    );
+    // The native API agrees: the rule lives where the stored type is known.
+    let (mut native, entry) = weigh();
+    let mut tx = native.begin();
+    tx.correct(
+        entry,
+        kala_core::Correction::Replace {
+            value: Some(Value::I64(4)),
+            tick: None,
+            op: None,
+            precision: None,
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(held(&native), [Value::f64(4.0).unwrap()]);
+    // An integer an f64 cannot hold exactly is still the type error.
+    let (mut w, entry) = weigh();
+    let error = execute(
+        &mut w,
+        &parse_write(&format!(
+            "[:correct {} :replace :value {}]",
+            entry.0,
+            (1i64 << 53) + 1
+        ))
+        .unwrap(),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("\"w\""), "{error}");
+    assert_eq!(held(&w), [Value::f64(1.5).unwrap()]);
+}
