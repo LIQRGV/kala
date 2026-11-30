@@ -17,6 +17,11 @@ pub enum ParamKind {
     Unwind(Vec<(String, ParamKind)>),
     /// An entity (or edge): used in an entity position or as a `ref` value.
     Entity,
+    /// An entity (or edge) named in a write, resolved when the write is
+    /// staged so that a handle created earlier in the transaction counts.
+    /// A transport passes a string through unresolved (it is a handle), or
+    /// supplies an ID it resolved from its own ID syntax.
+    Reference,
     /// A value of this type: used as a non-`ref` value (or compared with one).
     Value(ValueType),
     /// A tick (`:at ?t`, `(at ?t ..)`): an `i64`.

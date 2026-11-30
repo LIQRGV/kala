@@ -1735,7 +1735,7 @@ fn bulk_params_datalog_write_names_a_parameter_its_forms_do_not_use() {
 }
 
 #[test]
-fn bulk_params_a_string_that_is_a_defined_id_names_that_id_before_a_handle() {
+fn bulk_params_a_string_over_bolt_is_a_handle_and_an_id_needs_its_own_syntax() {
     let server = writable_server();
     let mut c = Client::ready(&server);
     let (varrow, id) = {
@@ -1743,38 +1743,93 @@ fn bulk_params_a_string_that_is_a_defined_id_names_that_id_before_a_handle() {
         let varrow = w.entity_by_handle("varrow").unwrap();
         (varrow, w.format_id(varrow))
     };
-    // No handle can be spelled like an ID any more, so there is no decoy.
-    let p = || map(&[("p", string(&id))]);
+    let before = world(&server).latest_tx();
+    let p = |text: &str| map(&[("p", string(text))]);
 
-    // Reads: Cypher and Datalog.
-    c.run(
+    // Reads, Cypher and Datalog: the handle finds Varrow, the ID's text is
+    // a handle nobody holds.
+    let reads = [
         "MATCH (n:CHARACTER) WHERE n.located_in = $p RETURN count(*)",
-        p(),
-        map(&[]),
-    );
-    assert_eq!(c.pull(-1).0, vec![vec![Value::Integer(4)]]);
-    c.run(
         "// kala:datalog\n[:find (count ?e) :in ?p :where [?e :located_in ?p]]",
-        p(),
+    ];
+    for query in reads {
+        c.run(query, p("varrow"), map(&[]));
+        assert_eq!(c.pull(-1).0, vec![vec![Value::Integer(4)]], "{query}");
+        let (code, message) = failure(&mut c, query, p(&id), map(&[]));
+        assert_eq!(
+            code, "Neo.ClientError.Statement.TypeError",
+            "{query}: {message}"
+        );
+        assert!(
+            message.contains("an entity (a handle"),
+            "{query}: {message}"
+        );
+    }
+    let (code, message) = failure(
+        &mut c,
+        "UNWIND $rows AS row MATCH (n:CHARACTER) WHERE n.located_in = row.p RETURN count(*)",
+        supplied_rows(vec![map(&[("p", string(&id))])]),
         map(&[]),
     );
-    assert_eq!(c.pull(-1).0, vec![vec![Value::Integer(4)]]);
+    assert_eq!(code, "Neo.ClientError.Statement.TypeError", "{message}");
 
-    // Writes: a Cypher value, a Datalog value and a Datalog subject.
+    // Writes: a string written to a ref attribute, literal or supplied, and
+    // a Datalog `?p` as a value or a subject.
+    let unknown = format!("unknown entity `{id}`");
+    for (query, params) in [
+        (
+            format!("MATCH (n {{kala_handle:'greg'}}) SET n.located_in = '{id}' AT TICK 960"),
+            map(&[]),
+        ),
+        (
+            "MATCH (n {kala_handle:'greg'}) SET n.located_in = $p AT TICK 960".to_owned(),
+            p(&id),
+        ),
+        (
+            "UNWIND $ps AS x MATCH (n {kala_handle:'greg'}) SET n.located_in = x AT TICK 960"
+                .to_owned(),
+            map(&[("ps", Value::List(vec![string(&id)]))]),
+        ),
+        (
+            "UNWIND $rows AS row MATCH (n {kala_handle:'greg'}) SET n.located_in = row.p AT TICK 960"
+                .to_owned(),
+            supplied_rows(vec![map(&[("p", string(&id))])]),
+        ),
+    ] {
+        let (_, message) = failure(&mut c, &query, params, map(&[]));
+        assert!(message.ends_with(&unknown), "{query}: {message}");
+    }
+    for query in [
+        "// kala:datalog\n[:set :edwin :located_in ?p :at 961]",
+        "// kala:datalog\n[:assert ?p :alias \"by id\" :at 961]",
+    ] {
+        let (_, message) = failure(&mut c, query, p(&id), map(&[]));
+        assert!(
+            message.ends_with(&format!("unknown entity `:{id}`")),
+            "{query}: {message}"
+        );
+    }
+    assert_eq!(world(&server).latest_tx(), before);
+
+    // The handle works in every one of those positions, and an ID is
+    // written with its own syntax: the Datalog token.
     c.run(
         "MATCH (n {kala_handle:'greg'}) SET n.located_in = $p AT TICK 960",
-        p(),
+        p("varrow"),
         map(&[]),
     );
     c.pull(-1);
     c.run(
-        "// kala:datalog\n[[:set :edwin :located_in ?p :at 961] [:assert ?p :alias \"by id\" :at 961]]",
-        p(),
+        "// kala:datalog\n[[:set :edwin :located_in ?p :at 961] [:assert ?p :alias \"by handle\" :at 961]]",
+        p("varrow"),
         map(&[]),
     );
     c.pull(-1);
+    c.query(&format!(
+        "// kala:datalog\n[[:set :mara :located_in {id} :at 962] [:assert {id} :alias \"by id\" :at 962]]"
+    ));
     let w = world(&server);
-    for (who, tick) in [("greg", 960), ("edwin", 961)] {
+    for (who, tick) in [("greg", 960), ("edwin", 961), ("mara", 962)] {
         assert_eq!(
             w.as_of(w.entity_by_handle(who).unwrap(), "located_in", Tick(tick))
                 .unwrap(),
@@ -1782,10 +1837,13 @@ fn bulk_params_a_string_that_is_a_defined_id_names_that_id_before_a_handle() {
             "{who}"
         );
     }
-    assert_eq!(
-        w.as_of(varrow, "alias", Tick(961)).unwrap(),
-        [kala_core::Value::Str("by id".into())]
-    );
+    let aliases = w.as_of(varrow, "alias", Tick(962)).unwrap();
+    for alias in ["by handle", "by id"] {
+        assert!(
+            aliases.contains(&kala_core::Value::Str(alias.into())),
+            "{aliases:?}"
+        );
+    }
 }
 
 #[path = "../../kala-lang/tests/common/id_shaped_handles.rs"]

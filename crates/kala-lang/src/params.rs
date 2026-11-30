@@ -210,16 +210,19 @@ impl ParamPolicy {
             Input::String(s)
                 if matches!(kind, ParamKind::Entity | ParamKind::Value(ValueType::Ref)) =>
             {
-                // ID first: a string that parses as an ID this world
-                // defines is that entity; anything else is a handle (also
-                // a handle that happens to be spelled like an ID).
-                Value::Ref(
-                    world
-                        .parse_id(s)
-                        .filter(|id| world.is_defined(*id))
-                        .or_else(|| world.entity_by_handle(s))
-                        .ok_or_else(|| wrong(kind))?,
-                )
+                // A string is a handle, only. An ID reaches this seam as
+                // [`Input::Entity`], from a transport that has ID syntax.
+                Value::Ref(world.entity_by_handle(s).ok_or_else(|| wrong(kind))?)
+            }
+            // Resolved when the write is staged.
+            Input::String(s) if *kind == ParamKind::Reference => Value::Str(s.into()),
+            Input::Entity(id)
+                if matches!(
+                    kind,
+                    ParamKind::Entity | ParamKind::Reference | ParamKind::Value(ValueType::Ref)
+                ) =>
+            {
+                Value::Ref(id)
             }
             Input::String(s) if *kind == ParamKind::Canon => Value::I64(
                 s.strip_prefix("tx#")
@@ -287,6 +290,9 @@ pub enum Input<'a, T> {
     Integer(i64),
     Float(f64),
     String(&'a str),
+    /// An entity the transport resolved from its own ID syntax (CLI
+    /// parameter text such as `PLACE#1`). A string never becomes one.
+    Entity(kala_core::EntityId),
     List(&'a [T]),
     Map(Box<dyn Iterator<Item = (&'a String, &'a T)> + 'a>),
     Unsupported,
@@ -358,8 +364,8 @@ pub fn expected(kind: &ParamKind) -> &'static str {
     match kind {
         ParamKind::Scalar => "a scalar value (a string, an integer, a float or a bool)",
         ParamKind::Unwind(_) => "a list, or a scalar value",
-        ParamKind::Entity | ParamKind::Value(ValueType::Ref) => {
-            "an entity (a handle or an ID of this world)"
+        ParamKind::Entity | ParamKind::Reference | ParamKind::Value(ValueType::Ref) => {
+            "an entity (a handle of this world)"
         }
         ParamKind::Value(ValueType::Str) => "a string",
         ParamKind::Value(ValueType::I64) => "an i64",
@@ -421,15 +427,24 @@ impl ParameterTree for serde_json::Value {
     }
 }
 
+/// A transport's reading of typed text as an ID (see [`ParamPolicy::bind_text`]).
+pub type TypedId<'a> = &'a dyn Fn(&str) -> Option<kala_core::EntityId>;
+
 impl ParamPolicy {
     /// CLI and REPL text syntax. Collections and quoted strings use JSON.
+    ///
+    /// Typed text may spell an ID, which a string value never is: `typed_id`
+    /// is the caller's own reading of ID syntax (`PLACE#1`), asked for the
+    /// text of a parameter in an entity position. `None` leaves the text a
+    /// handle.
     pub fn bind_text(
         self,
         world: &World,
         kinds: &[(String, ParamKind)],
         given: &[(String, String)],
+        typed_id: TypedId<'_>,
     ) -> Result<QueryParams, BindError> {
-        self.bind_text_scope(world, kinds, given, true)
+        self.bind_text_scope(world, kinds, given, true, typed_id)
     }
 
     /// A script or REPL shares its supplied names across several statements.
@@ -438,8 +453,9 @@ impl ParamPolicy {
         world: &World,
         kinds: &[(String, ParamKind)],
         given: &[(String, String)],
+        typed_id: TypedId<'_>,
     ) -> Result<QueryParams, BindError> {
-        self.bind_text_scope(world, kinds, given, false)
+        self.bind_text_scope(world, kinds, given, false, typed_id)
     }
 
     fn bind_text_scope(
@@ -448,6 +464,7 @@ impl ParamPolicy {
         kinds: &[(String, ParamKind)],
         given: &[(String, String)],
         reject_unused: bool,
+        typed_id: TypedId<'_>,
     ) -> Result<QueryParams, BindError> {
         let size = given.iter().fold(0usize, |n, (k, v)| {
             n.saturating_add(k.len()).saturating_add(v.len())
@@ -478,7 +495,7 @@ impl ParamPolicy {
         self.bind(kinds, |name, kind, remaining| {
             texts
                 .get(name)
-                .map(|s| self.convert_text(world, kind, s, remaining))
+                .map(|s| self.convert_text(world, kind, s, remaining, typed_id))
                 .transpose()
         })
     }
@@ -489,6 +506,7 @@ impl ParamPolicy {
         kind: &ParamKind,
         s: &str,
         remaining: &mut usize,
+        typed_id: TypedId<'_>,
     ) -> Result<BoundParameter, BindError> {
         if self.text_is_json(kind, s) {
             let json: serde_json::Value = serde_json::from_str(s)
@@ -508,6 +526,9 @@ impl ParamPolicy {
             }
             ParamKind::Value(ValueType::F64) => Input::Float(s.parse().map_err(|_| wrong(kind))?),
             ParamKind::Value(ValueType::Bool) => Input::Bool(s.parse().map_err(|_| wrong(kind))?),
+            ParamKind::Entity | ParamKind::Reference | ParamKind::Value(ValueType::Ref) => {
+                typed_id(s).map_or(Input::String(s), Input::Entity)
+            }
             _ => Input::String(s),
         };
         self.convert(world, kind, raw, remaining)
@@ -589,17 +610,17 @@ mod tests {
             // A write statement's parameters: up to the 16 MiB budget.
             assert!(
                 policy
-                    .bind_write_text(&world, &kinds, &text((1 << 20) + 1))
+                    .bind_write_text(&world, &kinds, &text((1 << 20) + 1), &|_| None)
                     .is_ok()
             );
             let over = policy
-                .bind_write_text(&world, &kinds, &text(MAX_STAGED_BYTES + 1))
+                .bind_write_text(&world, &kinds, &text(MAX_STAGED_BYTES + 1), &|_| None)
                 .unwrap_err();
             assert!(over.to_string().contains("16 MiB"), "{over}");
         }
         // A Cypher query's parameters keep the 1 MiB cap.
         let query = ParamPolicy::COLLECTIONS
-            .bind_text(&world, &kinds, &text(1 << 20))
+            .bind_text(&world, &kinds, &text(1 << 20), &|_| None)
             .unwrap_err();
         assert_eq!(query.to_string(), "query parameters exceed 1 MiB");
     }

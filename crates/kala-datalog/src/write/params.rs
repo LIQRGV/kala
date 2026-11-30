@@ -132,6 +132,15 @@ impl WriteTemplate {
                 // at once, as the literal `5` may: it is bound as an
                 // integer (so a float is refused by name) and the stager
                 // widens it where the attribute is f64.
+                // A handle that is created and then referred to
+                // (`[:create :NPC ?h] [:assert ?h …]`) is one string.
+                let text = |k: &ParamKind| {
+                    matches!(k, ParamKind::Reference | ParamKind::Value(ValueType::Str))
+                };
+                if text(previous) && text(&kind) {
+                    *previous = ParamKind::Value(ValueType::Str);
+                    continue;
+                }
                 let integer =
                     |k: &ParamKind| matches!(k, ParamKind::Tick | ParamKind::Value(ValueType::I64));
                 let number = |k: &ParamKind| integer(k) || *k == ParamKind::Value(ValueType::F64);
@@ -211,11 +220,11 @@ fn correction_kind(world: &World, entry: EntryId) -> ParamKind {
 
 fn value_kind(ty: ValueType) -> ParamKind {
     // Resolve reference data only when the transaction stages the write.
-    ParamKind::Value(if ty == ValueType::Ref {
-        ValueType::Str
+    if ty == ValueType::Ref {
+        ParamKind::Reference
     } else {
-        ty
-    })
+        ParamKind::Value(ty)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -231,7 +240,8 @@ pub(super) enum Position<'a> {
 impl Position<'_> {
     fn kind(self) -> ParamKind {
         match self {
-            Self::Reference | Self::Handle => ParamKind::Value(ValueType::Str),
+            Self::Reference => ParamKind::Reference,
+            Self::Handle => ParamKind::Value(ValueType::Str),
             Self::Tick => ParamKind::Tick,
             Self::Entry => ParamKind::Value(ValueType::I64),
             Self::Attribute(_) | Self::Correction(..) => ParamKind::Scalar,
@@ -269,7 +279,7 @@ fn kind_name(kind: &ParamKind) -> &'static str {
     match kind {
         ParamKind::Tick | ParamKind::NullableTick => "a tick",
         ParamKind::Canon => "a canon",
-        ParamKind::Entity | ParamKind::Value(ValueType::Ref) => "an entity",
+        ParamKind::Entity | ParamKind::Reference | ParamKind::Value(ValueType::Ref) => "an entity",
         ParamKind::Value(ValueType::Str) => "a string",
         ParamKind::Value(ValueType::I64) => "an i64",
         ParamKind::Value(ValueType::F64) => "an f64",
@@ -407,6 +417,8 @@ impl Bindings<'_> {
                 let correct = match kinds.get(name).ok_or_else(|| missing(name, *span))? {
                     ParamKind::Tick => matches!(v, Value::I64(_)),
                     ParamKind::Value(ty) => v.value_type() == *ty,
+                    // A handle, or an ID the transport read from ID syntax.
+                    ParamKind::Reference => matches!(v, Value::Str(_) | Value::Ref(_)),
                     ParamKind::Scalar => true,
                     _ => false,
                 };

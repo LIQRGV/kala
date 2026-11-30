@@ -354,8 +354,11 @@ the referenced node(s). Graph data is returned verbatim; diagnostics are
 escaped with `kala_core::must_escape` rules.
 
 RUN parameters use the front-end's inferred kinds: integers for ticks/i64,
-floats for f64, booleans, strings for strings, handles or readable IDs for
-entities, and a nonnegative integer or `tx#N`/`N` string for canon. Integers from
+floats for f64, booleans, strings for strings, handles for
+entities (a string supplied where an entity is expected is always a handle,
+in both languages: `"PLACE#1"` is looked up as a handle, which no entity can
+have, and is refused; an ID is written only as the Datalog token `PLACE#1`
+in the query text), and a nonnegative integer or `tx#N`/`N` string for canon. Integers from
 −2⁵³ through 2⁵³ can supply an f64: a parameter bound to an f64 position is
 converted at binding, and any integer a write stores in an attribute
 declared f64 (a literal, a parameter, a list element, a map-row field, in

@@ -273,14 +273,17 @@ wrong type is a type error before anything runs. A string written to a ref
 attribute (`SET c.located_in = $place`, `SET c.located_in = 'varrow'`, a
 CREATE property map) is a handle too, as in a Datalog form; a handle nobody
 holds is the `unknown entity` error. Wherever a string names an entity (a
-parameter or row field compared with a ref attribute, a string written to
-one), a formatted ID that the world defines (`PLACE#3`) is that entity
-first; any other text is a handle, including a handle spelled like an ID
-that is not defined.
+literal, a parameter, a list element or a row field written to a ref
+attribute or compared with one, a `kala_handle` lookup) it is a handle and
+nothing else. Cypher has no syntax for an ID: `SET c.located_in = 'PLACE#3'`
+looks up the handle `PLACE#3`, which no entity can have, and is ``unknown
+entity `PLACE#3` ``. (An ID is written in Datalog, as the token `PLACE#3`, or
+as CLI parameter text: `--param p=PLACE#3` for a parameter the reading part
+compares with a ref attribute.)
 
 A row field behaves the same. Where the reading part compares it with a ref
 attribute (`MATCH (c {located_in: row.place})`, `WHERE c.located_in =
-row.place`), its string is a handle or a formatted ID and names that entity;
+row.place`), its string is a handle and names that entity;
 a handle nobody holds is the same type error a scalar parameter gives, never
 an empty result. One field cannot be both: a field compared with a ref
 attribute and also used as plain data (compared with a string property,

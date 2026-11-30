@@ -934,6 +934,15 @@ value itself, so `--param 'x={draft}'` and `--param 'note= [x'` are strings.
 The `--param` texts of one `kala query --lang cypher` may total 1 MiB; those
 of `kala transact` count toward the 16 MiB transaction budget, in either
 language.
+Parameter text is typed, not a string value. Where the statement expects an
+entity (a Datalog `?who` in an entity position, a Cypher `$p` compared with
+a ref attribute, a Datalog write's subject, ref value or edge endpoint),
+text that parses as an ID is that ID (`--param p=PLACE#1`, `.param p
+PLACE#1`), which must be defined (`PLACE#999: unknown entity …` otherwise),
+and any other text is a handle (`--param p=varrow`). A JSON string
+(`--param 'p="PLACE#1"'`, a map-row field) is a string value and therefore a
+handle only, as over Bolt; so is a value a Cypher write stores
+(`SET n.located_in = $p`), whose text is a string.
 A refused value names its parameter and the kind its position takes
 (``unknown entity `gregg`: not a handle or an ID of this world (parameter `?who`)``).
 For an unknown entity in a map row, the message quotes the individual

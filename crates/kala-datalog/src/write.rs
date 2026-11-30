@@ -236,8 +236,10 @@ fn precision(f: Form) -> Result<Precision, DatalogError> {
     })
 }
 fn reference(f: Form, vars: &mut Bindings<'_>) -> Result<Item, DatalogError> {
-    if let Some(kala_core::Value::Str(s)) = vars.take(&f, Position::Reference)? {
-        return Ok(Item::Str(s, f.span()));
+    match vars.take(&f, Position::Reference)? {
+        Some(kala_core::Value::Str(s)) => return Ok(Item::Str(s, f.span())),
+        Some(kala_core::Value::Ref(id)) => return Ok(Item::Ref(id, f.span())),
+        _ => {}
     }
     match item(f)? {
         i @ (Item::Keyword(..) | Item::Id(..)) => Ok(i),

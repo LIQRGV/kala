@@ -11,6 +11,7 @@ pub fn item(i: &Item) -> String {
         Item::Keyword(k, _) => format!(":{k}"),
         Item::Id(s, _) => format!("#{s}"),
         Item::Str(s, _) => format!("{s:?}"),
+        Item::Ref(id, _) => format!("ref {id:?}"),
         Item::Int(n, _) => format!("{n}"),
         Item::Float(f, _) => format!("{f:?}f"),
         Item::Bool(b, _) => format!("{b}"),

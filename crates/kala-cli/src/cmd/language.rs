@@ -49,9 +49,12 @@ impl Language {
         kinds: &[(String, ParamKind)],
         given: &[(String, String)],
     ) -> Result<QueryParams, CliError> {
+        self.typed_ids_are_defined(world, kinds, given)?;
         self.0
             .parameter_policy()
-            .bind_write_text(world, kinds, given)
+            .bind_write_text(world, kinds, given, &|text| {
+                super::read::typed_id(world, text)
+            })
             .map_err(|e| self.bind_error(e, kinds, given))
     }
     /// Parses the `--param` texts by the kinds the prepared query declares:
@@ -63,10 +66,49 @@ impl Language {
         kinds: &[(String, ParamKind)],
         given: &[(String, String)],
     ) -> Result<QueryParams, CliError> {
+        self.typed_ids_are_defined(world, kinds, given)?;
         self.0
             .parameter_policy()
-            .bind_text(world, kinds, given)
+            .bind_text(world, kinds, given, &|text| {
+                super::read::typed_id(world, text)
+            })
             .map_err(|e| self.bind_error(e, kinds, given))
+    }
+    /// Parameter text is typed, not a string value: in an entity position,
+    /// text that parses as an ID is that ID (and anything else a handle).
+    /// An ID nothing defines is refused here with the error an ID argument
+    /// gets, before the shared binder sees it. JSON text (a quoted string,
+    /// a list, map rows) holds string values, which are handles only.
+    fn typed_ids_are_defined(
+        &self,
+        world: &World,
+        kinds: &[(String, ParamKind)],
+        given: &[(String, String)],
+    ) -> Result<(), CliError> {
+        use kala_core::ValueType;
+        let policy = self.0.parameter_policy();
+        for (name, kind) in kinds {
+            if !matches!(
+                kind,
+                ParamKind::Entity | ParamKind::Reference | ParamKind::Value(ValueType::Ref)
+            ) {
+                continue;
+            }
+            let text = given
+                .iter()
+                .find(|(n, _)| n.trim_start_matches(['?', '$']) == name)
+                .map(|(_, text)| text);
+            if let Some(text) = text
+                && !policy.text_is_json(kind, text)
+                && let Some(id) = super::read::typed_id(world, text)
+                && !world.is_defined(id)
+            {
+                return Err(super::read::entity_err(text)(
+                    kala_core::Error::UnknownEntity(id),
+                ));
+            }
+        }
+        Ok(())
     }
     /// A binding error as the author reads it. The shared seam names the
     /// parameter and the kind its position takes, never the value (over
@@ -103,8 +145,9 @@ impl Language {
             {
                 let value = escape::value(value);
                 let key = escape::value(&field.key);
+                // A string value is a handle; only typed text can be an ID.
                 return CliError::User(format!(
-                    "unknown entity `{value}`: not a handle or an ID of this world (parameter `{name}`, row {}, field `{key}`)",
+                    "unknown entity `{value}`: not a handle of this world (parameter `{name}`, row {}, field `{key}`)",
                     field.row,
                 ));
             }
@@ -120,9 +163,11 @@ impl Language {
         }
         let text = escape::value(text);
         CliError::User(match kind {
-            ParamKind::Entity | ParamKind::Value(ValueType::Ref) => format!(
-                "unknown entity `{text}`: not a handle or an ID of this world (parameter `{name}`)"
-            ),
+            ParamKind::Entity | ParamKind::Reference | ParamKind::Value(ValueType::Ref) => {
+                format!(
+                    "unknown entity `{text}`: not a handle or an ID of this world (parameter `{name}`)"
+                )
+            }
             ParamKind::Tick | ParamKind::NullableTick | ParamKind::Canon => format!(
                 "`{text}` is not {} for parameter `{name}`",
                 kala_lang::params::expected(kind)

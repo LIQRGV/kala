@@ -493,14 +493,30 @@ fn a_parameterized_retract_of_an_undeclared_attribute_is_the_literal_no_op() {
 
 #[test]
 fn an_undefined_id_is_reported_as_the_author_wrote_it() {
-    let params = Params::from([("who".into(), Value::Str("NPC#99".into()))]);
-    for text in [
-        "[[:attribute :knows :ref] [:assert :rook :knows [:id \"NPC#99\"] :at 1]]",
-        "[[:attribute :knows :ref] [:assert :rook :knows ?who :at 1]]",
-        "[:assert [:id \"NPC#99\"] :age 3 :at 1]",
-        "[:assert ?who :age 3 :at 1]",
+    // The ID token, and a parameter a transport resolved from ID syntax
+    // (CLI text), for an ID nothing defines.
+    let undefined = two_birds().parse_id("NPC#99").unwrap();
+    for (text, who) in [
+        (
+            "[[:attribute :knows :ref] [:assert :rook :knows [:id \"NPC#99\"] :at 1]]",
+            Value::Str(String::new()),
+        ),
+        (
+            "[:assert [:id \"NPC#99\"] :age 3 :at 1]",
+            Value::Str(String::new()),
+        ),
+        (
+            "[[:attribute :knows :ref] [:assert :rook :knows ?who :at 1]]",
+            Value::Ref(undefined),
+        ),
+        ("[:assert ?who :age 3 :at 1]", Value::Ref(undefined)),
+        (
+            "[[:attribute :knows :ref] [:assert :rook :knows :wren :at 1] [:assert [?who :knows :wren] :age 3 :at 1]]",
+            Value::Ref(undefined),
+        ),
     ] {
         let mut world = two_birds();
+        let params = Params::from([("who".into(), who)]);
         let form = template(text).bind(&world, &params).unwrap();
         let error = execute(&mut world, &form, None).unwrap_err().to_string();
         assert!(
@@ -509,6 +525,32 @@ fn an_undefined_id_is_reported_as_the_author_wrote_it() {
         );
         assert!(!error.contains("EntityId("), "{text}: {error}");
     }
+    // A string parameter is a handle, only: an ID's text is a handle nobody
+    // holds, also for an ID that is defined.
+    for id in ["NPC#99", "NPC#1"] {
+        let mut world = two_birds();
+        let params = Params::from([("who".into(), Value::Str(id.into()))]);
+        let form = template("[:assert ?who :age 3 :at 1]")
+            .bind(&world, &params)
+            .unwrap();
+        let error = execute(&mut world, &form, None).unwrap_err().to_string();
+        assert!(
+            error.ends_with(&format!("unknown entity `:{id}`")),
+            "{error}"
+        );
+    }
+    // An ID supplied resolved names its entity.
+    let mut world = two_birds();
+    let rook = world.entity_by_handle("rook").unwrap();
+    let params = Params::from([("who".into(), Value::Ref(rook))]);
+    let form = template("[:assert ?who :age 3 :at 1]")
+        .bind(&world, &params)
+        .unwrap();
+    execute(&mut world, &form, None).unwrap();
+    assert_eq!(
+        world.as_of(rook, "age", kala_core::Tick(1)).unwrap(),
+        [Value::I64(3)]
+    );
     // An ID this transaction defined itself is known.
     let mut world = two_birds();
     let next = world.format_id(world.entity_by_handle("wren").unwrap());
@@ -683,7 +725,7 @@ fn bind_errors_are_located_and_a_conflict_names_the_parameter_and_both_kinds() {
     );
     let conflict = outcome.unwrap_err();
     assert!(conflict.starts_with("line 1, column "), "{conflict}");
-    for part in ["?x", "a bool", "a string"] {
+    for part in ["?x", "a bool", "an entity"] {
         assert!(conflict.contains(part), "missing {part}: {conflict}");
     }
 }

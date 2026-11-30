@@ -59,21 +59,24 @@ fn kind(op: &WriteOp) -> &'static str {
         WriteOp::Set { .. } => "set",
     }
 }
-/// A parameter in a reference position: a handle, or a formatted ID. One
-/// that names nothing is the literal form's unknown-entity error, shown as
-/// the literal would be written (`:gregg`, `CHARACTER#99`).
+/// A string parameter in a reference position: a handle, only. An ID is
+/// written with its own syntax (the token `PLACE#1`, or CLI parameter text,
+/// which arrives here already resolved as a `Value::Ref`), and no handle
+/// can be spelled like one. A handle nobody holds is the literal form's
+/// unknown-entity error.
 fn bound_reference(tx: &Txn<'_>, name: &str) -> Result<EntityId, Failure> {
-    // ID first: a string that is a defined ID names that entity, even if
-    // some handle is spelled the same way.
-    defined_id(tx, name)
-        .or_else(|| tx.entity_by_handle(name))
-        .ok_or_else(|| {
-            Failure::UnknownEntity(if name.contains('#') {
-                name.to_owned()
-            } else {
-                format!(":{name}")
-            })
-        })
+    tx.entity_by_handle(name)
+        .ok_or_else(|| Failure::UnknownEntity(format!(":{name}")))
+}
+
+/// An ID a transport resolved before the write was staged: still defined
+/// as this transaction sees it.
+fn bound_id(tx: &Txn<'_>, id: EntityId) -> Result<EntityId, Failure> {
+    if tx.is_defined(id) {
+        Ok(id)
+    } else {
+        Err(Failure::UnknownEntity(tx.format_id(id)))
+    }
 }
 
 /// A formatted ID (`CHARACTER#7`, `edge#9`) that names something this
@@ -87,6 +90,7 @@ fn reference(tx: &Txn<'_>, i: &Item) -> Result<EntityId, Failure> {
     match i {
         // The edge grammar reserves a string endpoint for an already-bound parameter.
         Item::Str(name, _) => bound_reference(tx, name),
+        Item::Ref(id, _) => bound_id(tx, *id),
         Item::Keyword(s, _) => tx
             .entity_by_handle(s)
             .ok_or_else(|| Failure::UnknownEntity(format!(":{s}"))),
@@ -97,7 +101,7 @@ fn reference(tx: &Txn<'_>, i: &Item) -> Result<EntityId, Failure> {
 fn subject(tx: &Txn<'_>, v: &WriteValue) -> Result<EntityId, Failure> {
     match v {
         WriteValue::Bound(Value::Str(s), _) => bound_reference(tx, s),
-        WriteValue::Bound(Value::Ref(id), _) => Ok(*id),
+        WriteValue::Bound(Value::Ref(id), _) => bound_id(tx, *id),
         WriteValue::Bound(..) => Err(Failure::ExpectedReference),
         WriteValue::Scalar(Item::Id(s, _)) => {
             defined_id(tx, s).ok_or_else(|| Failure::UnknownEntity(s.clone()))

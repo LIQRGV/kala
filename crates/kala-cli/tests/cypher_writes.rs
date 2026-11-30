@@ -309,13 +309,8 @@ fn a_row_field_compared_with_a_ref_attribute_names_an_entity_like_a_scalar_param
             scalar,
             "{query}"
         );
-        // A formatted ID names the same entity, and NULL matches nothing.
-        let id = fx.mem.format_id(fx.mem.entity_by_handle("varrow").unwrap());
-        assert_eq!(
-            count(query, &format!(r#"rows=[{{"place":"{id}"}}]"#)),
-            scalar,
-            "{query}"
-        );
+        // NULL matches nothing. (An ID in a field is a string, so a handle
+        // nobody holds: see the typed-text test.)
         assert_eq!(count(query, r#"rows=[{"place":null}]"#), 0, "{query}");
         // An unknown handle is the scalar parameter's error, never an empty result.
         let unknown = fx.fails(
@@ -581,14 +576,11 @@ fn a_refused_text_parameter_names_the_parameter_its_kind_and_the_offending_text(
 }
 
 #[test]
-fn a_param_that_is_a_defined_id_names_that_id_before_a_handle_of_the_same_spelling() {
+fn cli_parameter_text_that_parses_as_an_id_is_that_id_and_a_json_string_is_a_handle() {
     let fx = common::varrow();
     let varrow = fx.mem.entity_by_handle("varrow").unwrap();
     let id = fx.mem.format_id(varrow);
-    let input = fx.dir.path().join("form");
-    let h = format!("h={id}");
-    let p = format!("p={id}");
-    for (lang, query) in [
+    let queries = [
         (
             "cypher",
             "MATCH (n:CHARACTER) WHERE n.located_in = $p RETURN count(*)",
@@ -597,17 +589,107 @@ fn a_param_that_is_a_defined_id_names_that_id_before_a_handle_of_the_same_spelli
             "datalog",
             "[:find (count ?e) :in ?p :where [?e :located_in ?p]]",
         ),
-    ] {
-        let found = fx.json("query", &["--lang", lang, query, "--param", &p]);
-        assert_eq!(found["rows"][0][0]["value"], 4, "{lang}");
+    ];
+    for (lang, query) in queries {
+        // Typed text: an ID or a handle.
+        for text in [id.as_str(), "varrow"] {
+            let found = fx.json(
+                "query",
+                &["--lang", lang, query, "--param", &format!("p={text}")],
+            );
+            assert_eq!(found["rows"][0][0]["value"], 4, "{lang} {text}");
+        }
+        // An ID nothing defines is the CLI's unknown-ID error; a handle
+        // nobody holds is the unknown-entity error.
+        let undefined = fx.fails(
+            1,
+            "query",
+            &["--lang", lang, query, "--param", "p=PLACE#999"],
+        );
+        assert!(
+            undefined.contains("PLACE#999: unknown entity"),
+            "{lang}: {undefined}"
+        );
+        let nobody = fx.fails(1, "query", &["--lang", lang, query, "--param", "p=nowhere"]);
+        assert!(
+            nobody.contains("unknown entity `nowhere`"),
+            "{lang}: {nobody}"
+        );
     }
-    // A Datalog write's subject, through `kala transact`.
-    fs::write(&input, "[:assert ?h :alias \"by id\" :at 961]").unwrap();
-    let o = fx.run("transact", &[input.to_str().unwrap(), "--param", &h]);
+    // A JSON string is a string value: a handle, never an ID.
+    let quoted = fx.fails(
+        1,
+        "query",
+        &[
+            "--lang",
+            "cypher",
+            queries[0].1,
+            "--param",
+            &format!("p=\"{id}\""),
+        ],
+    );
+    assert!(quoted.contains("an entity (a handle"), "{quoted}");
+    let rows = fx.fails(
+        1,
+        "query",
+        &[
+            "--lang",
+            "cypher",
+            "UNWIND $rows AS row MATCH (n:CHARACTER) WHERE n.located_in = row.p RETURN count(*)",
+            "--param",
+            &format!("rows=[{{\"p\":\"{id}\"}}]"),
+        ],
+    );
+    assert!(rows.contains(&format!("unknown entity `{id}`")), "{rows}");
+
+    // A Datalog write through `kala transact`: subject, value, edge endpoint.
+    let input = fx.dir.path().join("form");
+    fs::write(
+        &input,
+        "[[:assert ?h :alias \"by id\" :at 961] [:set :edwin :located_in ?h :at 961] [:assert [:greg :located_in ?h] :since 3 :at 961] [:assert ?name :alias \"by handle\" :at 961]]",
+    )
+    .unwrap();
+    let o = fx.run(
+        "transact",
+        &[
+            input.to_str().unwrap(),
+            "--param",
+            &format!("h={id}"),
+            "--param",
+            "name=varrow",
+        ],
+    );
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let w = kala_core::World::open_read_only(&fx.path).unwrap();
+    let aliases = w.as_of(varrow, "alias", kala_core::Tick(961)).unwrap();
+    for alias in ["by id", "by handle"] {
+        assert!(
+            aliases.contains(&kala_core::Value::Str(alias.into())),
+            "{aliases:?}"
+        );
+    }
     assert_eq!(
-        w.as_of(varrow, "alias", kala_core::Tick(961)).unwrap(),
-        [kala_core::Value::Str("by id".into())]
+        w.as_of(
+            w.entity_by_handle("edwin").unwrap(),
+            "located_in",
+            kala_core::Tick(961)
+        )
+        .unwrap(),
+        [kala_core::Value::Ref(varrow)]
     );
+    // A Cypher write value is a string: a handle only, also from `--param`.
+    fs::write(
+        &input,
+        "MATCH (n {kala_handle:'mara'}) SET n.located_in = $p AT TICK 962;",
+    )
+    .unwrap();
+    let o = transact(&fx.path, &input, &["--param", &format!("p={id}")]);
+    assert_ne!(code(&o), 0);
+    assert!(
+        stderr(&o).contains(&format!("unknown entity `{id}`")),
+        "{}",
+        stderr(&o)
+    );
+    let o = transact(&fx.path, &input, &["--param", "p=varrow"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
 }

@@ -162,16 +162,26 @@ fn parameters_types_missing_extra_entity_and_canon() {
         assert_eq!(client.query(ALLIES).len(), 2);
     }
     let entity_query = "// kala:datalog\n[:find ?a :in $ ?who ?canon :at -210 :canon ?canon :where [?who :ally_of ?a]]";
-    for who in ["edwin", "CHARACTER#1"] {
-        for canon in [Value::Integer(5), string("tx#5"), string("5")] {
-            client.run(
-                entity_query,
-                map(&[("who", string(who)), ("canon", canon)]),
-                map(&[]),
-            );
-            assert_eq!(client.pull(-1).0.len(), 2);
-        }
+    for canon in [Value::Integer(5), string("tx#5"), string("5")] {
+        client.run(
+            entity_query,
+            map(&[("who", string("edwin")), ("canon", canon)]),
+            map(&[]),
+        );
+        assert_eq!(client.pull(-1).0.len(), 2);
     }
+    // A string where an entity is expected is a handle, only: an ID has no
+    // string spelling over Bolt.
+    client.send(
+        0x10,
+        vec![
+            string(entity_query),
+            map(&[("who", string("CHARACTER#1")), ("canon", Value::Integer(5))]),
+            map(&[]),
+        ],
+    );
+    client.failure("Neo.ClientError.Statement.TypeError");
+    client.reset();
 }
 
 #[test]
