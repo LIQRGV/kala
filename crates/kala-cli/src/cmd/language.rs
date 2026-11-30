@@ -49,7 +49,7 @@ impl Language {
         kinds: &[(String, ParamKind)],
         given: &[(String, String)],
     ) -> Result<QueryParams, CliError> {
-        self.typed_ids_are_defined(world, kinds, given)?;
+        self.typed_text_is_valid(world, kinds, given)?;
         self.0
             .parameter_policy()
             .bind_write_text(world, kinds, given, &|text| {
@@ -66,7 +66,7 @@ impl Language {
         kinds: &[(String, ParamKind)],
         given: &[(String, String)],
     ) -> Result<QueryParams, CliError> {
-        self.typed_ids_are_defined(world, kinds, given)?;
+        self.typed_text_is_valid(world, kinds, given)?;
         self.0
             .parameter_policy()
             .bind_text(world, kinds, given, &|text| {
@@ -74,12 +74,14 @@ impl Language {
             })
             .map_err(|e| self.bind_error(e, kinds, given))
     }
+    /// What the CLI checks in parameter text before the shared binder.
+    ///
     /// Parameter text is typed, not a string value: in an entity position,
     /// text that parses as an ID is that ID (and anything else a handle).
     /// An ID nothing defines is refused here with the error an ID argument
     /// gets, before the shared binder sees it. JSON text (a quoted string,
     /// a list, map rows) holds string values, which are handles only.
-    fn typed_ids_are_defined(
+    fn typed_text_is_valid(
         &self,
         world: &World,
         kinds: &[(String, ParamKind)],
@@ -88,16 +90,30 @@ impl Language {
         use kala_core::ValueType;
         let policy = self.0.parameter_policy();
         for (name, kind) in kinds {
+            let text = given
+                .iter()
+                .find(|(n, _)| n.trim_start_matches(['?', '$']) == name)
+                .map(|(_, text)| text);
+            // A canon is read by the parser of `--canon`: `tx#N` or `N`,
+            // no sign (`-0` is not canon 0).
+            if *kind == ParamKind::Canon
+                && let Some(text) = text
+                && crate::cli::parse_canon(text).is_err()
+            {
+                return Err(CliError::User(format!(
+                    "`{}` is not {} for parameter `{}{}`",
+                    escape::value(text),
+                    kala_lang::params::expected(kind),
+                    policy.sigil,
+                    escape::value(name)
+                )));
+            }
             if !matches!(
                 kind,
                 ParamKind::Entity | ParamKind::Reference | ParamKind::Value(ValueType::Ref)
             ) {
                 continue;
             }
-            let text = given
-                .iter()
-                .find(|(n, _)| n.trim_start_matches(['?', '$']) == name)
-                .map(|(_, text)| text);
             if let Some(text) = text
                 && !policy.text_is_json(kind, text)
                 && let Some(id) = super::read::typed_id(world, text)
@@ -123,6 +139,13 @@ impl Language {
     ) -> CliError {
         use kala_core::ValueType;
         let policy = self.0.parameter_policy();
+        // The local author gives a parameter on the command line.
+        if let BindError::Missing(name) = &error {
+            return CliError::User(format!(
+                "{error}: give it with `--param {}=VALUE`",
+                escape::value(name.trim_start_matches(['?', '$']))
+            ));
+        }
         let BindError::Type { name, kind, field } = &error else {
             return CliError::User(error.to_string());
         };

@@ -943,6 +943,9 @@ and any other text is a handle (`--param p=varrow`). A JSON string
 (`--param 'p="PLACE#1"'`, a map-row field) is a string value and therefore a
 handle only, as over Bolt; so is a value a Cypher write stores
 (`SET n.located_in = $p`), whose text is a string.
+A parameter the statement uses and the command line lacks is named with how
+to give it (``missing parameter `?who`: give it with `--param who=VALUE` ``).
+A canon parameter is read like `--canon`: `tx#N` or `N`, so `-0` is refused.
 A refused value names its parameter and the kind its position takes
 (``unknown entity `gregg`: not a handle or an ID of this world (parameter `?who`)``).
 For an unknown entity in a map row, the message quotes the individual

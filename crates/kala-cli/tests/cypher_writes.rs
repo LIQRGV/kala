@@ -743,3 +743,69 @@ fn integer_text_for_an_f64_parameter_follows_the_exact_integer_rule() {
         );
     }
 }
+
+#[test]
+fn a_missing_parameter_says_how_to_give_it_and_a_canon_takes_no_sign() {
+    let fx = common::varrow();
+    let allies = "[:find ?e :in ?who :where [?e :ally_of ?who]]";
+    assert_eq!(
+        fx.fails(1, "query", &[allies]).trim_end(),
+        "kala: error: missing parameter `?who`: give it with `--param who=VALUE`"
+    );
+    let cypher = fx.fails(
+        1,
+        "query",
+        &[
+            "--lang",
+            "cypher",
+            "MATCH (n) WHERE n.located_in = $p RETURN n",
+        ],
+    );
+    assert_eq!(
+        cypher.trim_end(),
+        "kala: error: missing parameter `$p`: give it with `--param p=VALUE`"
+    );
+    let input = fx.dir.path().join("form");
+    fs::write(&input, "[:assert :greg :alias ?a :at 700]").unwrap();
+    let write = fx.fails(1, "transact", &[input.to_str().unwrap()]);
+    assert!(write.contains("give it with `--param a=VALUE`"), "{write}");
+
+    // A canon is `tx#N` or `N`, as for `--canon`: no sign.
+    let at_canon = "[:find ?e :in ?c :canon ?c :where [?e :ally_of _]]";
+    for text in ["-0", "tx#-1", "-3"] {
+        assert_eq!(
+            fx.fails(1, "query", &[at_canon, "--param", &format!("c={text}")])
+                .trim_end(),
+            format!("kala: error: `{text}` is not a canon (`tx#N` or `N`) for parameter `?c`")
+        );
+    }
+    for text in ["0", "tx#5", "5"] {
+        fx.json("query", &[at_canon, "--param", &format!("c={text}")]);
+    }
+    // `.param` text in the REPL is typed the same way: an ID is an ID.
+    let id = fx.mem.format_id(fx.mem.entity_by_handle("varrow").unwrap());
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_kala"))
+        .arg("repl")
+        .arg(&fx.path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().unwrap();
+        write!(
+            stdin,
+            ".param p {id}\n[:find (count ?e) :in ?p :where [?e :located_in ?p]]\n.quit\n"
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        stdout(&out).lines().any(|line| line.trim() == "4"),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+}
