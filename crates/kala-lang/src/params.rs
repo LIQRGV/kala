@@ -4,8 +4,11 @@ use kala_query::{Datum, ParamKind, ParameterRow, QueryParams};
 
 pub use kala_query::MAX_STAGED_BYTES;
 
-/// Conservative cost of a row map entry, including the temporary type index.
-pub const MAP_FIELD_BYTES: usize = 192;
+/// What one field of a bound map row occupies besides its key's bytes and
+/// its value's own payload: the entry of the row's map, a key header and a
+/// value cell. (A flat 192 bytes per field refused tables far below the
+/// 10,000-row limit: nine short fields a row were enough.)
+pub const MAP_FIELD_BYTES: usize = std::mem::size_of::<(String, Datum)>();
 
 /// An ordinary expression value or a table restricted to UNWIND.
 pub enum BoundParameter {
@@ -104,7 +107,7 @@ impl ParamPolicy {
                 for (key, field) in fields {
                     let input = field.input();
                     let size = field_bytes(&input)?;
-                    // B-tree cell and validation index, plus owned key and value buffers.
+                    // The map entry, plus the owned key and value buffers.
                     charge_map(
                         remaining,
                         MAP_FIELD_BYTES

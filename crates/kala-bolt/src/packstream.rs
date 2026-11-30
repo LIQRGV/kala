@@ -98,6 +98,10 @@ fn decode_frame(
     }
     Ok(value)
 }
+/// What one entry of a decoded parameter map occupies besides the bytes of
+/// its key and of its value's payload.
+const MAP_ENTRY_BYTES: usize = std::mem::size_of::<(String, Value)>();
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Area {
     Other,
@@ -198,7 +202,10 @@ impl<'a> Decoder<'a> {
                 let field_area = match area {
                     Area::Parameters => Area::Parameter,
                     Area::Parameter | Area::Row => {
-                        self.charge_row(n.saturating_mul(kala_lang::params::MAP_FIELD_BYTES))?;
+                        // Each entry of the decoded map: a key header and
+                        // a value cell. The key's and the value's own bytes
+                        // are charged as they are read.
+                        self.charge_row(n.saturating_mul(MAP_ENTRY_BYTES))?;
                         Area::Row
                     }
                     Area::Other => Area::Other,

@@ -238,6 +238,15 @@ a direct parameter UNWIND. Returning, comparing or storing the row itself,
 nesting maps and `SET n += row` are errors. `UNWIND … CREATE` requires both
 `read` and `write` over Bolt.
 
+A row table is limited to 10,000 rows and to 16 MiB of memory once bound:
+24 bytes a row, and for each field 96 bytes plus the bytes of its key and of
+a string value (a list field: 72 bytes an element). That is 10,000 rows of
+16 fields when keys and string values are a few bytes each, about 9,500 such
+rows with 8-byte keys and strings, and 10,000 rows of 8 fields comfortably.
+A larger table is refused before anything runs; split it over statements.
+(Over Bolt the RUN is also charged while it is decoded, at a lower rate; see
+the Bolt README.)
+
 Parameters take the kind their position gives them, as in a read query: a
 handle string given where the reading part compares a ref attribute
 (`MATCH (c {located_in:$place})`) names that entity, and a value of the

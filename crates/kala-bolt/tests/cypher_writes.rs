@@ -1455,3 +1455,94 @@ fn bulk_params_plain_list_parameters_count_against_the_run_parameter_budget() {
     );
     assert_eq!(c.pull(-1).0, vec![vec![Value::Integer(0)]]);
 }
+
+/// `count` map rows of `width` short fields: a handle, then small strings
+/// and integers, as a loader's row table has.
+fn wide_rows(count: usize, width: usize) -> Value {
+    let rows = (0..count)
+        .map(|i| {
+            let mut fields = vec![("f00".to_owned(), string(&format!("wide_{i}")))];
+            for f in 1..width {
+                let value = if f % 2 == 0 {
+                    Value::Integer(f as i64)
+                } else {
+                    string(&format!("v{f}"))
+                };
+                fields.push((format!("f{f:02}"), value));
+            }
+            Value::Map(fields.into_iter().collect())
+        })
+        .collect();
+    supplied_rows(rows)
+}
+
+/// RUN with a message larger than the test client's own 1 MiB encoder
+/// allows (the server under test is configured for it).
+fn send_large_run(client: &mut Client, query: &str, params: Value) {
+    let request = Value::Structure(0x10, vec![string(query), params, map(&[])]);
+    client.raw(&kala_bolt::packstream::encode_with_limits(&request, 64 << 20, 32).unwrap());
+}
+
+fn large_failure(client: &mut Client, query: &str, params: Value) -> (String, String) {
+    send_large_run(client, query, params);
+    let m = client::metadata(client.recv(), 0x7f);
+    let (Value::String(code), Value::String(message)) = (&m["code"], &m["message"]) else {
+        panic!("{m:?}")
+    };
+    client.reset();
+    (code.clone(), message.clone())
+}
+
+#[test]
+fn bulk_params_ten_thousand_rows_of_sixteen_fields_fit_the_parameter_budget() {
+    let server = configured_server(false, false, 8 << 20);
+    let mut c = Client::ready(&server);
+    // A full table: read its first and last field, then create one node
+    // per row at the row's own tick.
+    send_large_run(
+        &mut c,
+        "UNWIND $rows AS row WITH row.f00 AS h, row.f15 AS last WHERE last = 'v15' RETURN count(*)",
+        wide_rows(10_000, 16),
+    );
+    c.success();
+    assert_eq!(c.pull(-1).0, vec![vec![Value::Integer(10_000)]]);
+    send_large_run(
+        &mut c,
+        "UNWIND $rows AS row CREATE (:NPC {kala_handle: row.f00}) AT TICK row.f02",
+        wide_rows(10_000, 16),
+    );
+    c.success();
+    c.pull(-1);
+    let w = world(&server);
+    assert!(w.entity_by_handle("wide_0").is_some() && w.entity_by_handle("wide_9999").is_some());
+    let before = w.latest_tx();
+
+    // A table whose decoded size really passes 16 MiB is refused while it
+    // is decoded, and the connection stays usable.
+    let (code, message) = large_failure(
+        &mut c,
+        "UNWIND $rows AS row RETURN count(*)",
+        wide_rows(10_000, 40),
+    );
+    assert_eq!(code, "Neo.ClientError.Statement.TypeError", "{message}");
+    assert!(message.contains("parameter memory budget"), "{message}");
+    assert_eq!(
+        c.query("WITH 1 AS x RETURN x"),
+        vec![vec![Value::Integer(1)]]
+    );
+    assert_eq!(world(&server).latest_tx(), before);
+
+    // So is a table of few rows with large values.
+    let big = (0..20)
+        .map(|_| map(&[("blob", string(&"x".repeat(1 << 20)))]))
+        .collect();
+    let server = configured_server(false, false, 32 << 20);
+    let mut c = Client::ready(&server);
+    let (code, message) = large_failure(
+        &mut c,
+        "UNWIND $rows AS row RETURN count(*)",
+        supplied_rows(big),
+    );
+    assert_eq!(code, "Neo.ClientError.Statement.TypeError", "{message}");
+    assert!(message.contains("parameter memory budget"), "{message}");
+}
