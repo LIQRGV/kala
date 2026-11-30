@@ -454,3 +454,106 @@ fn a_row_field_handle_seeks_its_node_instead_of_scanning_every_node() {
     .unwrap();
     assert_eq!(merged.changed, 40);
 }
+
+fn typed_rows(rows: Vec<Vec<(&str, Value)>>) -> QueryParams {
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|(k, v)| (k.to_owned(), Datum::from(v)))
+                .collect::<BTreeMap<String, Datum>>()
+        })
+        .collect();
+    let mut p = QueryParams::new();
+    p.insert_rows("rows".into(), rows).unwrap();
+    p
+}
+
+#[test]
+fn a_row_error_names_the_input_row_or_says_result_row_when_it_cannot_be_traced() {
+    let s = |text: &str| Value::Str(text.into());
+    let world = || {
+        let mut w = World::in_memory(Schema::new().node_type("NPC")).unwrap();
+        kala_datalog::apply::execute(
+            &mut w,
+            &kala_datalog::parse_write("[[:attribute :name :string] [:create :NPC :rook]]")
+                .unwrap(),
+            None,
+        )
+        .unwrap();
+        w
+    };
+    let fails = |text: &str, params: &QueryParams| {
+        let mut w = world();
+        let before = w.latest_tx();
+        let error = write(&mut w, text, params).unwrap_err().to_string();
+        assert_eq!(w.latest_tx(), before, "{text}");
+        error
+    };
+    // The MATCH drops input row 0, so result row 1 is input row 2.
+    let conflict = typed_rows(vec![
+        vec![("h", s("nobody")), ("a", s("x")), ("t", Value::I64(901))],
+        vec![("h", s("rook")), ("a", s("y")), ("t", Value::I64(901))],
+        vec![("h", s("rook")), ("a", s("z")), ("t", Value::I64(901))],
+    ]);
+    let by_field =
+        "UNWIND $rows AS row MATCH (n {kala_handle: row.h}) SET n.name = row.a AT TICK row.t";
+    let error = fails(by_field, &conflict);
+    assert!(error.starts_with("row 2: "), "{error}");
+    assert!(error.contains("same-tick conflict"), "{error}");
+
+    let tick = typed_rows(vec![
+        vec![("h", s("nobody")), ("a", s("x")), ("t", s("never"))],
+        vec![("h", s("rook")), ("a", s("y")), ("t", s("soon"))],
+    ]);
+    let error = fails(by_field, &tick);
+    assert!(error.starts_with("row 1: write tick"), "{error}");
+
+    let duplicate = typed_rows(vec![
+        vec![("h", s("nobody")), ("new", s("a"))],
+        vec![("h", s("rook")), ("new", s("wren"))],
+        vec![("h", s("rook")), ("new", s("wren"))],
+    ]);
+    let error = fails(
+        "UNWIND $rows AS row MATCH (n {kala_handle: row.h}) CREATE (:NPC {kala_handle: row.new})",
+        &duplicate,
+    );
+    assert!(error.starts_with("row 2: "), "{error}");
+
+    // A WITH between the source and the writes: the row cannot be traced.
+    let error = fails(
+        "UNWIND $rows AS row WITH row.h AS h, row.a AS a, row.t AS t MATCH (n {kala_handle: h}) SET n.name = a AT TICK t",
+        &conflict,
+    );
+    assert!(error.starts_with("result row 1: "), "{error}");
+    // Two sources: no single input row either.
+    let mut two = conflict.clone();
+    two.insert("once".into(), Datum::List(vec![Value::I64(0).into()]));
+    let error = fails(
+        "UNWIND $rows AS row UNWIND $once AS o MATCH (n {kala_handle: row.h}) SET n.name = row.a AT TICK row.t",
+        &two,
+    );
+    assert!(error.starts_with("result row 1: "), "{error}");
+
+    // A list source with nothing after it: the result row is the element.
+    let mut lists = QueryParams::new();
+    let list = |xs: Vec<Value>| Datum::List(xs.into_iter().map(Datum::from).collect());
+    lists.insert(
+        "is".into(),
+        list(vec![Value::I64(0), Value::I64(1), Value::I64(2)]),
+    );
+    lists.insert("hs".into(), list(vec![s("wren"), s("rook"), s("rook")]));
+    lists.insert("ns".into(), list(vec![s("x"), s("y"), s("z")]));
+    lists.insert("ts".into(), list(vec![Value::I64(901); 3]));
+    let error = fails(
+        "UNWIND $is AS i MERGE (n:NPC {kala_handle: $hs[i]}) SET n.name = $ns[i] AT TICK $ts[i]",
+        &lists,
+    );
+    assert!(error.starts_with("row 2: "), "{error}");
+    // A list source followed by a MATCH that drops elements is not traced.
+    let error = fails(
+        "UNWIND $is AS i MATCH (n {kala_handle: $hs[i]}) SET n.name = $ns[i] AT TICK $ts[i]",
+        &lists,
+    );
+    assert!(error.starts_with("result row 1: "), "{error}");
+}

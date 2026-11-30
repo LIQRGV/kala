@@ -321,8 +321,15 @@ Bolt's write summary reports `kala.tick_min`, `kala.tick_max` and
 including a no-op. A same-tick conflict names the subject, the attribute,
 the tick and what holds it: the occupying entry with its `[:correct …]`
 form, or the earlier staged operation. In a map-row write or a write with a
-per-row tick the same message starts with the zero-based input row
-(`row 3: …`).
+per-row tick the same message starts with the row it happened on, as do a
+non-integer row tick and a refused row value. `row 3: …` is the zero-based
+element of the statement's UNWIND source: the fourth map of `$rows`, even
+when a MATCH after the UNWIND dropped earlier rows, or the fourth element of
+a list when the UNWIND is the whole reading part. When the row cannot be
+traced to one supplied element (more than one UNWIND, a WITH between the
+source and the writes, a list source followed by other clauses, or no UNWIND
+at all) the message says `result row 3: …` instead: the fourth row the
+reading part produced.
 Corrections use the Datalog `[:correct …]` form.
 
 ### Declaring a property type

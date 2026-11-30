@@ -30,21 +30,21 @@ pub enum WriteError {
     Store(kala_core::Error),
     Stage(native::WriteError),
     Invalid(String),
-    /// Zero-based input row that supplied a non-integer tick.
+    /// The row that supplied a non-integer tick.
     RowTick {
-        row: usize,
+        row: RowRef,
     },
-    /// A same-tick conflict in a statement driven by rows, with the
-    /// zero-based input row that met it. The cause keeps what an author
+    /// A same-tick conflict in a statement driven by rows, with the row
+    /// that met it. The cause keeps what an author
     /// needs to resolve it: the subject, attribute, tick, and the entry
     /// holding the tick with its `[:correct …]` form.
     RowConflict {
-        row: usize,
+        row: RowRef,
         cause: Box<native::WriteError>,
     },
     /// A store diagnostic whose original text would include a row value.
     RowData {
-        row: usize,
+        row: RowRef,
         cause: Box<WriteError>,
     },
 }
@@ -69,16 +69,83 @@ impl fmt::Display for WriteError {
             ),
             Self::Stage(e) => e.fmt(f),
             Self::Invalid(s) => f.write_str(s),
-            Self::RowData { row, cause } => write!(
-                f,
-                "row {row}: {}",
-                cause.data_rule().unwrap_or("write refused")
-            ),
-            Self::RowTick { row } => write!(f, "row {row}: write tick requires an integer or NULL"),
-            Self::RowConflict { row, cause } => write!(f, "row {row}: {cause}"),
+            Self::RowData { row, cause } => {
+                write!(f, "{row}: {}", cause.data_rule().unwrap_or("write refused"))
+            }
+            Self::RowTick { row } => write!(f, "{row}: write tick requires an integer or NULL"),
+            Self::RowConflict { row, cause } => write!(f, "{row}: {cause}"),
         }
     }
 }
+/// Which row a write error is about, zero-based. The write clauses run once
+/// per row of the reading part's result, and a MATCH can drop or multiply
+/// rows, so a result row's position is not the position of the element the
+/// client supplied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowRef {
+    /// The element of the statement's one UNWIND source (`row 2`).
+    Input(usize),
+    /// A row of the reading part's result, when it cannot be traced to one
+    /// supplied element (`result row 2`).
+    Result(usize),
+}
+impl fmt::Display for RowRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Input(n) => write!(f, "row {n}"),
+            Self::Result(n) => write!(f, "result row {n}"),
+        }
+    }
+}
+
+/// How a result row leads back to the element that produced it.
+enum RowOrigin {
+    /// The reading part is one UNWIND and nothing else: same position.
+    Same,
+    /// One UNWIND over map rows, then clauses that keep its variable: the
+    /// variable holds the element's index.
+    Variable(String),
+    /// Several sources, a WITH in between, or a list source followed by
+    /// other clauses.
+    Unknown,
+}
+impl RowOrigin {
+    fn of(stmt: &WriteStatement, params: &dyn ParameterInput) -> Self {
+        let clauses = &stmt.read.clauses;
+        let mut unwinds = clauses.iter().filter_map(|c| match c {
+            Clause::Unwind(source, var) => Some((source, var)),
+            _ => None,
+        });
+        let (Some((source, var)), None) = (unwinds.next(), unwinds.next()) else {
+            return Self::Unknown;
+        };
+        if clauses.len() == 1 {
+            return Self::Same;
+        }
+        let rows = matches!(source, Expr::RowParameter(p)
+            if matches!(params.binding(p), Some(ParameterValue::Rows(_))));
+        if rows && !clauses.iter().any(|c| matches!(c, Clause::With(..))) {
+            Self::Variable(var.clone())
+        } else {
+            Self::Unknown
+        }
+    }
+    /// The reference for result row `index`, whose value of a variable is
+    /// given by `value`.
+    fn row<'d>(&self, index: usize, value: impl FnOnce(&str) -> Option<&'d Datum>) -> RowRef {
+        match self {
+            Self::Same => RowRef::Input(index),
+            Self::Variable(var) => match value(var) {
+                Some(Datum::Value(Value::I64(i))) => {
+                    usize::try_from(*i).map_or(RowRef::Result(index), RowRef::Input)
+                }
+                _ => RowRef::Result(index),
+            },
+            Self::Unknown => RowRef::Result(index),
+        }
+    }
+}
+
 impl WriteError {
     /// Descriptions of rules that normally quote the offending stored data.
     fn data_rule(&self) -> Option<&'static str> {
@@ -380,7 +447,12 @@ pub fn run<'a>(
                 prepared.plan.default_tick = kala_query::TickSource::Const(Tick(*t));
             }
             Some(ParameterValue::Datum(Datum::Null)) => {}
-            _ => return Err(WriteError::RowTick { row: 0 }),
+            // One tick for the whole statement: every row is its first.
+            _ => {
+                return Err(WriteError::RowTick {
+                    row: RowRef::Input(0),
+                });
+            }
         }
     }
     // The 10,000-row limit is on the rows that reach the write clauses: the
@@ -418,11 +490,19 @@ pub fn run<'a>(
         }
         row_ticks.reserve_exact(result.rows.len());
         result.columns.pop();
+        let origin = RowOrigin::of(stmt, params);
+        let columns = &result.columns;
         for (i, row) in result.rows.iter_mut().enumerate() {
             row_ticks.push(match row.pop() {
                 Some(Datum::Value(Value::I64(t))) => Some(Tick(t)),
                 Some(Datum::Null) => stmt.has_read_tick.then_some(result.tick),
-                _ => return Err(WriteError::RowTick { row: i }),
+                _ => {
+                    let row = origin.row(i, |var| {
+                        let column = columns.iter().position(|c| c.0 == var)?;
+                        row.get(column)
+                    });
+                    return Err(WriteError::RowTick { row });
+                }
             });
         }
     }
@@ -652,11 +732,12 @@ fn apply(
     let mut rows = Vec::new();
     let mut properties = Vec::new();
     let mut row_ticks = Vec::new();
-    let mut current_row = 0;
+    let origin = RowOrigin::of(stmt, params);
+    let mut current_row = RowRef::Result(0);
     let width = input.property_columns.len();
     let each = |writer: &mut Writer<'_, '_>| -> Result<()> {
         for (i, mut data) in input.result.rows.into_iter().enumerate() {
-            current_row = i;
+            current_row = RowRef::Result(i);
             let at = input.row_ticks.get(i).copied().flatten();
             writer.tick = writer.tx.report_tick(at);
             writer.stager.set_row_tick(writer.tx, at);
@@ -669,6 +750,7 @@ fn apply(
                 .map(|v| v.0.clone())
                 .zip(data)
                 .collect();
+            current_row = origin.row(i, |var| row.get(var));
             for clause in &stmt.writes {
                 writer.step()?;
                 match clause {
