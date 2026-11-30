@@ -703,7 +703,9 @@ class WriteDriverTests(unittest.TestCase):
                 if code:
                     self.assertEqual(error.exception.code, code)
                 else:
-                    self.assertIn("unknown entity `no-such-place`", error.exception.message)
+                    self.assertEqual(error.exception.message,
+                                     "result row 0: unknown entity in a reference field")
+                    self.assertNotIn("no-such-place", error.exception.message)
 
     def test_refused_cypher_writes_are_logged_without_text_or_values(self):
         private_value = "cypher-log-private-value-551907"
