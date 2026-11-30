@@ -859,7 +859,11 @@ request can't make every writer replay the log.
 Durations accept `ms`, `s`, `m` or bare seconds. Native defaults live in
 `ServerConfig`. Each transaction accepts at most 256 forms. The 16 MiB transaction budget
 includes write text and encoded RUN parameters for both languages.
-Every parameter supplied to a Datalog write RUN must appear in its forms. Datalog also charges
+Every parameter supplied to a Datalog write RUN must appear in its forms: one
+that does not is refused by name (`unknown parameter ?extra for write
+forms`) before anything is staged. `kala transact --param` and the REPL's
+`.param` deliberately differ: their names are shared by every form of a file
+or session, so a name a form does not use is ignored there. Datalog also charges
 expanded parameter occurrences. Cypher charges estimated memory for expanded
 primitives and their reports.
 Materialized write records are capped at 16 MiB per RUN. Socket messages remain

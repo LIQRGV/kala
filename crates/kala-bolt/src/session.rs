@@ -1230,8 +1230,15 @@ impl Session<'_> {
             .map_err(write::parse_error)?;
         let used: std::collections::BTreeSet<_> =
             templates.iter().flat_map(|t| t.parameter_names()).collect();
-        if given.keys().any(|k| !used.contains(k.as_str())) {
-            return Err(Failure::new(INVALID, "unknown parameter for write forms"));
+        // A name is part of the request's shape, not a value: say which.
+        if let Some(unused) = given.keys().find(|k| !used.contains(k.as_str())) {
+            return Err(Failure::new(
+                INVALID,
+                format!(
+                    "unknown parameter ?{} for write forms",
+                    crate::error::escape(unused)
+                ),
+            ));
         }
         // A missing parameter needs no schema to detect: refuse the whole
         // RUN for it before any form is staged or committed.

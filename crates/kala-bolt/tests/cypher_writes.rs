@@ -1713,3 +1713,19 @@ fn bulk_params_a_reader_gets_the_store_rules_own_message_with_or_without_paramet
     }
     assert_eq!(world(&server).latest_tx(), before);
 }
+
+#[test]
+fn bulk_params_datalog_write_names_a_parameter_its_forms_do_not_use() {
+    let server = writable_server();
+    let mut c = Client::ready(&server);
+    let before = world(&server).latest_tx();
+    let (code, message) = failure(
+        &mut c,
+        "// kala:datalog\n[:assert :greg :alias ?a :at 700]",
+        map(&[("a", string("G")), ("extra", string("client_only_marker"))]),
+        map(&[]),
+    );
+    assert_eq!(code, "Neo.ClientError.Request.Invalid", "{message}");
+    assert_eq!(message, "unknown parameter ?extra for write forms");
+    assert_eq!(world(&server).latest_tx(), before);
+}
