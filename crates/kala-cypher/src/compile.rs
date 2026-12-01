@@ -904,9 +904,12 @@ impl Compiler<'_> {
                 output
             } else {
                 let expr = self.expr(&item.expr)?;
-                let v = match expr {
-                    Expr::Var(v) => v,
-                    e => self.bind_fresh(e),
+                let v = match &expr {
+                    // A group key keeps its slot only when its alias is the
+                    // variable's own name; a rename gets its own slot and
+                    // leaves the old name free for a later clause.
+                    Expr::Var(v) if v.0 == item.name => v.clone(),
+                    _ => self.bind_fresh(expr),
                 };
                 keys.push(v.clone());
                 v
