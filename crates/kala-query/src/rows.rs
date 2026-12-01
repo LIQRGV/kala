@@ -165,10 +165,12 @@ pub enum RowAction<V = Var, C = Value> {
     /// non-string or a string that is nobody's handle matches nothing; a
     /// `var` that is already bound must be that node.
     NodeByHandle { var: V, handle: V },
-    /// Seek the node whose ID text is the bound value `id`. NULL, a
-    /// non-string, syntax that is not an ID, an edge ID or an undefined ID
-    /// matches nothing; a `var` that is already bound must be that node.
-    NodeById { var: V, id: V },
+    /// Seek the entity whose ID text is the bound value `id`. NULL, a
+    /// non-string, syntax that is not an ID or an undefined ID matches
+    /// nothing. An edge ID matches only when `edges` is set, for a variable
+    /// whose path may bind an edge. A `var` that is already bound must be
+    /// that entity.
+    NodeById { var: V, id: V, edges: bool },
     /// Scan nodes into an unbound `var`, or constrain a bound one: NULL
     /// matches nothing, a value that is not an entity is a type error. Every
     /// label is required. Unknown labels match nothing.

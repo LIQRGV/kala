@@ -249,7 +249,7 @@ impl Exec<'_, '_> {
                         }
                     }
                 }
-                RowAction::NodeById { var, id } => {
+                RowAction::NodeById { var, id, edges } => {
                     // The loop's step above pays for this row's one lookup.
                     let Some(Val::Str(_, text)) = row[*id].as_ref() else {
                         continue;
@@ -257,7 +257,7 @@ impl Exec<'_, '_> {
                     let Some(e) = self.world.parse_id(text) else {
                         continue;
                     };
-                    if e.is_edge() || !self.defined_at_canon(e)? {
+                    if (e.is_edge() && !edges) || !self.defined_at_canon(e)? {
                         continue;
                     }
                     let mut row = row;

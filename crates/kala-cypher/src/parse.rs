@@ -707,10 +707,11 @@ impl Parser<'_> {
                         // before the generic expression parser can run.
                         let start = self.token().start;
                         let variable = match &self.token().kind {
-                            Kind::Ident(n, _)
-                                if !n.eq_ignore_ascii_case("null")
-                                    && !n.eq_ignore_ascii_case("true")
-                                    && !n.eq_ignore_ascii_case("false") =>
+                            Kind::Ident(n, quoted)
+                                if *quoted
+                                    || (!n.eq_ignore_ascii_case("null")
+                                        && !n.eq_ignore_ascii_case("true")
+                                        && !n.eq_ignore_ascii_case("false")) =>
                             {
                                 let n = n.clone();
                                 self.bump();

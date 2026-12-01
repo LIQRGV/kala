@@ -80,8 +80,13 @@ the operands swapped) as a top-level `AND` conjunct seeks `n` by ID when `x` is
 a string literal, a parameter, a map-row field, or a variable an earlier clause
 bound, so the plan shows `Row seek ?n by id` instead of a node scan. The
 comparison is still evaluated, and the text is an ID, never a handle:
-`elementId(n) = 'greg'` matches nothing. Relationship IDs filter by value but
-have no seek, and `id()` is not supported.
+`elementId(n) = 'greg'` matches nothing. A variable at the end of a
+relationship pattern that holds an edge can be sought by its `edge#…` ID; a
+bare node pattern never binds an edge, so it does not match one. Relationship
+IDs filter by value but have no seek, and `id()` is not supported.
+`elementId()` works in the reading part only: `CREATE … RETURN elementId(n)`
+and `SET n.x = elementId(m)` are refused. A write returns `n`, and the client
+reads its `element_id`.
 A path never repeats an edge; all relationship patterns in one MATCH also
 exclude edges used by its other patterns. Nodes may repeat; a bidirectional
 relationship is still one edge. Separate MATCH clauses may reuse an edge.

@@ -682,10 +682,14 @@ impl Compiler<'_> {
         // A var repeated among the clause's node positions is not uniquely
         // named by it, so let the filter compare it instead.
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut edge_vars = BTreeSet::new();
         for path in &m.paths {
             for node in &path.nodes {
                 if let Some(name) = &node.name {
                     *counts.entry(name.as_str()).or_default() += 1;
+                    if !path.edges.is_empty() {
+                        edge_vars.insert(name.as_str());
+                    }
                 }
             }
         }
@@ -716,17 +720,19 @@ impl Compiler<'_> {
             };
             if counts.get(name).copied() != Some(1)
                 || self.bindings.contains_key(name)
-                || !sought.insert(name.to_owned())
+                || sought.contains(name)
             {
                 continue;
             }
             let Some(id) = self.seek_value(text, name)? else {
                 continue;
             };
+            sought.insert(name.to_owned());
             let var = Var(name.to_owned());
             self.row(RowAction::NodeById {
                 var: var.clone(),
                 id,
+                edges: edge_vars.contains(name),
             });
             self.bound.insert(var);
         }
