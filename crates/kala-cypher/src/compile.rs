@@ -266,6 +266,7 @@ impl Compiler<'_> {
                     self.world.attribute(key).map(|d| d.value_type)
                 }
             }
+            Expr::Function(kala_query::RowFn::ElementId, _) => Some(ValueType::Str),
             Expr::Value(v) => Some(v.value_type()),
             _ => None,
         };
@@ -633,6 +634,9 @@ impl Compiler<'_> {
             let known: BTreeSet<Var> = self.bindings.values().map(|b| b.0.clone()).collect();
             (self.loose.clone(), self.untyped.clone(), known)
         });
+        if !m.optional {
+            self.id_seeks(m)?;
+        }
         let mut scope = MatchScope {
             tick,
             edge_count: if m
@@ -666,6 +670,114 @@ impl Compiler<'_> {
             self.loose.extend(new.filter(|v| !known.contains(v)));
         }
         Ok(())
+    }
+    /// Seek the nodes named by a top-level `elementId(n) = <text>` conjunct
+    /// before the paths bind them. Only equality is seekable, only under
+    /// conjunction, and only a node variable this clause introduces once.
+    /// The predicate itself stays in the `Select` below.
+    fn id_seeks(&mut self, m: &Match) -> Result<(), CypherError> {
+        let Some(predicate) = &m.predicate else {
+            return Ok(());
+        };
+        // A var repeated among the clause's node positions is not uniquely
+        // named by it, so let the filter compare it instead.
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for path in &m.paths {
+            for node in &path.nodes {
+                if let Some(name) = &node.name {
+                    *counts.entry(name.as_str()).or_default() += 1;
+                }
+            }
+        }
+        let mut conjuncts = Vec::new();
+        let mut pending = vec![predicate];
+        while let Some(e) = pending.pop() {
+            match e {
+                Expr::And(a, b) => {
+                    pending.push(a);
+                    pending.push(b);
+                }
+                _ => conjuncts.push(e),
+            }
+        }
+        let mut sought = BTreeSet::new();
+        for conjunct in conjuncts {
+            let Expr::Compare(CmpOp::Eq, a, b) = conjunct else {
+                continue;
+            };
+            let candidate = Self::element_id_var(a)
+                .and_then(|name| Self::seek_text(b, name).map(|text| (name, text)))
+                .or_else(|| {
+                    Self::element_id_var(b)
+                        .and_then(|name| Self::seek_text(a, name).map(|text| (name, text)))
+                });
+            let Some((name, text)) = candidate else {
+                continue;
+            };
+            if counts.get(name).copied() != Some(1)
+                || self.bindings.contains_key(name)
+                || !sought.insert(name.to_owned())
+            {
+                continue;
+            }
+            let Some(id) = self.seek_value(text, name)? else {
+                continue;
+            };
+            let var = Var(name.to_owned());
+            self.row(RowAction::NodeById {
+                var: var.clone(),
+                id,
+            });
+            self.bound.insert(var);
+        }
+        Ok(())
+    }
+    /// The variable argument of an `elementId` call.
+    fn element_id_var(e: &Expr<String>) -> Option<&str> {
+        let Expr::Function(kala_query::RowFn::ElementId, argument) = e else {
+            return None;
+        };
+        let Expr::Var(name) = argument.as_ref() else {
+            return None;
+        };
+        Some(name)
+    }
+    /// The text operand of a seekable comparison, when it may name `node`.
+    fn seek_text<'e>(e: &'e Expr<String>, node: &str) -> Option<&'e Expr<String>> {
+        match e {
+            Expr::Value(Value::Str(_)) | Expr::Param(_) | Expr::RowField { .. } => Some(e),
+            Expr::Var(name) if name != node => Some(e),
+            _ => None,
+        }
+    }
+    /// Bind the seek's text operand to a slot of its own: a literal, a
+    /// string parameter, a map-row field or an earlier clause's variable.
+    fn seek_value(&mut self, e: &Expr<String>, node: &str) -> Result<Option<Var>, CypherError> {
+        match e {
+            Expr::Value(v @ Value::Str(_)) => Ok(Some(self.bind_fresh(Expr::Value(v.clone())))),
+            Expr::Param(p) => {
+                self.param(p, ParamKind::Value(ValueType::Str))?;
+                Ok(Some(self.bind_fresh(Expr::Param(p.clone()))))
+            }
+            Expr::RowField { parameter, key, .. } => {
+                self.field(parameter, key, ValueType::Str)?;
+                let value = self.expr(e)?;
+                Ok(Some(self.bind_fresh(value)))
+            }
+            Expr::Var(name) => {
+                let Some(var) = self.bindings.get(name).map(|(v, _, _)| v.clone()) else {
+                    return Ok(None);
+                };
+                if !self.bound.contains(&var) || name == node {
+                    return Ok(None);
+                }
+                if let Some(p) = self.unwind_params.get(name).cloned() {
+                    self.param(&p, ParamKind::Value(ValueType::Str))?;
+                }
+                Ok(Some(var))
+            }
+            _ => Ok(None),
+        }
     }
     /// One path: bind its node variables, seek nodes named by handle, expand
     /// each edge, then scan and filter the nodes.
