@@ -904,11 +904,12 @@ impl Compiler<'_> {
                 output
             } else {
                 let expr = self.expr(&item.expr)?;
-                let v = match &expr {
+                let v = match (&item.expr, &expr) {
                     // A group key keeps its slot only when its alias is the
-                    // variable's own name; a rename gets its own slot and
-                    // leaves the old name free for a later clause.
-                    Expr::Var(v) if v.0 == item.name => v.clone(),
+                    // variable's own authored name, whatever the execution
+                    // slot is called; a rename gets its own slot and leaves
+                    // the old name free for a later clause.
+                    (Expr::Var(name), Expr::Var(v)) if *name == item.name => v.clone(),
                     _ => self.bind_fresh(expr),
                 };
                 keys.push(v.clone());
@@ -945,6 +946,22 @@ impl Compiler<'_> {
             };
             self.bindings
                 .insert(item.name.clone(), (var.clone(), tick, edge));
+        }
+        if q.items.iter().any(|i| crate::parse::has_aggregate(&i.expr)) {
+            for (item, var) in q.items.iter().zip(&returned.find) {
+                // ORDER BY may still name a grouped key by the variable's old
+                // name. It sorts on the key's executed slot, while projected
+                // aliases take precedence when the names overlap.
+                if let Expr::Var(name) = &item.expr {
+                    let (tick, edge) = original
+                        .get(name)
+                        .map(|(_, tick, edge)| (tick.clone(), *edge))
+                        .unwrap_or((TickSource::Default, false));
+                    self.bindings
+                        .entry(name.clone())
+                        .or_insert((var.clone(), tick, edge));
+                }
+            }
         }
         let mut order = Vec::new();
         for (e, desc) in &q.order {

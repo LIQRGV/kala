@@ -100,3 +100,40 @@ fn a_renamed_node_is_still_writable_in_a_write_statement() {
     let p = w.entity_by_handle("p").unwrap();
     assert!(w.history(p, "score").unwrap().is_empty());
 }
+
+#[test]
+fn order_by_on_an_old_name_never_leaks_it_past_the_clause() {
+    let w = world();
+    // The old name sorts, in both directions, with LIMIT; the alias wins when names overlap.
+    assert_eq!(
+        rows(
+            &w,
+            "MATCH (m:NPC) WITH m AS n, count(*) AS c ORDER BY m.kala_handle DESC LIMIT 1 RETURN n.kala_handle"
+        ),
+        vec![vec![s("c")]]
+    );
+    // After the clause the old name is free again, also for a relationship pattern and a write.
+    assert_eq!(
+        rows(
+            &w,
+            "MATCH (m:NPC) WITH m AS n, count(*) AS c ORDER BY m.kala_handle MATCH (n)-[:located_in]->(m) RETURN n.kala_handle, m.kala_handle"
+        ),
+        vec![vec![s("a"), s("p")], vec![s("b"), s("q")]]
+    );
+    // and referring to it in a later expression is an error, not the old node
+    assert!(
+        kala_cypher::prepare(
+            &w,
+            "MATCH (m:NPC) WITH m AS n, count(*) AS c ORDER BY m.kala_handle RETURN m.kala_handle"
+        )
+        .is_err()
+    );
+    // swap with ORDER BY: `a` in ORDER BY is the alias (the PLACE), not the old NPC
+    assert_eq!(
+        rows(
+            &w,
+            "MATCH (a:NPC {kala_handle:'a'}), (b:PLACE) WITH a AS b, b AS a, count(*) AS c ORDER BY a.kala_handle DESC LIMIT 1 RETURN a.kala_handle"
+        ),
+        vec![vec![s("q")]]
+    );
+}
