@@ -52,14 +52,14 @@ fn a_handle_that_is_also_text_of_nothing_never_resolves_and_weird_text_never_pan
             text
         );
     }
-    // NULL and non-string parameters: no rows or a type error, never a panic or a match.
+    // A NULL parameter: no rows, never a panic or a match.
     let mut p = QueryParams::new();
     p.insert("id".into(), Datum::Null);
     assert!(rows(&w, "MATCH (n) WHERE elementId(n) = $id RETURN n", &p).is_empty());
 }
 
 #[test]
-fn seek_and_filter_agree_for_every_node_and_for_a_repeated_or_prebound_variable() {
+fn seek_and_filter_agree_for_every_node_and_for_a_prebound_variable() {
     let w = world();
     for h in ["rook", "wren", "varrow"] {
         let id = w.format_id(w.entity_by_handle(h).unwrap());
