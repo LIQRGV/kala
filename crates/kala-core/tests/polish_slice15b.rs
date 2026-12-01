@@ -5,6 +5,8 @@ mod common;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use kala_core::doctor::{DoctorOptions, doctor};
 use kala_core::*;
@@ -379,7 +381,7 @@ fn an_acknowledgement_covers_only_the_damaged_tail_that_was_reported() {
 
 // ---- C: a reader never applies a transaction before it is fsynced ----
 
-use kala_core::log::{LogFault, LogHook, on_log_hook};
+use kala_core::log::{LogFault, LogHook, on_log_hook, set_read_settle_wait};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -637,42 +639,80 @@ fn a_writable_open_still_cuts_a_torn_tail_and_reports_a_damaged_one() {
     assert_clean(&opened);
 }
 
-/// Opens the world (read-only or for writing) from another thread while a
-/// commit sits between its write and its failing fsync for `pause`.
-fn open_during_a_failing_commit(read_only: bool, pause: std::time::Duration) -> World {
-    use std::sync::mpsc::channel;
-    let (_dir, path, w, greg) = world();
-    let (written_tx, written_rx) = channel();
-    let writer = std::thread::spawn(move || {
-        let mut w = w;
+const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Returns once the unfsynced transaction is visible. Sending on the
+/// channel lets its fsync fail and the writer take it back.
+fn pause_failing_commit(
+    mut writer: World,
+    greg: EntityId,
+) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (written, bytes_ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
         on_log_hook(LogHook::BeforeSync, move || {
-            written_tx.send(()).unwrap();
-            std::thread::sleep(pause);
+            written.send(()).unwrap();
+            resume
+                .recv_timeout(OPEN_TIMEOUT)
+                .expect("release the commit");
         });
-        w.inject_log_fault(LogFault::FailNextSync);
-        assert!(w.assert(greg, "tag", s("lost"), Some(Tick(1))).is_err());
+        writer.inject_log_fault(LogFault::FailNextSync);
+        let err = writer
+            .assert(greg, "tag", s("lost"), Some(Tick(1)))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Io { ref message, .. } if message == "injected log fault: fsync failed"),
+            "{err:?}"
+        );
     });
-    written_rx.recv().unwrap();
-    let opened = if read_only {
-        World::open_read_only(&path).unwrap()
-    } else {
-        World::open(&path).unwrap()
-    };
-    writer.join().unwrap();
-    std::mem::forget(_dir);
-    opened
+    bytes_ready
+        .recv_timeout(OPEN_TIMEOUT)
+        .expect("writer reached fsync");
+    (release, thread)
 }
 
 #[test]
 fn an_open_during_a_commit_whose_fsync_fails_does_not_include_it() {
     for read_only in [true, false] {
-        let mut opened =
-            open_during_a_failing_commit(read_only, std::time::Duration::from_millis(30));
+        let (_dir, path, writer, greg) = world();
+        let (release, writer) = pause_failing_commit(writer, greg);
+        // Both opens have replayed tx 2 when they reach this hook. They
+        // can settle that first look as soon as the writer rolls it back.
+        on_log_hook(LogHook::OpenReplayed, move || release.send(()).unwrap());
+        let mut opened = if read_only {
+            set_read_settle_wait(Some(OPEN_TIMEOUT));
+            let opened = World::open_read_only(&path);
+            set_read_settle_wait(None);
+            opened.unwrap()
+        } else {
+            World::open_waiting(&path, OPEN_TIMEOUT).unwrap()
+        };
+        writer.join().unwrap();
         assert_eq!(opened.latest_tx(), TxId(1), "read_only={read_only}");
         assert_eq!(opened.catch_up(), Ok(0), "not diverged");
         assert_eq!(opened.recovery(), &RecoveryReport::default());
         assert_clean(&opened);
     }
+}
+
+/// This documented window is intentional. A reader cannot distinguish an
+/// append in flight from a writer merely holding the lock.
+#[test]
+fn a_read_only_open_that_cannot_settle_keeps_a_commit_that_is_then_taken_back() {
+    let (_dir, path, writer, greg) = world();
+    let (release, writer) = pause_failing_commit(writer, greg);
+    set_read_settle_wait(Some(Duration::ZERO));
+    let opened = World::open_read_only(&path);
+    set_read_settle_wait(None);
+    let mut opened = opened.unwrap();
+    assert_eq!(opened.latest_tx(), TxId(2));
+
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    assert_eq!(opened.catch_up(), Err(Error::LogDiverged));
+    let fresh = World::open_read_only(&path).unwrap();
+    assert_eq!(fresh.latest_tx(), TxId(1));
+    assert_clean(&fresh);
 }
 
 // ---- E: the writer lock is the lock of the file the path names ----

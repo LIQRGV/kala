@@ -7,6 +7,8 @@
 
 #[cfg(feature = "test-hooks")]
 use super::writer::LogWriter;
+#[cfg(feature = "test-hooks")]
+use std::time::Duration;
 
 /// A failure to inject into the next log append, for tests of the
 /// writer's failure handling (see `World::inject_log_fault`). Not part of
@@ -96,8 +98,8 @@ impl LogWriter {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogHook {
-    /// A writable open has replayed the log and is about to take the
-    /// writer lock.
+    /// An open has finished its lock-free replay and is about to try
+    /// the shared (read-only) or exclusive (writable) lock.
     OpenReplayed,
     /// A commit holds the writer lock and has caught up; its transaction
     /// is encoded and about to be written.
@@ -113,6 +115,8 @@ type ArmedHook = (LogHook, Box<dyn FnOnce()>);
 
 #[cfg(feature = "test-hooks")]
 thread_local! {
+    static READ_SETTLE_WAIT_OVERRIDE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
     /// The hooks armed on this thread, each run once.
     static HOOKS: std::cell::RefCell<Vec<ArmedHook>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -126,6 +130,19 @@ thread_local! {
 #[doc(hidden)]
 pub fn on_log_hook(point: LogHook, f: impl FnOnce() + 'static) {
     HOOKS.with(|hooks| hooks.borrow_mut().push((point, Box::new(f))));
+}
+
+/// Overrides the read-only open's lock wait on this thread. Pass `None`
+/// to restore the default. Not part of the supported API.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_read_settle_wait(wait: Option<Duration>) {
+    READ_SETTLE_WAIT_OVERRIDE.set(wait);
+}
+
+#[cfg(feature = "test-hooks")]
+pub(crate) fn read_settle_wait(default: Duration) -> Duration {
+    READ_SETTLE_WAIT_OVERRIDE.get().unwrap_or(default)
 }
 
 /// Runs the hook a test armed for `point` on this thread, if any.

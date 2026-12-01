@@ -270,9 +270,9 @@ mod writer; // the append side: create, open + cut, append
 
 pub(crate) use encode::{EncodedTxn, NewEntry, encode_txn, revised_payload_len};
 #[cfg(feature = "test-hooks")]
-pub(crate) use fault::fire as fire_hook;
+pub use fault::{LogFault, LogHook, on_log_hook, set_read_settle_wait};
 #[cfg(feature = "test-hooks")]
-pub use fault::{LogFault, LogHook, on_log_hook};
+pub(crate) use fault::{fire as fire_hook, read_settle_wait};
 pub(crate) use file::read_log_file;
 pub(crate) use survey::{SurveyedTxn, TaggedFinding, survey};
 pub(crate) use writer::{
