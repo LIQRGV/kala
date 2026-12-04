@@ -551,9 +551,9 @@ fn a_relationship_returned_from_an_explicit_write_includes_staged_properties() {
     };
     assert_eq!(properties["disguised"], Value::Bool(true));
     assert_eq!(rows[0][1], Value::Bool(true));
-    // Ordinary queries still read BEGIN's snapshot until COMMIT.
+    // The reading pipeline and graph enrichment both see the staged relationship.
     let read = "MATCH (g {kala_handle:'greg'})-[r:present]->(m {kala_handle:'mara'}) AT TICK 900 RETURN r, r.disguised";
-    assert!(client.query(read).is_empty());
+    assert_eq!(client.query(read), rows);
     commit(&mut client);
     assert_eq!(client.query(read), rows);
 }
@@ -626,7 +626,7 @@ fn supplied_parameters_have_cypher_value_semantics_and_missing_values_roll_back(
 }
 
 #[test]
-fn a_stale_reader_whose_set_is_now_a_noop_still_conflicts() {
+fn a_set_against_the_pinned_snapshot_conflicts_with_a_concurrent_set() {
     let server = writable_server();
     let mut reader = Client::ready(&server);
     let mut writer = Client::ready(&server);
@@ -640,8 +640,8 @@ fn a_stale_reader_whose_set_is_now_a_noop_still_conflicts() {
     let rows = reader.query(update);
     assert_eq!(
         rows[0][4],
-        Value::Integer(0),
-        "the lazy writer already sees 1"
+        Value::Integer(2),
+        "the pinned writer retracts 0 and asserts 1"
     );
     reader.send(0x12, vec![]);
     reader.failure(CONFLICT);

@@ -269,6 +269,7 @@ enum Reply {
     /// `ref` assert uses (as the transaction sees it).
     Wrote {
         changed: usize,
+        tick: Tick,
         edge: Option<EdgeId>,
     },
     Made {
@@ -322,19 +323,13 @@ impl Names<'_> {
     }
 }
 
-/// Makes one write operation in `txn`: what a handle does at its snapshot
-/// (`at` = the latest tick it began with is implied by `None`), and what
-/// the reference does with every tick-less write pinned to `pinned`.
-fn make(
-    txn: &mut Txn<'_>,
-    names: &Names<'_>,
-    op: TxOp,
-    pinned: Option<Tick>,
-    facts: &[EntryId],
-) -> Reply {
+/// The handle resolves missing ticks while staging. The commit-order replay
+/// receives the tick each operation actually used.
+fn make(txn: &mut Txn<'_>, names: &Names<'_>, op: TxOp, facts: &[EntryId]) -> Reply {
     let done = |r: Result<WriteResult, Error>, edge| match r {
         Ok(w) => Reply::Wrote {
             changed: w.changed,
+            tick: w.tick,
             edge,
         },
         Err(e) => Reply::Failed(e),
@@ -365,7 +360,7 @@ fn make(
             };
             let attr = name_of(attr, value);
             let v = names.value(value);
-            let tick = tick.map(Tick).or(pinned);
+            let tick = tick.map(Tick);
             let result = if retract {
                 txn.retract(entity, attr, v.clone(), tick)
             } else {
@@ -468,7 +463,7 @@ fn handle(path: PathBuf, base: Vec<EntityId>, commands: Receiver<Cmd>, replies: 
                                 base: &base,
                                 made: &made,
                             };
-                            let reply = make(&mut txn, &names, op, None, &facts);
+                            let reply = make(&mut txn, &names, op, &facts);
                             if let Reply::Made { id, .. } = reply {
                                 made.push(id);
                             }
@@ -830,12 +825,18 @@ impl Driver {
                 open.staged |= created;
                 open.ops.push((op, None));
             }
-            Reply::Wrote { changed, edge } => {
+            Reply::Wrote {
+                changed,
+                edge,
+                tick: resolved,
+            } => {
                 open.staged |= changed > 0;
-                if let TxOp::Write { tick: None, .. } = op {
-                    open.tickless = true;
+                let mut pinned = op;
+                if let TxOp::Write { tick, .. } = &mut pinned {
+                    open.tickless |= tick.is_none();
+                    *tick = Some(resolved.0);
                 }
-                open.ops.push((op, edge));
+                open.ops.push((pinned, edge));
             }
             other => panic!("unexpected reply {other:?}"),
         }
@@ -926,7 +927,7 @@ impl Driver {
                 });
                 break;
             }
-            match make(&mut t, &names, *op, Some(open.base_tick), &open.facts) {
+            match make(&mut t, &names, *op, &open.facts) {
                 Reply::Failed(e) => {
                     expected = Err(e);
                     break;

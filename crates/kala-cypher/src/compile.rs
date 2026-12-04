@@ -979,7 +979,7 @@ impl Compiler<'_> {
     /// ref attribute known at a canon fixed at compile time.
     fn is_simple_edge(&self, edge: &Edge, edge_count: usize) -> bool {
         let view = self.world.at_canon(match self.canon {
-            CanonSource::Const(n) => kala_core::TxId(n),
+            CanonSource::Const(n) => kala_core::TxId(n).min(self.world.committed_canon()),
             _ => self.world.latest_tx(),
         });
         !self.nullable

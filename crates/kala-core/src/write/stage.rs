@@ -389,7 +389,6 @@ impl Stager {
                 read_meter: crate::WorkMeter::bounded(read_limit, None)
                     .with_deadline(tx.deadline()),
                 form_tick: default,
-                fallback: tx.report_tick(default),
                 entry_offset,
                 op_starts: Vec::new(),
             },
@@ -403,9 +402,8 @@ impl Stager {
 
     /// Change the default for the next input row while keeping the statement's
     /// primitive, byte and read budgets and its operation history.
-    pub fn set_row_tick(&mut self, tx: &Txn<'_>, at: Option<Tick>) {
+    pub fn set_row_tick(&mut self, _tx: &Txn<'_>, at: Option<Tick>) {
         self.state.form_tick = at;
-        self.state.fallback = tx.report_tick(at);
     }
 
     /// A text form with a bounded operation count before staging. Only its
@@ -486,8 +484,10 @@ impl Stager {
         kind: &'static str,
         action: impl FnOnce(&mut Txn<'_>, Tick) -> Result<Effect, Failure>,
     ) -> Result<(), WriteError> {
-        self.apply(tx, kind, |tx, state| action(tx, state.fallback))
-            .map(|_| ())
+        self.apply(tx, kind, |tx, state| {
+            action(tx, tx.report_tick(state.form_tick))
+        })
+        .map(|_| ())
     }
 
     /// Create an entity or bind the existing handle for a conditional create.
@@ -644,10 +644,6 @@ struct FormState {
     read_meter: crate::WorkMeter<'static>,
     /// The form's `:at`, else the caller's default tick.
     form_tick: Option<Tick>,
-    /// The tick an op with no `:at` is reported at: `form_tick`, else the
-    /// transaction's own default (its starting latest tick). Ops that store
-    /// a tick resolve it with [`FormState::fact_tick`] instead.
-    fallback: Tick,
     /// Staged entries of the transaction before this form.
     entry_offset: usize,
     /// For each op begun so far, the transaction's staged entry count when
@@ -710,7 +706,7 @@ impl FormState {
     /// that lands on the latest tick the transaction began with is known
     /// to it (a commit over a newer latest tick then warns); creates and
     /// schema ops, which store no tick, are only *reported* at
-    /// `fallback` and never raise that warning.
+    /// the current default and never raise that warning.
     fn fact_tick(&self, tx: &Txn<'_>, at: Option<Tick>) -> Tick {
         at.unwrap_or_else(|| tx.write_tick(self.form_tick))
     }
@@ -747,7 +743,7 @@ fn stage_create(
     Ok(Effect {
         entity: Some(id),
         created: if_missing.then_some(created),
-        ..Effect::schema(state.fallback)
+        ..Effect::schema(tx.report_tick(state.form_tick))
     })
 }
 

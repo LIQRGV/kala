@@ -1275,19 +1275,19 @@ impl<'w> View<'w> {
     }
 }
 
-impl Txn<'_> {
-    pub(super) fn encode_ordered(&self) -> Result<EncodedTxn, Error> {
-        let items = self.s.order.iter().map(|entry| match entry {
+impl TxnState {
+    pub(super) fn log_item<'a>(&'a self, entry: &'a OrderedEntry) -> NewEntry<'a> {
+        match entry {
             OrderedEntry::Schema(edit) => NewEntry::Schema(edit),
             OrderedEntry::Entity(i) => {
-                let d = &self.s.ids.defs[*i];
+                let d = &self.ids.defs[*i];
                 NewEntry::Entity {
                     id: d.id,
                     handle: d.handle.as_deref(),
                 }
             }
             OrderedEntry::Edge(i) => {
-                let d = &self.s.ids.edges[*i];
+                let d = &self.ids.edges[*i];
                 NewEntry::Edge {
                     id: d.id,
                     source: d.source,
@@ -1295,7 +1295,7 @@ impl Txn<'_> {
                     target: d.target,
                 }
             }
-            OrderedEntry::Fact(i) => match &self.s.entries[*i] {
+            OrderedEntry::Fact(i) => match &self.entries[*i] {
                 Staged::Fact(f) => NewEntry::Fact {
                     entity: f.entity,
                     attr: f.attr,
@@ -1323,7 +1323,13 @@ impl Txn<'_> {
                     precision: f.precision,
                 },
             },
-        });
+        }
+    }
+}
+
+impl Txn<'_> {
+    pub(super) fn encode_ordered(&self) -> Result<EncodedTxn, Error> {
+        let items = self.s.order.iter().map(|entry| self.s.log_item(entry));
         log::encode_txn(
             self.world.journal.next_entry(),
             self.s.tx,

@@ -658,7 +658,7 @@ the transaction's **first write form**, on the world as it is then:
 
 - an initial Datalog write can adopt that world if it ran before any query.
   A Cypher update pins its input to BEGIN, including the single empty row
-  of a blind CREATE. Its later MATCH clauses keep reading BEGIN's snapshot.
+  of a blind CREATE.
 - a transaction that queried first has its queries' read keys recorded on the
   handle. If **other transactions committed in between**, those keys are
   checked at COMMIT against everything committed since BEGIN's snapshot, not
@@ -667,28 +667,23 @@ the transaction's **first write form**, on the world as it is then:
   a conflict, with the transient code that drivers' `execute_write` retries;
   a commit that touched nothing they read is not, so a steady background
   writer doesn't starve read-then-write transactions;
-- such a transaction **keeps reading the BEGIN snapshot** for its whole life,
-  also after its first write: one transaction never shows two worlds. (Its
-  `:set` and `:if-missing` forms read through the writable handle, which is
-  newer; what they read is checked from BEGIN's snapshot as well, so they can
-  conflict but never slip through.)
+- each later Cypher or Datalog statement sees the pinned snapshot and its own
+  transaction's staged facts, handles, relationships and schema. A Cypher
+  update selects all input rows before applying its writes. Other sessions
+  see the changes after commit. Rollback discards them.
 
-An accumulated read set exceeding 256 attributes, node types and rendered
-identities falls back to checking every commit since BEGIN. Resolving the
-same names across a schema rewrite can also require this conservative check.
-Appending an unrelated attribute preserves the earlier name bindings.
+An explicit `CANON` or `:canon` selects committed history. A number above
+the pinned committed canon is capped there. An explicit story tick can
+read staged facts at that point in story time.
 
-**The latest tick is BEGIN's.** A tick-less write in an explicit transaction
-lands on the latest tick of the snapshot BEGIN pinned, whether another
-transaction committed before the transaction's first write or after it, and
-if the world's latest tick is another one at COMMIT the summary carries the
-`latest_tick_moved` notification (`latest tick moved 601 → 610 while this
-transaction ran`). An auto-commit write begins and commits in one step, on
-the latest tick it finds.
+The default story tick starts at BEGIN's latest tick and advances to the
+highest fact tick staged so far, including earlier rows in the same write.
+Backdated writes keep their own tick. Reordering mixed explicit and tick-less
+rows can change the result. A concurrent writer cannot move this default.
+The commit summary can still report `latest_tick_moved` when the committed
+world advanced while the transaction was open.
 
-Queries read the transaction's committed snapshot. They do **not** see the transaction's
-own writes. Later write forms can resolve handles created by earlier forms and
-`:set`/`:if-missing` see staged writes through the native transaction. Optimistic
+Optimistic
 queries record coarse attribute, node-type and entity-definition dependencies;
 unknown labels and undeclared properties record their absent names. Returning
 a whole node or relationship records its identity, including graph values

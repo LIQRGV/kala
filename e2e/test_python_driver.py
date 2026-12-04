@@ -835,8 +835,9 @@ class WriteDriverTests(unittest.TestCase):
                 self.assertTrue(created["created"])
                 self.assertEqual(created["entries"], [])
                 tx.run(PREFIX + '[:assert :driver_commit :name "Driver committed" :at -300]').consume()
-                # Query reads the BEGIN snapshot, unlike the write applier.
-                self.assertEqual(list(tx.run("MATCH (n {kala_handle: 'driver_commit'}) RETURN n")), [])
+                node = tx.run("MATCH (n {kala_handle: 'driver_commit'}) RETURN n").single()[0]
+                self.assertEqual(node.element_id, created["entity"].element_id)
+                self.assertEqual(node["name"], "Driver committed")
                 tx.commit()
             self.assertTrue(session.last_bookmarks().raw_values)
             self.assertEqual(session.run("MATCH (n {kala_handle: 'driver_commit'}) RETURN n.name").single()[0], "Driver committed")

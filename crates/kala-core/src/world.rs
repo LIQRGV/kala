@@ -386,7 +386,7 @@ pub struct AttrStats {
 /// value part, which is one-to-one with the value: a value reference for an
 /// unindexed string, so long strings aren't copied), and pairs hold the
 /// number, not the bytes.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct AttrCounts {
     entities: HashSet<EntityId>,
     values: HashMap<Box<[u8]>, usize>,
@@ -643,6 +643,14 @@ impl World {
         self.journal.latest_tx()
     }
 
+    /// Last durable canon visible here. A transaction-private read view puts
+    /// staged entries one canon beyond this boundary.
+    pub fn committed_canon(&self) -> TxId {
+        self.journal
+            .transaction_context
+            .map_or(self.latest_tx(), |(base, _)| base)
+    }
+
     /// The world's latest tick: the highest tick of any fact (assert or
     /// retract) at the latest canon, or `Tick(0)` if there is none. A fact
     /// deleted by a correction doesn't count.
@@ -651,7 +659,9 @@ impl World {
     /// no-op or a failed write leaves it as it is; deleting the fact(s) at
     /// the highest tick lowers it to the next highest.
     pub fn latest_tick(&self) -> Tick {
-        self.indexes.latest_tick()
+        self.journal
+            .transaction_context
+            .map_or_else(|| self.indexes.latest_tick(), |(_, tick)| tick)
     }
 
     /// Asserts that `entity.attr` has value `v` from `tick` on.

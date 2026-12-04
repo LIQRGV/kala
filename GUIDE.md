@@ -51,7 +51,7 @@ aborts its whole transaction; the error names the op, and the REPL stays open.
 
 You can enter that same transaction vector directly in the write REPL. Use
 `.json on` for JSON responses. Ticks default from the op's `:at`, then the form's
-`:at`, then session `.at`, then the world's latest tick at transaction start.
+`:at`, then session `.at`, then the highest of the starting tick and the ticks already staged.
 Always check the reported tick, especially when writing a prequel. Repeating an
 already active fact is `0 changed`; asserting and retracting the same value at
 the same tick is an error. Use finer ticks or `correct` to revise that moment.
@@ -621,9 +621,9 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=None) as driver:
 
 Use `session.execute_write(callback)` for an optimistic transaction that the
 driver can retry, or `begin_transaction()` followed by `commit()`/`rollback()`.
-Queries within a transaction read its starting snapshot, so they do not see its
-own staged writes. Several write forms within one transaction do see each
-other's created handles. See the [driver tests](e2e/test_python_driver.py) for
+Cypher and Datalog queries see earlier writes in the same transaction.
+You can create a character, find it by handle and update it before commit.
+Other sessions see the character once the transaction commits. See the [driver tests](e2e/test_python_driver.py) for
 executable write, retry, bookmark and rollback examples, and the
 [Bolt README](crates/kala-bolt/README.md#writing-and-transactions) for permissions
 and result fields. This Python example is covered by the driver suite rather

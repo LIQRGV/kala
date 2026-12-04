@@ -401,9 +401,9 @@ assigns final IDs:
   same fact). A caller that already showed a provisional ID to someone who
   can't be given the map sets `Txn::set_ids_exposed`: a renumbering is then a
   conflict instead;
-- **the latest tick stays the one the transaction began with.** A write with
-  no tick keeps that tick even if a newer commit moved the world's latest tick,
-  and the result carries `CommitResult::latest_tick_moved` (`latest tick moved
+- A write with no explicit default uses the higher of the starting latest tick
+  and every fact tick already staged. Concurrent commits cannot move that
+  fallback. When another writer moves the latest tick the result can carry `CommitResult::latest_tick_moved` (`latest tick moved
   601 → 610 while this transaction ran`). The ordinary rules then decide: the
   same op on the same value at that tick is "0 changed", the opposite op is the
   same-tick conflict error, a new overlap is a warning.
@@ -452,12 +452,15 @@ rules. Past 1,024 keys (`MAX_READ_KEYS`) a read set is kept per attribute
 (and type scans as "any new entity"), so a very large one conflicts more
 often, never less.
 
-**Reads made before the transaction's handle began.** A caller may have read
-on an older snapshot than the one its transaction began on: a server session
-pins a read snapshot at `BEGIN`, runs queries on it, and opens its writable
-handle only at the first write, when other transactions may have committed.
-It notes the queries' keys on the transaction and calls
-`Txn::set_read_version(tx)` with the tx of the snapshot it read. The commit's
+**Reads made before the transaction's handle began.** An explicit Bolt transaction
+uses `World::into_transaction_at` to open its writer at a pinned snapshot.
+`OwnedTxn::read_view()` exposes earlier staged changes to the next statement.
+It materializes a private copy of the indexes on demand and applies only
+newly staged entries on subsequent reads.
+
+A caller that evaluates a statement on an older snapshot and stages it on a
+newer handle records the query's keys and calls `Txn::set_read_version(tx)`.
+The commit's
 read-set check then covers **every transaction committed after `tx`**, not
 only those committed after the transaction began: a commit in between that
 wrote through a key the transaction read is a conflict (`Conflict::applied`
@@ -470,12 +473,10 @@ schema: a caller whose names may mean something else at `tx` (the schema
 changed in between) should note `note_read_all` instead. Weak mode ignores
 it.
 
-`Txn::set_start_tick(tick)` is the same idea for the latest tick: "this
-transaction started at tick T". Tick-less writes land on T (after the write's
-own tick and `set_default_tick`) instead of the latest tick of the world the
-handle began on, and the commit reports `latest_tick_moved` when the world's
-latest tick is another one by then, also when nothing was committed while
-the handle was open.
+`Txn::set_start_tick(tick)` supplies the initial latest tick for a caller
+that started its transaction before acquiring a writable handle. Later
+staged facts advance the fallback. Commit compares the starting tick with
+the committed world's latest tick for the `latest_tick_moved` warning.
 
 **A transaction limited to schema additions.**
 `Txn::set_schema_additions_only(true)` lets a transaction declare (and

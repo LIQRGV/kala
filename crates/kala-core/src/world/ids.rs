@@ -3,7 +3,7 @@
 use super::*;
 
 /// One declared node type and its sequence counter.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct NodeType {
     pub(super) name: String,
     /// The tx that defined each entity of this type: entry `i` is the

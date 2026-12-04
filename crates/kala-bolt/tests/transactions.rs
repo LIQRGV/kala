@@ -337,7 +337,7 @@ fn multiple_forms_inside_explicit_transaction_commit_atomically() {
 }
 
 #[test]
-fn queries_keep_begin_snapshot_and_do_not_see_own_writes() {
+fn queries_keep_begin_snapshot_and_see_own_writes() {
     let server = writable_server();
     let mut a = Client::ready(&server);
     let mut b = Client::ready(&server);
@@ -352,11 +352,47 @@ fn queries_keep_begin_snapshot_and_do_not_see_own_writes() {
         &mut a,
         "[:assert :greg :alias \"Own staged value\" :at 300]",
     );
-    assert_eq!(a.query(ALIASES), before);
+    let rows = a.query(ALIASES);
+    assert!(rows.contains(&vec![string("Own staged value")]));
+    assert!(!rows.contains(&vec![string("Other connection")]));
     a.send(0x13, vec![]);
     a.success();
     assert!(a.query(ALIASES).contains(&vec![string("Other connection")]));
     assert!(!a.query(ALIASES).contains(&vec![string("Own staged value")]));
+}
+
+#[test]
+fn staged_graph_is_shared_across_languages_and_private_until_commit() {
+    let server = writable_server();
+    let mut writer = Client::ready(&server);
+    let mut reader = Client::ready(&server);
+    let lookup = "MATCH (n {kala_handle:'traveller'}) RETURN n.name";
+    for publish in [false, true] {
+        begin(&mut writer);
+        writer.query("CREATE (:CHARACTER {kala_handle:'traveller', name:'First'}) AT TICK 800");
+        assert_eq!(
+            writer.query("// kala:datalog\n[:find ?v :where [:traveller :name ?v]]"),
+            vec![vec![string("First")]]
+        );
+        writer.query("MATCH (n {kala_handle:'traveller'}) SET n.name = 'Second' AT TICK 801");
+        assert_eq!(writer.query(lookup), vec![vec![string("Second")]]);
+        assert!(
+            writer
+                .query("MATCH (n {kala_handle:'traveller'}) AT TICK 801 CANON 999999 RETURN n")
+                .is_empty()
+        );
+        assert!(reader.query(lookup).is_empty());
+        writer.send(if publish { 0x12 } else { 0x13 }, vec![]);
+        writer.success();
+        assert_eq!(
+            reader.query(lookup),
+            if publish {
+                vec![vec![string("Second")]]
+            } else {
+                vec![]
+            }
+        );
+    }
 }
 
 #[test]
@@ -468,6 +504,41 @@ fn exposed_provisional_node_ids_turn_renumbering_into_conflict() {
     b.failure(CONFLICT);
     assert!(world(&server).entity_by_handle("allocated_a").is_some());
     assert!(world(&server).entity_by_handle("allocated_b").is_none());
+}
+
+#[test]
+fn pulling_a_provisional_element_id_pins_it_but_discarding_allows_remapping() {
+    for pull in [false, true] {
+        let server = writable_server();
+        let mut a = Client::ready(&server);
+        let mut b = Client::ready(&server);
+        // Isolate identity exposure from optimistic type-scan dependencies.
+        a.send(
+            0x11,
+            vec![map(&[(
+                "tx_metadata",
+                map(&[("concurrency_mode", string("weak"))]),
+            )])],
+        );
+        a.success();
+        a.query("CREATE (:CHARACTER {kala_handle:'mine'})");
+        a.run_empty("MATCH (n {kala_handle:'mine'}) RETURN elementId(n)");
+        if pull {
+            let (rows, _) = a.pull(-1);
+            assert!(matches!(&rows[0][0], Value::String(id) if id.starts_with("CHARACTER#")));
+        } else {
+            a.send(0x2f, vec![map(&[("n", Value::Integer(-1))])]);
+            a.success();
+        }
+        b.query("CREATE (:CHARACTER {kala_handle:'theirs'})");
+        a.send(0x12, vec![]);
+        if pull {
+            a.failure(CONFLICT);
+        } else {
+            a.success();
+        }
+        assert_eq!(world(&server).entity_by_handle("mine").is_some(), !pull);
+    }
 }
 
 #[test]

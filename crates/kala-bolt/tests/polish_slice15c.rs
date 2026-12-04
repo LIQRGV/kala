@@ -701,8 +701,7 @@ fn a_transaction_reads_its_begin_snapshot_for_its_whole_life() {
         "[:assert :mara :alias \"Committed under A\" :at 300]",
     );
     write(&mut a, "[:assert :greg :alias \"A writes\" :at 300]");
-    // After its first write A still reads the world it began on: never two
-    // worlds in one transaction, and never its own staged writes.
+    // A overlays its writes on the pinned snapshot, which excludes B’s change.
     assert_eq!(a.query(mara), before);
     assert!(!before.contains(&vec![string("Committed under A")]));
     // It read `:alias` on that snapshot, which B has written since.

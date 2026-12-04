@@ -399,7 +399,7 @@ a WITH, `variable.key` would be a graph property and gets the same error.
 Each integer selects that row's write tick. NULL behaves like an omitted
 write tick. The reading pipeline's explicit tick takes precedence, then
 the last explicit MATCH tick, the transaction default, and the
-transaction's starting latest tick. A trailing integer literal or scalar
+highest of the starting latest tick and the ticks already staged. A trailing integer literal or scalar
 tick parameter also supplies the MATCH tick when MATCH has none.
 
 Bolt's write summary reports `kala.tick_min`, `kala.tick_max` and

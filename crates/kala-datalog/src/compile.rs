@@ -218,7 +218,7 @@ impl<'w> Compiler<'w> {
     fn run(mut self, q: &Query) -> Result<Prepared, DatalogError> {
         check_or_cost(q)?;
         if let Some(CanonExpr::Int(canon, _)) = q.canon {
-            self.schema_canon = kala_core::TxId(canon);
+            self.schema_canon = kala_core::TxId(canon).min(self.world.committed_canon());
         }
         self.declare_params(&q.inputs)?;
 

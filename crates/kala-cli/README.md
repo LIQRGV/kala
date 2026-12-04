@@ -164,7 +164,7 @@ edge triple as the single value must be wrapped,
 `:at` and `:precision` work as on assertions; edge triples can be subjects.
 A set with several values on a `one` attribute is accepted with overlap warnings.
 Events, deprecated attributes and unknown attributes with `[]` are refused.
-A set with no tick uses the transaction's stable default/latest tick.
+A set with no tick uses the transaction's explicit default or highest tick so far.
 
 A same-tick conflict (the set would retract a value asserted at that very tick,
 or assert one retracted at it) is refused, and the message says what holds the
@@ -232,7 +232,7 @@ write session) on the same world commits while it is open, and the session
 applies what they committed before each of its commands, reads and writes
 alike. Without `--write`, write forms are refused. `.at` supplies the
 write default: an op's `:at` wins over the transaction's `:at`, then session `.at`,
-then the latest tick captured when the transaction began. `.canon` and `.reload`
+then the higher of the starting latest tick and the ticks already staged. `.canon` and `.reload`
 are refused in write mode; an explicit query `:canon` still reads an older draft.
 `.json` applies to writes too, and `.load FILE` accepts one write transaction.
 `.concurrency` and `--busy-timeout` are described next.

@@ -607,7 +607,7 @@ transactions:
 }
 
 #[test]
-fn a_tickless_op_without_a_txn_tick_uses_the_latest_tick_at_txn_start_for_every_op() {
+fn a_tickless_op_uses_the_highest_tick_staged_so_far() {
     let w = load(&doc(r#"
 transactions:
   - ops:
@@ -623,10 +623,9 @@ transactions:
 "#));
     let g = id(&w, "greg");
     let h = hist(&w, g, "alias");
-    // a and b land on 100 (the latest tick when txn 1 started); the 900 write in the same
-    // txn does not move it; c lands on 900 (txn 2 started after 900 was committed)
+    // The 900 write advances the default for b and the following transaction.
     assert!(h.contains(&(100, Op::Assert, s("a"), Precision::Exact)));
-    assert!(h.contains(&(100, Op::Assert, s("b"), Precision::Exact)));
+    assert!(h.contains(&(900, Op::Assert, s("b"), Precision::Exact)));
     assert!(h.contains(&(900, Op::Assert, s("c"), Precision::Exact)));
     assert_eq!(h.len(), 5);
 }
@@ -673,10 +672,10 @@ operations:
     // entities (tx 1) + one tx per effective op: the fifth is a no-op (holds at 10)
     assert_eq!(w.latest_tx(), TxId(1 + 4));
     let h = hist(&w, id(&w, "greg"), "alias");
-    // b lands on the latest tick when ITS txn started (10), c on 50: unlike one big txn
+    // b lands on the latest tick when ITS txn started (10), c on 50.
     assert!(h.contains(&(10, Op::Assert, s("b"), Precision::Exact)));
     assert!(h.contains(&(50, Op::Assert, s("c"), Precision::Exact)));
-    // the same ops in ONE transaction would all share one tick
+    // Grouping the operations preserves story ticks and changes the commit count.
     let one = load(&doc(r#"
 transactions:
   - ops:
@@ -689,8 +688,8 @@ transactions:
 "#));
     assert_eq!(one.latest_tx(), TxId(2));
     let h = hist(&one, id(&one, "greg"), "alias");
-    assert!(h.contains(&(0, Op::Assert, s("b"), Precision::Exact)));
-    assert!(h.contains(&(0, Op::Assert, s("c"), Precision::Exact)));
+    assert!(h.contains(&(10, Op::Assert, s("b"), Precision::Exact)));
+    assert!(h.contains(&(50, Op::Assert, s("c"), Precision::Exact)));
 }
 
 #[test]

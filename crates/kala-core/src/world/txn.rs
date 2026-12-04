@@ -206,9 +206,9 @@ pub struct Txn<'w> {
 /// the same state.
 #[derive(Debug)]
 pub(super) struct TxnState {
-    /// The world's latest tick when the transaction began: the tick of a
-    /// write with no tick of its own and no transaction default.
+    /// The starting latest tick, retained for concurrent commit warnings.
     pub(super) base_tick: Tick,
+    staged_latest_tick: Option<Tick>,
     pub(super) deadline: Option<std::time::Instant>,
     default_tick: Option<Tick>,
     /// The tx this transaction commits as. Fixed at begin: the `Txn` holds
@@ -289,17 +289,7 @@ impl Txn<'_> {
     }
 
     pub(super) fn check_deadline(&self) -> Result<(), Error> {
-        if self
-            .s
-            .deadline
-            .is_some_and(|at| std::time::Instant::now() >= at)
-        {
-            Err(Error::WorkInterrupted {
-                reason: WorkInterruptReason::Stopped,
-            })
-        } else {
-            Ok(())
-        }
+        self.s.check_deadline()
     }
 
     /// Find a handle of the requested type, or stage a new entity. The returned
@@ -593,11 +583,11 @@ impl Txn<'_> {
         Ok(None)
     }
 
-    /// Resolve an optional tick using the transaction's stable defaults.
+    /// Resolve an optional tick using the explicit default or the highest tick staged since BEGIN.
     pub fn write_tick(&self, tick: Option<Tick>) -> Tick {
         tick.or(self.s.default_tick).unwrap_or_else(|| {
             self.note_base_tick();
-            self.s.base_tick
+            self.s.current_tick()
         })
     }
     /// The tick [`Txn::write_tick`] resolves `tick` to, without counting as
@@ -606,22 +596,13 @@ impl Txn<'_> {
     /// operation), which must not raise the commit's
     /// [`TickMoved`](crate::TickMoved) warning.
     pub fn report_tick(&self, tick: Option<Tick>) -> Tick {
-        tick.or(self.s.default_tick).unwrap_or(self.s.base_tick)
+        tick.or(self.s.default_tick)
+            .unwrap_or_else(|| self.s.current_tick())
     }
-    /// Says that this transaction **started at latest tick `tick`**: the
-    /// tick its tick-less writes land on (after the write's own tick and
-    /// [`Txn::set_default_tick`]), in place of the latest tick of the world
-    /// its handle began on.
-    ///
-    /// For a caller whose transaction began before its handle did: a
-    /// server session pins a read snapshot at `BEGIN` and opens its
-    /// writable handle at the first write, and the latest tick a
-    /// transaction uses is the one taken when the transaction starts. If
-    /// the world's latest tick is another one when the transaction commits
-    /// and a tick-less write used this one, the commit says so
-    /// ([`CommitResult::latest_tick_moved`]), exactly as for a commit that
-    /// moved it while the transaction ran. Set it before the first write:
-    /// writes already made keep the tick they resolved to.
+    /// Set the initial latest tick for a caller that pinned a snapshot before
+    /// opening its writable handle. Staged fact ticks advance the fallback
+    /// from this point. The original tick remains available for the commit's
+    /// [`CommitResult::latest_tick_moved`] warning.
     pub fn set_start_tick(&mut self, tick: Tick) {
         self.s.base_tick = tick;
     }
@@ -1112,6 +1093,11 @@ impl Txn<'_> {
     /// write order.
     pub(super) fn stage(&mut self, entry: Staged) {
         let (fact, mark) = entry.key_and_mark();
+        self.s.staged_latest_tick = Some(
+            self.s
+                .staged_latest_tick
+                .map_or(fact.tick, |t| t.max(fact.tick)),
+        );
         // A value new to the world is held here until the commit applies it.
         if let Some(r) = fact.value_ref()
             && self.world.indexes.values.get(&fact.value).is_none()
@@ -1199,8 +1185,8 @@ impl Txn<'_> {
     ///    another writer's), a deprecated attribute, strict schema, a
     ///    value's type) fails the commit with its ordinary error, nothing
     ///    written;
-    /// 3. keeps the latest tick the transaction began with for its
-    ///    tick-less writes, and says so if a newer commit moved it
+    /// 3. keeps the ticks resolved during staging and reports a movement of
+    ///    the starting latest tick by a concurrent commit
     ///    ([`CommitResult::latest_tick_moved`]).
     ///
     /// A transaction that staged nothing (every write was a no-op where it
@@ -1382,45 +1368,78 @@ impl Txn<'_> {
         let mut entries = Vec::new();
         let mut migrating = false;
         for (ordered, logged) in self.s.order.iter().zip(&encoded.entries) {
-            match ordered {
-                OrderedEntry::Schema(SchemaEdit::Migration { .. }) => {
-                    migrating = true;
-                }
-                OrderedEntry::Schema(edit) => {
-                    self.world
-                        .apply_schema_edit(edit, self.s.tx, migrating)
-                        .expect("invariant: staged schema edit was validated in operation order");
-                }
-                OrderedEntry::Entity(i) => {
-                    let d = &self.s.ids.defs[*i];
-                    self.world.catalog.apply_entity(
-                        EntityDef {
-                            id: d.id,
-                            handle: d.handle.clone(),
-                        },
-                        self.s.tx,
-                    );
-                }
-                OrderedEntry::Edge(i) => {
-                    let d = &self.s.ids.edges[*i];
-                    self.world.catalog.apply_edge(
-                        EdgeDef {
-                            id: d.id,
-                            source: d.source,
-                            attr: d.attr,
-                            target: d.target,
-                        },
-                        self.s.tx,
-                    );
-                }
-                OrderedEntry::Fact(i) => {
-                    self.world
-                        .apply_staged(&self.s.entries[*i], logged.id, self.s.tx);
-                    entries.push(logged.id);
-                }
+            self.s
+                .apply_one(self.world, ordered, logged.id, &mut migrating);
+            if matches!(ordered, OrderedEntry::Fact(_)) {
+                entries.push(logged.id);
             }
         }
         entries
+    }
+}
+
+impl TxnState {
+    pub(super) fn check_deadline(&self) -> Result<(), Error> {
+        if self
+            .deadline
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            Err(Error::WorkInterrupted {
+                reason: WorkInterruptReason::Stopped,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn current_tick(&self) -> Tick {
+        self.staged_latest_tick
+            .map_or(self.base_tick, |t| t.max(self.base_tick))
+    }
+
+    /// Advance committed or transaction-private indexes with one validated entry.
+    pub(super) fn apply_one(
+        &self,
+        world: &mut World,
+        ordered: &OrderedEntry,
+        id: EntryId,
+        migrating: &mut bool,
+    ) {
+        match ordered {
+            OrderedEntry::Schema(SchemaEdit::Migration { .. }) => {
+                *migrating = true;
+            }
+            OrderedEntry::Schema(edit) => {
+                world
+                    .apply_schema_edit(edit, self.tx, *migrating)
+                    .expect("invariant: staged schema edit was validated in operation order");
+            }
+            OrderedEntry::Entity(i) => {
+                let d = &self.ids.defs[*i];
+                world.catalog.apply_entity(
+                    EntityDef {
+                        id: d.id,
+                        handle: d.handle.clone(),
+                    },
+                    self.tx,
+                );
+            }
+            OrderedEntry::Edge(i) => {
+                let d = &self.ids.edges[*i];
+                world.catalog.apply_edge(
+                    EdgeDef {
+                        id: d.id,
+                        source: d.source,
+                        attr: d.attr,
+                        target: d.target,
+                    },
+                    self.tx,
+                );
+            }
+            OrderedEntry::Fact(i) => {
+                world.apply_staged(&self.entries[*i], id, self.tx);
+            }
+        }
     }
 }
 
@@ -1909,9 +1928,9 @@ impl World {
     ///
     /// The world's [`latest tick`](World::latest_tick) is captured now: a
     /// write in the transaction with no tick of its own and no
-    /// [`default`](Txn::set_default_tick) lands on it, so ticks written
-    /// earlier in the same transaction don't move it. Nothing is visible
-    /// until [`Txn::commit`]; dropping the transaction discards it.
+    /// [`default`](Txn::set_default_tick) uses the higher of that tick and
+    /// the ticks already staged. Other handles see the changes at
+    /// [`Txn::commit`]. Dropping the transaction discards them.
     ///
     /// A world backed by a log file first applies what other handles
     /// committed to it since this one last looked (a [`World::catch_up`]
@@ -1941,6 +1960,7 @@ impl World {
         let snapshot = Snapshot::of(&self.catalog);
         TxnState {
             base_tick,
+            staged_latest_tick: None,
             deadline: None,
             default_tick: None,
             tx,

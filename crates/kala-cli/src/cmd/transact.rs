@@ -668,6 +668,7 @@ fn execute_cypher_then(
                     rows,
                     tick: staged.tick,
                     canon: world.latest_tx(),
+                    provisional_element_ids: Default::default(),
                 },
                 &staged.row_ticks,
             );

@@ -460,6 +460,44 @@ fn committed_schema_edits_staged_across_borrows_match_an_ordinary_txn() {
 // ------------------------------------------------- the snapshot
 
 #[test]
+fn read_view_indexes_retractions_corrections_and_schema_in_one_private_canon() {
+    let mut sd = seeded();
+    let c = sd.c;
+    let entry =
+        sd.w.assert(c.greg, "name", s("draft"), Some(Tick(700)))
+            .unwrap()
+            .entries[0];
+    let prior = sd.w.latest_tx();
+    let mut owned = sd.w.into_transaction();
+    owned.with(|t| {
+        t.rename_attribute("tag", "alias").unwrap();
+        t.retract(c.varrow, "alias", s("founded"), Some(Tick(701)))
+            .unwrap();
+    });
+    let view = owned.read_view().unwrap();
+    assert!(view.as_of(c.varrow, "alias", Tick(701)).unwrap().is_empty());
+    assert_eq!(
+        view.as_of(c.varrow, "alias", Tick(700)).unwrap(),
+        [s("founded")]
+    );
+    owned.with(|t| {
+        t.correct(entry, Correction::Delete).unwrap();
+    });
+    let view = owned.read_view().unwrap();
+    assert_eq!(view.latest_tx(), TxId(prior.0 + 1));
+    assert_eq!(view.committed_canon(), prior);
+    assert!(view.as_of(c.greg, "name", far()).unwrap().is_empty());
+    assert_eq!(
+        view.at_canon(prior).as_of(c.greg, "name", far()).unwrap(),
+        [s("draft")]
+    );
+    let restored = owned.rollback();
+    assert_eq!(restored.latest_tx(), prior);
+    assert!(restored.attribute("alias").is_none());
+    assert_eq!(restored.as_of(c.greg, "name", far()).unwrap(), [s("draft")]);
+}
+
+#[test]
 fn world_answers_at_the_snapshot_while_another_handle_commits() {
     for commit in [true, false] {
         let sd = seeded();

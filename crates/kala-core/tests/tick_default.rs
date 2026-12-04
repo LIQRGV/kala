@@ -348,7 +348,7 @@ fn txn_default_tick_applies_to_retracts_too() {
 }
 
 #[test]
-fn txn_without_default_uses_latest_tick_captured_at_begin() {
+fn txn_without_default_follows_its_staged_writes() {
     let mut f = fx();
     f.w.assert(f.greg, "located_in", r(f.varrow), t(100))
         .unwrap();
@@ -356,11 +356,11 @@ fn txn_without_default_uses_latest_tick_captured_at_begin() {
     let mut txn = f.w.begin();
     let a = txn.assert(mara, "located_in", r(ashford), None).unwrap();
     assert_eq!(a.tick, Tick(100));
-    // a later explicit tick inside the txn does not move the default
+    // A later staged fact advances the fallback for subsequent writes.
     let b = txn.assert(mara, "owns", r(carnath), t(900)).unwrap();
     assert_eq!(b.tick, Tick(900));
     let c = txn.assert(mara, "owns", r(ashford), None).unwrap();
-    assert_eq!(c.tick, Tick(100));
+    assert_eq!(c.tick, Tick(900));
     txn.commit().unwrap();
     // after commit the world's latest tick reflects the @900 write
     assert_eq!(f.w.latest_tick(), Tick(900));
@@ -369,7 +369,7 @@ fn txn_without_default_uses_latest_tick_captured_at_begin() {
 }
 
 #[test]
-fn every_tickless_write_in_one_txn_lands_on_the_same_tick() {
+fn tickless_writes_follow_the_highest_tick_staged_so_far() {
     let mut f = fx();
     // greg is in varrow from 10; the latest tick (50) is set by another fact
     f.w.assert(f.greg, "located_in", r(f.varrow), t(10))
@@ -389,12 +389,12 @@ fn every_tickless_write_in_one_txn_lands_on_the_same_tick() {
             .unwrap()
             .tick,
     ];
-    assert_eq!(ticks, [Tick(50), Tick(50), Tick(700), Tick(50), Tick(50)]);
+    assert_eq!(ticks, [Tick(50), Tick(50), Tick(700), Tick(700), Tick(700)]);
     let res = txn.commit().unwrap();
     // all five writes really changed something (the retract is not a no-op)
     assert_eq!(res.changed, 5);
-    assert!(holds(&f, greg, varrow, 49));
-    assert!(!holds(&f, greg, varrow, 50));
+    assert!(holds(&f, greg, varrow, 699));
+    assert!(!holds(&f, greg, varrow, 700));
 }
 
 #[test]

@@ -341,7 +341,7 @@ fn store_rejects_same_tick_event_retraction_and_wrong_value_type() {
 }
 
 #[test]
-fn edge_ticks_prequel_and_transaction_start_default() {
+fn edge_ticks_prequel_and_transaction_default() {
     let f = build(EMPTY);
     for t in [i64::MIN, -300, 0, i64::MAX] {
         let j = json_write(&f, &format!("[:assert :greg :age {t} :at {t}]"));
@@ -354,8 +354,8 @@ fn edge_ticks_prequel_and_transaction_start_default() {
         "[[:assert :greg :age 18 :at 100] [:assert :greg :name \"Greg\"]]",
     );
     assert_eq!(
-        j["ops"][1]["tick"], 0,
-        "same-transaction future write cannot move default"
+        j["ops"][1]["tick"], 100,
+        "a staged future fact advances the default"
     );
     assert_eq!(
         json_write(&f, "[:assert :greg :height 1.5]")["ops"][0]["tick"],

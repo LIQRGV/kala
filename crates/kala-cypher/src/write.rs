@@ -289,6 +289,7 @@ pub struct WriteInput<'a> {
     reads: kala_query::reads::Reads,
     defined_names: Vec<bool>,
     depends_on_snapshot: bool,
+    read_version: kala_core::TxId,
     result: ResultSet,
     property_columns: BTreeMap<(String, String), usize>,
     row_ticks: Vec<Option<Tick>>,
@@ -317,12 +318,12 @@ impl WriteInput<'_> {
         if !self.depends_on_snapshot {
             return Ok(());
         }
-        if tx.snapshot_tx() < self.result.canon {
+        if tx.snapshot_tx() < self.read_version {
             return Err(invalid(
                 "write input was read on a newer snapshot than this transaction",
             ));
         }
-        let moved = tx.snapshot_tx() != self.result.canon;
+        let moved = tx.snapshot_tx() != self.read_version;
         if !tx.schema_changes().is_empty()
             || (moved && self.defined_names != self.reads.defined_names(tx.base_world()))
         {
@@ -330,7 +331,7 @@ impl WriteInput<'_> {
         } else {
             self.reads.note(tx);
         }
-        tx.set_read_version(self.result.canon);
+        tx.set_read_version(self.read_version);
         Ok(())
     }
 }
@@ -630,6 +631,7 @@ pub fn run<'a>(
         reads,
         defined_names,
         depends_on_snapshot: stmt.requires_read(),
+        read_version: result.canon.min(world.committed_canon()),
         result,
         property_columns,
         row_ticks,
@@ -671,6 +673,8 @@ pub struct WriteResult {
     pub tick: Tick,
     /// Effective tick of each RETURN row, including the transaction default.
     pub row_ticks: Vec<Tick>,
+    /// Provisional ID strings evaluated in the reading part.
+    pub provisional_element_ids: std::collections::HashSet<String>,
     properties: Vec<(usize, usize, EntityId, String)>,
     limits: kala_query::Limits,
     render_bytes: usize,
@@ -1000,6 +1004,7 @@ fn apply(
     Ok(WriteResult {
         retained_bytes: writer.stager.retained_bytes(),
         staged: writer.stager.finish(),
+        provisional_element_ids: input.result.provisional_element_ids,
         rows,
         row_ticks,
         tick,

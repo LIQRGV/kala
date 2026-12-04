@@ -143,11 +143,6 @@ pub(crate) struct Transaction {
     /// What the queries run so far depend on, kept until the writable
     /// handle exists to record it on.
     pub pending: Reads,
-    /// Set when the transaction queried the read snapshot pinned at BEGIN
-    /// and its writable handle then opened on a newer world (see
-    /// [`Transaction::writer`]): the BEGIN snapshot, which its later
-    /// queries keep reading so that one transaction never shows two worlds.
-    pub begun: Option<Arc<World>>,
     /// The end of the transaction's total time (`--tx-timeout`, or the
     /// client's shorter `tx_timeout`). It bounds all server-side work:
     /// queries, staging, the commit and sending responses.
@@ -158,13 +153,11 @@ pub(crate) struct Transaction {
     pub idle_deadline: Instant,
 }
 impl Transaction {
-    /// The committed world this transaction's queries read: one snapshot
-    /// for its whole life, never showing its own staged writes.
-    pub fn world(&self) -> &World {
-        match (&self.begun, &self.snapshot) {
-            (Some(begun), _) => begun,
-            (None, Snapshot::Read(w)) => w,
-            (None, Snapshot::Write(tx, _)) => tx.world(),
+    /// The pinned snapshot plus all changes staged by earlier statements.
+    pub fn read_view(&mut self) -> Result<&World, Failure> {
+        match &mut self.snapshot {
+            Snapshot::Read(world) => Ok(world),
+            Snapshot::Write(tx, _) => tx.read_view().map_err(|e| write::store_error(e, true)),
         }
     }
     /// Attach dependencies before opening a writer or directly to a live transaction.
@@ -176,14 +169,8 @@ impl Transaction {
         }
         match &mut self.snapshot {
             Snapshot::Write(owned, _) => {
-                // A query may still be reading BEGIN after the writer opened
-                // on a newer catalog. Record an absent/present name only if
-                // both snapshots resolve it the same way.
-                let same_names = self.begun.as_ref().is_none_or(|before| {
-                    reads.defined_names(before) == reads.defined_names(owned.world())
-                });
                 owned.with(|tx| {
-                    if same_names && tx.schema_changes().is_empty() {
+                    if tx.schema_changes().is_empty() {
                         reads.note(tx);
                     } else {
                         tx.note_read_all();
@@ -208,32 +195,10 @@ impl Transaction {
     /// the first write form, and never at BEGIN: drivers begin every
     /// transaction in write mode, and most of them only read.
     ///
-    /// **The snapshot rule.** The handle opens on the world as it is now,
-    /// which may be newer than the read snapshot pinned at BEGIN (tx
-    /// `pinned`).
-    ///
-    /// - A Datalog write opened before any query can adopt the newer
-    ///   snapshot. Cypher pins BEGIN when it evaluates its input, including
-    ///   the single, empty row for a blind CREATE.
-    /// - If it has, the read keys its queries recorded (`pending`) are
-    ///   noted on the handle, and when other transactions committed in
-    ///   between, the handle is told that those reads were made at
-    ///   `pinned` (`Txn::set_read_version`): COMMIT then checks them
-    ///   against everything committed after BEGIN's snapshot, so only a
-    ///   commit that wrote something the queries read is a conflict. The
-    ///   transaction's later queries keep reading the BEGIN snapshot
-    ///   ([`Transaction::begun`]), so it never shows two worlds.
-    /// - Two cases fall back to "read everything as of BEGIN" (any commit
-    ///   since then conflicts): the pending set overflowed its bound
-    ///   (`Reads::merge`), or the schema changed in between (the read keys
-    ///   are names, and a name may mean another attribute by now).
-    ///
-    /// Weak mode records and checks none of it.
-    ///
-    /// **The latest tick** is the BEGIN snapshot's, whatever the handle
-    /// opened on (`Txn::set_start_tick`): tick-less writes land on it, and
-    /// the commit warns if the world's latest tick is another one by then.
-    ///
+    /// A reader pins its snapshot when it first queries. Open the writer
+    /// against that same history so staging, reads and commit validation
+    /// agree on identities even when a concurrent commit won the race.
+    /// A blind first Datalog write can adopt the writer's current snapshot.
     /// `admin` is whether the identity administers the database: without
     /// it the transaction may add to the schema but not change what the
     /// committed schema has (`Txn::set_schema_additions_only`).
@@ -249,47 +214,27 @@ impl Transaction {
             let pinned = begun.latest_tx();
             let slot = registry.write_slot(config.max_write_transactions, account)?;
             let remaining = self.deadline.saturating_duration_since(Instant::now());
-            let mut owned = registry
-                .open_writer(&self.db, config.busy_timeout.min(remaining))?
-                .into_transaction();
-            if owned.snapshot_tx() < pinned {
-                // The file no longer holds what the read snapshot showed.
+            let writer = registry.open_writer(&self.db, config.busy_timeout.min(remaining))?;
+            if writer.latest_tx() < pinned {
                 return Err(Failure::new(
                     write::CONFLICT,
                     "the world changed; run the transaction again",
                 ));
             }
-            let moved = owned.snapshot_tx() != pinned;
-            // The pending keys are names: exact only if every name means
-            // on the handle what it meant on the BEGIN snapshot.
-            let stable_names = !moved || self.pending.is_empty() || {
-                let now = owned.world();
-                // Attribute IDs are append-only. New names can be recorded
-                // on the newer handle: reading the new attribute conflicts
-                // with its declaration in the tail since BEGIN. A rename or
-                // redefinition can change the meaning of an older ID.
-                begun
-                    .attributes()
-                    .eq(now.attributes().take(begun.attributes().count()))
-                    && self.pending.same_type_names(&begun, now)
+            let mut owned = if self.queried {
+                writer
+                    .into_transaction_at(&begun)
+                    .map_err(|e| write::store_error(e, true))?
+            } else {
+                writer.into_transaction()
             };
             owned.with(|tx| {
                 tx.set_concurrency(self.concurrency);
                 tx.set_deadline(self.deadline);
                 tx.set_schema_additions_only(!admin);
                 tx.set_start_tick(begun.latest_tick());
-                if self.queried {
-                    if stable_names {
-                        self.pending.note(tx);
-                    } else {
-                        tx.note_read_all();
-                    }
-                    if moved {
-                        tx.set_read_version(pinned);
-                    }
-                }
+                self.pending.note(tx);
             });
-            self.begun = (self.queried && moved).then_some(begun);
             self.pending = Reads::default();
             self.snapshot = Snapshot::Write(Box::new(owned), slot);
         }

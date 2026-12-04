@@ -39,6 +39,7 @@ pub(super) struct Exec<'a, 'w> {
     /// Every string and interval set the query holds, each once with its
     /// id: rows share these and compare them by id.
     pub(super) interner: Interner,
+    pub(super) provisional_element_ids: HashSet<String>,
     /// `attr_scan` results by attribute name, then tick, read once per query.
     /// Only scans at constant, parameter or default ticks are kept here; a
     /// per-row tick's scan lives only while its rows expand (see
@@ -78,6 +79,7 @@ impl<'a, 'w> Exec<'a, 'w> {
             width,
             budget,
             interner,
+            provisional_element_ids: HashSet::new(),
             scans: HashMap::new(),
             history_scans: HashMap::new(),
             during_scans: HashMap::new(),
