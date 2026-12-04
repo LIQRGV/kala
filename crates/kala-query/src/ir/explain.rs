@@ -233,6 +233,12 @@ fn row_text(action: &crate::RowAction, world: &World, out: &mut String) {
             out.push_str(" by handle ");
             out.push_str(&var_text(handle));
         }
+        RowAction::NodeById { var, id, edges: _ } => {
+            out.push_str("seek ");
+            out.push_str(&var_text(var));
+            out.push_str(" by id ");
+            out.push_str(&var_text(id));
+        }
         RowAction::Nodes { var, labels, tick } => {
             out.push_str("nodes ");
             out.push_str(&var_text(var));
@@ -381,7 +387,12 @@ fn expr_text(e: &crate::Expr, world: &World, depth: usize, out: &mut String) {
             distinct,
             argument,
         } => bag_aggregate_text(*function, *distinct, argument.as_deref(), world, out),
-        Expr::Param(p) => out.push_str(&param_text(p)),
+        Expr::RowField { row, key, .. } => {
+            out.push_str(&var_text(row));
+            out.push('.');
+            push_name(out, key);
+        }
+        Expr::Param(p) | Expr::RowParameter(p) => out.push_str(&param_text(p)),
         Expr::Property { entity, key, tick } => {
             out.push_str(&var_text(entity));
             out.push('.');

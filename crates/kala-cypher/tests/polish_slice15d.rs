@@ -257,7 +257,7 @@ fn set_over_nine_thousand_entities_fits_the_statement_limits() {
     let error = run(&mut world, "MATCH (c:CHARACTER) SET c.hp = 1 AT TICK 60").unwrap_err();
     assert_eq!(
         error.to_string(),
-        "op 5001 (:set): statement exceeds the 10000-primitive write limit"
+        "result row 5000: op 5001 (:set): statement exceeds the 10000-primitive write limit"
     );
     assert_eq!(hp(&world), [Value::I64(100)]);
 }

@@ -354,10 +354,19 @@ the referenced node(s). Graph data is returned verbatim; diagnostics are
 escaped with `kala_core::must_escape` rules.
 
 RUN parameters use the front-end's inferred kinds: integers for ticks/i64,
-floats for f64, booleans, strings for strings, handles or readable IDs for
-entities, and a nonnegative integer or `tx#N`/`N` string for canon. No numeric
-coercion; NaN, byte arrays and other mismatched types are TypeError. Cypher
-value parameters also accept NULL and lists, while ticks/canon remain integers. Undeclared params are
+floats for f64, booleans, strings for strings, handles for
+entities (a string supplied where an entity is expected is always a handle,
+in both languages: `"PLACE#1"` is looked up as a handle, which no entity can
+have, and is refused; an ID is written only as the Datalog token `PLACE#1`
+in the query text), and a nonnegative integer or `tx#N`/`N` string for canon. Integers from
+−2⁵³ through 2⁵³ can supply an f64: a parameter bound to an f64 position is
+converted at binding, and any integer a write stores in an attribute
+declared f64 (a literal, a parameter, a list element, a map-row field, in
+Cypher or Datalog) is stored as that f64. A larger integer is an error. NaN, byte arrays and other mismatched types
+are TypeError. Cypher value parameters also accept NULL and lists. A direct
+UNWIND source accepts a list of row maps. A bare trailing Cypher write tick
+accepts NULL for the statement default. Read ticks and canon retain their
+scalar kinds. Undeclared params are
 ignored. Fields omit the variable's `?`; aggregate names retain their text.
 
 ## Errors and limits
@@ -367,6 +376,7 @@ ignored. Fields omit the variable's `?`; aggregate names retain their text.
 | Cypher/Datalog syntax or unsupported language | `Neo.ClientError.Statement.SyntaxError` (located when available) |
 | Missing parameter | `Neo.ClientError.Statement.ParameterMissing` |
 | Parameter type mismatch | `Neo.ClientError.Statement.TypeError` |
+| Parameters over the 16 MiB parameter memory budget (while decoding or binding) | `Neo.ClientError.Request.Invalid` |
 | Query/enrichment limits or cancellation | `Neo.ClientError.Statement.ExecutionFailed` |
 | Authentication failure | `Neo.ClientError.Security.Unauthorized` (connection closes) |
 | Missing database privilege | `Neo.ClientError.Security.Forbidden` |
@@ -415,7 +425,7 @@ sorted sets (no order or duplicates); labels consist of one node type plus
 `label` values. Cardinality-one overlaps also return lists. Ref properties
 return graph references or lists of them. Node/Relationship/Path enrichment always
 uses the plan's default tick; explicit `v.key` uses its binding clause's tick.
-Cypher parameters support NULL and lists (with input order preserved). Native
+Cypher parameters support NULL, ordered lists and lists of maps for direct UNWIND sources. Native
 ref-to-edge targets remain edge references in unlabelled relationship endpoints;
 standalone node scans exclude edges.
 Every explicit system-world `password_hash` reference is refused before
@@ -493,8 +503,17 @@ Cypher and Datalog both stage native writes. A blind Cypher CREATE needs
 `write`. Reading clauses, SET, REMOVE, DELETE, MERGE, property reads and
 RETURN also need `read`. Admission checks the entire statement before opening
 a writer. Both languages use the same database, mode and privilege checks,
-with reduced diagnostics for a write-only identity. Pass an empty parameter
-map for Datalog writes. Cypher accepts parameters in both pipelines and updates,
+with reduced diagnostics for a write-only identity. Bind Datalog write values in the RUN parameter
+map with bare names. For `[:assert ?e :name ?v :at ?t]`, supply a handle
+string as `e`, the name as `v` and an integer as `t`. Datalog accepts
+scalars. Attribute names, node types, verbs and schema declarations stay
+in the query text. Each form is bound just before it is staged, so a
+parameter's type follows an attribute declared earlier in the same
+transaction or by an earlier form of the same RUN. A string parameter
+written to an attribute that is not defined is a TypeError naming the
+parameter and the attribute (a string cannot say whether it is a handle or
+text): declare the attribute first. A parameter the forms use and the map
+lacks refuses the whole RUN before any form is staged. Cypher accepts parameters in both pipelines and updates,
 converted with the kinds the statement gives them as for a read query (a handle
 string for a ref position names the entity; a wrong type is a TypeError before
 anything runs). `UNWIND … CREATE` has a reading part, so it needs `read` as well
@@ -563,7 +582,9 @@ A Cypher write returns rows only for RETURN. Auto-commit renders the committed
 properties and final IDs. Inside BEGIN, write RETURN sees the transaction's
 staged changes. A subsequent query reads the snapshot. The committed
 `kala.ops` list gives operation positions, kinds, ticks, changed counts and
-entry IDs. `ops_omitted` counts operations left out to fit the response.
+entry IDs. `kala.tick_min` and `kala.tick_max` report the range across
+Cypher primitives, and `kala.tick_count` counts those primitives, including
+ones that changed nothing. `ops_omitted` counts operations left out to fit the response.
 `relationships-created` counts newly interned edges in both languages,
 `relationships-deleted` counts retracted reference facts, and `labels-added`
 and `labels-removed` count changes to the label attribute. Nodes keep their
@@ -734,6 +755,17 @@ type, a same-tick conflict …) is the same code, `Neo.ClientError.Statement.Exe
 with the same message, `write failed; details require read privilege`, so the
 failures can't be told apart; syntax errors and privilege refusals, which
 describe the request and not the data, keep their own codes.
+That is the only rule: a statement that carries parameters fails with exactly
+the diagnostics of its literal form. An identity that holds `read` gets the
+store rule's own message (the subject, attribute, tick and occupying entry of
+a same-tick conflict, the handle that already exists, the conflict sentence
+naming what the transaction read); a write-only identity gets the reduced
+message above for both. A statement with a reading part (UNWIND, MATCH)
+already needs `read`, so its errors are never reduced: they are the store
+rule's message after `row N:` or `result row N:`. Parameter values are
+never logged, and a parameter
+refused while it is bound is described by its name and expected kind, never
+by its value.
 Overlap descriptions contain only `overlap details require read privilege`.
 No held values appear in these records, errors or notifications. Changed counts
 remain visible, as do commit IDs and counts. Inferred declaration names and
@@ -833,11 +865,46 @@ request can't make every writer replay the log.
 
 Durations accept `ms`, `s`, `m` or bare seconds. Native defaults live in
 `ServerConfig`. Each transaction accepts at most 256 forms. The 16 MiB transaction budget
-includes write text and, for Cypher, parameters and the estimated memory for
-expanded primitive operations and their reports. Datalog also observes its
-per-form limits.
+includes write text and encoded RUN parameters for both languages.
+Every parameter supplied to a Datalog write RUN must appear in its forms: one
+that does not is refused by name (`unknown parameter ?extra for write
+forms`) before anything is staged. `kala transact --param` and the REPL's
+`.param` deliberately differ: their names are shared by every form of a file
+or session, so a name a form does not use is ignored there. Datalog also charges
+expanded parameter occurrences. Cypher charges estimated memory for expanded
+primitives and their reports.
 Materialized write records are capped at 16 MiB per RUN. Socket messages remain
-bounded by `max_message_bytes` and `max_depth`. The idle clock starts when a
+bounded by `max_message_bytes` and `max_depth`. RUN decoding checks the
+10,000-row limit and charges what the parameters expand to, before
+allocating it, against a 16 MiB parameter memory budget: every list (plain,
+nested, or a table of map rows) at one decoded value per element, every
+string by its bytes, and map containers and field entries. A list of
+one-byte integers that fits the message limit can exceed it; that RUN is a
+`Neo.ClientError.Request.Invalid` (`RUN parameters exceed the parameter
+memory budget`; nothing is mistyped, a cap was passed) and the connection
+stays usable. Binding charges list parameters the same way
+against the 16 MiB transaction budget.
+
+A table of map rows has three limits. The statement's 10,000 write
+primitives are shared by all rows and usually bind first: a row that merges
+a node and sets 16 properties is 17 primitives, so one statement takes 588
+such rows (see "Writing a world" in the Cypher README for the count). Then
+10,000 rows, and those two 16 MiB budgets, charged at the size the table
+really takes in memory:
+
+| Step | Per row | Per field |
+|---|---|---|
+| Decoding the RUN | 32 bytes | 56 bytes + key bytes + string bytes (a list field: 32 bytes per element + its strings) |
+| Binding the statement | 24 bytes | 96 bytes + key bytes + string bytes (a list field: 72 bytes per element + its strings) |
+
+Binding is the tighter one. 10,000 rows of 16 fields fit while keys plus
+string values average about 7 bytes a field (3-character keys with integers
+and short strings); with 8-byte keys and 8-byte strings in half the fields a
+16-field table fits about 9,500 rows, an 8-field one all 10,000. A table
+over a budget is refused before it is materialized, as
+`Neo.ClientError.Request.Invalid` (`RUN parameters exceed the parameter
+memory budget` while decoding, `map rows exceed the 16 MiB parameter budget`
+or `list parameters exceed the 16 MiB parameter budget` while binding); send it in two statements. The idle clock starts when a
 response has been sent and stops when the next request has arrived: a statement
 or COMMIT that takes longer than `--tx-idle-timeout` is not idle and is bounded
 by `--tx-timeout` (or the client's shorter `tx_timeout`) only. A request's

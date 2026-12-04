@@ -48,6 +48,15 @@ impl Exec<'_, '_> {
         if value == Val::Null {
             return Ok(Val::Null);
         }
+        if f == RowFn::ElementId {
+            let Val::Ref(id) = value else {
+                return Err(QueryError::TypeMismatch(
+                    "elementId needs a node or relationship".into(),
+                ));
+            };
+            let text = self.world.format_id(id);
+            return self.intern_str(&text);
+        }
         let values = match (f, value) {
             (RowFn::Length, Val::Path(_, p)) => return Ok(Val::I64(p.edges().len() as i64)),
             (RowFn::Size, Val::List(_, xs)) => return Ok(Val::I64(xs.len() as i64)),

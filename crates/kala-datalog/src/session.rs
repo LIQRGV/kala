@@ -174,6 +174,7 @@ fn shift_item(item: &mut ast::Item, offset: usize) {
         | ast::Item::Keyword(_, s)
         | ast::Item::Id(_, s)
         | ast::Item::Str(_, s)
+        | ast::Item::Ref(_, s)
         | ast::Item::Int(_, s)
         | ast::Item::Float(_, s)
         | ast::Item::Bool(_, s) => shift_span(s, offset),

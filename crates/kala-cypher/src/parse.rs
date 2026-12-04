@@ -14,8 +14,39 @@ pub(crate) fn parse(text: &str) -> Result<Statement, CypherError> {
         elements: 0,
         copied: 0,
         write_values: false,
+        property_indexes: Vec::new(),
+        write_tick_at: None,
     };
-    p.query()
+    let mut statement = p.query()?;
+    // Which `variable.key` is a row field is known only after the whole
+    // statement is read (a later use can disqualify the parameter).
+    let indexed_property = row_params::resolve(&mut statement);
+    if let Some(offset) = p.write_tick_at
+        && let Statement::Write(write) = &statement
+        && let Some(tick) = &write.tick
+        && !writes::valid_write_tick(tick, &write.read.clauses)
+    {
+        return Err(CypherError::new(
+            text,
+            offset,
+            ErrorKind::Syntax,
+            writes::WRITE_TICK_RULE,
+        ));
+    }
+    indexed_property.map_err(|property| {
+        let offset = p
+            .property_indexes
+            .iter()
+            .find(|(_, operand)| *operand == property)
+            .map_or(0, |(offset, _)| *offset);
+        CypherError::new(
+            text,
+            offset,
+            ErrorKind::Syntax,
+            "[ is not supported yet on a graph property (its values are an unordered set); index a list parameter, a list variable or a row field",
+        )
+    })?;
+    Ok(statement)
 }
 struct Parser<'a> {
     text: &'a str,
@@ -27,6 +58,10 @@ struct Parser<'a> {
     copied: usize,
     /// Inside an update, a row binding may be a parallel list indexed by an UNWIND ordinal.
     write_values: bool,
+    /// Where each `[` follows or holds a `variable.key`, with that operand.
+    property_indexes: Vec<(usize, (String, String))>,
+    /// Where a write's own `AT TICK` expression starts.
+    write_tick_at: Option<usize>,
 }
 /// How much a query's comparison chains may duplicate in total: a middle
 /// operand is copied into two comparisons, and nested chains would otherwise
@@ -159,7 +194,24 @@ impl Parser<'_> {
             return Err(self.unsupported("MATCH, OPTIONAL MATCH, WITH, UNWIND or a procedure"));
         }
         let mut q = if self.kw("RETURN") {
-            self.projection(false)?
+            let offset = self.token().start;
+            let q = self.projection(false)?;
+            if q.include_all {
+                let message = if q.items.iter().any(|i| has_aggregate(&i.expr))
+                    && row_params::has_visible_row(&mut clauses)
+                {
+                    kala_query::MAP_ROW_ACCESS_RULE
+                } else {
+                    "variable-length relationships and RETURN * are not supported yet"
+                };
+                return Err(CypherError::new(
+                    self.text,
+                    offset,
+                    ErrorKind::Syntax,
+                    message,
+                ));
+            }
+            q
         } else if let Some(Clause::Source(source)) = clauses.last() {
             Query {
                 include_all: false,
@@ -295,7 +347,7 @@ impl Parser<'_> {
     }
     fn projection(&mut self, with: bool) -> Result<Query, CypherError> {
         let distinct = self.kw("DISTINCT");
-        let include_all = with && self.sym("*");
+        let include_all = self.sym("*");
         let items = if include_all {
             if self.sym(",") {
                 self.return_items(with)?
@@ -650,6 +702,43 @@ impl Parser<'_> {
             Kind::Ident(s, _) => {
                 if self.sym("(") {
                     let name = s.to_ascii_lowercase();
+                    if name == "elementid" {
+                        // A bad argument must be reported at the argument,
+                        // before the generic expression parser can run.
+                        let start = self.token().start;
+                        let variable = match &self.token().kind {
+                            Kind::Ident(n, quoted)
+                                if *quoted
+                                    || (!n.eq_ignore_ascii_case("null")
+                                        && !n.eq_ignore_ascii_case("true")
+                                        && !n.eq_ignore_ascii_case("false")) =>
+                            {
+                                let n = n.clone();
+                                self.bump();
+                                n
+                            }
+                            _ => {
+                                return Err(CypherError::new(
+                                    self.text,
+                                    start,
+                                    ErrorKind::Syntax,
+                                    "elementId() takes a node or relationship variable",
+                                ));
+                            }
+                        };
+                        if !self.sym(")") {
+                            return Err(CypherError::new(
+                                self.text,
+                                start,
+                                ErrorKind::Syntax,
+                                "elementId() takes a node or relationship variable",
+                            ));
+                        }
+                        return Ok(Expr::Function(
+                            kala_query::RowFn::ElementId,
+                            Box::new(Expr::Var(variable)),
+                        ));
+                    }
                     let row_fn = match name.as_str() {
                         "length" => Some(kala_query::RowFn::Length),
                         "nodes" => Some(kala_query::RowFn::Nodes),
@@ -706,14 +795,22 @@ impl Parser<'_> {
             }
             _ => return Err(self.unsupported("variable, property, literal or parameter")),
         };
-        if (matches!(e, Expr::Param(_)) || self.write_values && matches!(e, Expr::Var(_)))
+        let bracket = self.token().start;
+        if (matches!(e, Expr::Param(_) | Expr::Property { .. })
+            || self.write_values && matches!(e, Expr::Var(_)))
             && self.sym("[")
         {
             let index = self.item_depth(depth + 1)?;
             self.need("]")?;
+            for operand in [&e, &index] {
+                if let Expr::Property { entity, key, .. } = operand {
+                    self.property_indexes
+                        .push((bracket, (entity.clone(), key.clone())));
+                }
+            }
             if !matches!(
                 index,
-                Expr::Var(_) | Expr::Param(_) | Expr::Value(_) | Expr::Null
+                Expr::Var(_) | Expr::Param(_) | Expr::Value(_) | Expr::Null | Expr::Property { .. }
             ) {
                 return Err(self.err("list offset must be an integer, variable or parameter"));
             }
@@ -811,7 +908,12 @@ impl Parser<'_> {
             let bytes = match e {
                 Expr::Var(v) => v.len(),
                 Expr::Value(Value::Str(s)) => s.len(),
-                Expr::Param(p) => p.len(),
+                Expr::Param(p) | Expr::RowParameter(p) => p.len(),
+                Expr::RowField {
+                    row,
+                    parameter,
+                    key,
+                } => row.len() + parameter.len() + key.len(),
                 Expr::Property { entity, key, .. } => entity.len() + key.len(),
                 Expr::Value(_) | Expr::Null => 0,
                 Expr::Path { start, segments } => {

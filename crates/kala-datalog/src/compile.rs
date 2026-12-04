@@ -1128,6 +1128,7 @@ impl<'w> Compiler<'w> {
                 }
             },
             Item::Str(s, _) => (Value::Str(s.clone()), "a string"),
+            Item::Ref(id, _) => (Value::Ref(*id), "an entity"),
             Item::Int(n, _) => (Value::I64(*n), "an integer"),
             Item::Float(f, span) => (float(*f, *span)?, "a float"),
             Item::Bool(b, _) => (Value::Bool(*b), "a bool"),

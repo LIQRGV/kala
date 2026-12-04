@@ -249,6 +249,22 @@ impl Exec<'_, '_> {
                         }
                     }
                 }
+                RowAction::NodeById { var, id, edges } => {
+                    // The loop's step above pays for this row's one lookup.
+                    let Some(Val::Str(_, text)) = row[*id].as_ref() else {
+                        continue;
+                    };
+                    let Some(e) = self.world.parse_id(text) else {
+                        continue;
+                    };
+                    if (e.is_edge() && !edges) || !self.defined_at_canon(e)? {
+                        continue;
+                    }
+                    let mut row = row;
+                    if put(&mut row, *var, Val::Ref(e)) {
+                        self.budget.emit(&mut out, row)?;
+                    }
+                }
                 RowAction::Nodes {
                     var,
                     labels,
@@ -655,7 +671,9 @@ impl Exec<'_, '_> {
                 value
             }
             Expr::Aggregate { .. } => unreachable!("aggregate lowered before execution"),
-            Expr::Param(_) => unreachable!("parameters resolved by compile"),
+            Expr::Param(_) | Expr::RowParameter(_) | Expr::RowField { .. } => {
+                unreachable!("parameters resolved by compile")
+            }
             Expr::Property {
                 entity,
                 key,

@@ -736,6 +736,13 @@ impl Txn<'_> {
     pub fn parse_id(&self, name: &str) -> Option<EntityId> {
         self.world.parse_id(name)
     }
+    /// Whether the entity or edge `id` is defined as this transaction sees
+    /// it: committed, or defined by an earlier operation of the transaction.
+    /// A front end checks it to report an undefined ID in the author's own
+    /// spelling, which [`Error::UnknownEntity`] cannot (it has no catalog).
+    pub fn is_defined(&self, id: EntityId) -> bool {
+        self.world.catalog.is_defined_staged(&self.s.ids, id)
+    }
     /// Infers a definition from a first value unless the world is strict.
     pub fn infer_attribute(&mut self, name: &str, value: &Value) -> Result<(), Error> {
         self.recorded(

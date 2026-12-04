@@ -17,7 +17,7 @@ pub(crate) const BOOKMARK: &str = "Neo.ClientError.Transaction.InvalidBookmark";
 const SEMANTIC: &str = "Neo.ClientError.Statement.SemanticError";
 const CONSTRAINT: &str = "Neo.ClientError.Schema.ConstraintValidationFailed";
 pub(crate) const MAX_FORMS: usize = 256;
-pub(crate) const MAX_STAGED_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) use kala_lang::params::MAX_STAGED_BYTES;
 
 /// Charge retained statement data across the entire explicit transaction.
 pub(crate) fn charge(total: &mut usize, bytes: usize) -> Result<(), Failure> {
@@ -112,10 +112,11 @@ pub(crate) fn write_error(error: write::WriteError, read: bool) -> Failure {
             "the system database is written only with kala user",
         ),
         _ => {
-            let code = if matches!(error.cause, write::Failure::SameTick(_)) {
-                CONSTRAINT
-            } else {
-                SEMANTIC
+            let code = match error.cause {
+                write::Failure::SameTick(_) => CONSTRAINT,
+                // What a parameter may be, given the schema: a type error.
+                write::Failure::UntypedString { .. } => TYPE,
+                _ => SEMANTIC,
             };
             store_rule(code, error.to_string(), read)
         }
@@ -123,6 +124,22 @@ pub(crate) fn write_error(error: write::WriteError, read: bool) -> Failure {
 }
 pub(crate) fn statement_error(error: write::StatementError, read: bool) -> Failure {
     match error {
+        // A row's error is its cause's own diagnostic after the row. The
+        // one rule for writes applies to it unchanged: with `read` (which
+        // every statement that has rows needs) the store rule's message,
+        // parameters or not; without it the cause's reduced diagnostic.
+        write::StatementError::RowData { row, cause } => {
+            let mut failure = statement_error(*cause, read);
+            if read {
+                failure.message = format!("{row}: {}", failure.message);
+            }
+            failure
+        }
+        e @ (write::StatementError::RowTick { .. }
+        | write::StatementError::RowTickMissing { .. }) => Failure::new(TYPE, e.to_string()),
+        e @ write::StatementError::RowConflict { .. } => {
+            store_rule(CONSTRAINT, e.to_string(), read)
+        }
         write::StatementError::Stage(e)
             if matches!(
                 e.cause,
@@ -140,6 +157,19 @@ pub(crate) fn statement_error(error: write::StatementError, read: bool) -> Failu
         e => store_rule(SEMANTIC, e.to_string(), read),
     }
 }
+/// A parameter refused while a write form is bound to the schema. One rule
+/// covers every write diagnostic, with or without parameters ([`store_rule`]):
+/// an identity that holds `read` gets the message a literal form gets, and a
+/// write-only identity gets the reduced one, because a type refusal says
+/// what the world declares.
+pub(crate) fn parameter_binding_error(failure: Failure, read: bool) -> Failure {
+    if failure.code == TYPE && !read {
+        Failure::new(crate::error::EXECUTION, REDUCED)
+    } else {
+        failure
+    }
+}
+
 /// What the connection's identity holds on the database a write targets.
 #[derive(Clone, Copy)]
 pub(crate) struct Privileges {
@@ -376,6 +406,7 @@ pub(crate) struct Summary {
     labels_removed: usize,
     ops: Vec<Value>,
     ops_omitted: usize,
+    ticks: Option<(i64, i64, usize)>,
     cypher: bool,
     properties: usize,
     pub tx: u64,
@@ -440,6 +471,10 @@ impl Summary {
     pub fn operations(&mut self, form: usize, ops: &[WriteOperation]) {
         self.cypher = true;
         for op in ops {
+            let (lo, hi, count) = self.ticks.get_or_insert((op.tick.0, op.tick.0, 0));
+            *lo = (*lo).min(op.tick.0);
+            *hi = (*hi).max(op.tick.0);
+            *count += 1;
             let cost = 192usize.saturating_add(op.entries.len().saturating_mul(9));
             if cost > self.remaining {
                 self.ops_omitted += 1;
@@ -602,6 +637,11 @@ impl Summary {
             ("entries".into(), ids(&self.entries)),
         ]
         .into();
+        if let Some((lo, hi, count)) = self.ticks {
+            kala.insert("tick_min".into(), Value::Integer(lo));
+            kala.insert("tick_max".into(), Value::Integer(hi));
+            kala.insert("tick_count".into(), int(count));
+        }
         if self.cypher {
             kala.insert("ops".into(), Value::List(self.ops));
         }
@@ -701,7 +741,11 @@ impl Summary {
     }
 }
 
-/// The CLI conflict sentence, using only the caller's read keys, never held values.
+/// The CLI conflict sentence, using only the caller's read keys, never held
+/// values. A key names what this transaction itself read (a handle it
+/// looked up, an attribute it set), whether the statement spelled it as a
+/// literal or supplied it as a parameter; an identity without `read` gets
+/// the reduced diagnostic either way.
 pub(crate) fn commit_error(w: &World, error: Error, forms: &[StagedWrite], read: bool) -> Failure {
     let Error::Conflict(conflict) = &error else {
         return store_error(error, read);

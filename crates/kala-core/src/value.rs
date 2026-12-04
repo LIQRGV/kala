@@ -317,6 +317,23 @@ pub(crate) fn encoded_len(bytes: &[u8]) -> Result<usize, ValueError> {
 }
 
 impl Value {
+    /// The one rule for an integer given where an `f64` is declared: an
+    /// integer an `f64` holds exactly (|n| <= 2^53) becomes that `f64`;
+    /// every other value, a larger integer included, is returned as it is
+    /// (and is then a type error for the attribute). Writes in every
+    /// language, parameter binding and `[:migrate]` share it, so equal
+    /// numbers have equal bytes whoever wrote them.
+    pub fn widened_for(self, declared: ValueType) -> Value {
+        match self {
+            Value::I64(n) if declared == ValueType::F64 && n.unsigned_abs() <= 1 << 53 => {
+                // Exact within 2^53.
+                #[allow(clippy::cast_precision_loss)]
+                Value::F64(n as f64)
+            }
+            other => other,
+        }
+    }
+
     /// Builds an `F64` value: NaN is rejected, `-0.0` becomes `0.0`.
     pub fn f64(x: f64) -> Result<Value, ValueError> {
         normalize_f64(x).map(Value::F64)

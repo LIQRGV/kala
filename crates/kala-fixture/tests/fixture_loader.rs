@@ -2764,3 +2764,28 @@ fn dotted_names_in_yaml_report_the_offending_identifier() {
         );
     }
 }
+
+#[test]
+fn id_shaped_handles_in_yaml_report_the_offending_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("refused.kala");
+    for (handle, yaml) in [
+        (
+            "NPC#12",
+            "schema: {node_types: [NPC]}\nentities: {NPC: [\"NPC#12\"]}",
+        ),
+        (
+            "edge#3",
+            "schema: {node_types: [NPC]}\noperations: [{create: [NPC, \"edge#3\"]}]",
+        ),
+    ] {
+        let text = err(yaml).to_string();
+        let disk_error = load_fixture_to(yaml, &path).expect_err("accepted an ID-shaped handle");
+        assert_eq!(disk_error.to_string(), text);
+        assert!(!path.exists(), "created a world for {yaml}");
+        assert!(
+            text.contains(handle) && text.contains("may not have the form of an ID"),
+            "{yaml}: {text}"
+        );
+    }
+}

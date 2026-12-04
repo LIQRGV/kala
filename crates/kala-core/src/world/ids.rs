@@ -279,6 +279,12 @@ impl Catalog {
             if !self.is_system() {
                 crate::schema::check_undotted_name(h)?;
             }
+            // In every world: a string is always a handle and an ID has its
+            // own syntax, so no handle may read as an ID. By shape, not by
+            // the types declared today: a type declared later must not turn
+            // an old handle into an ID. (An account handle, `user@host`,
+            // ends with its host and never has this shape.)
+            crate::schema::check_handle_is_not_an_id(h)?;
             if self.entity_by_handle.contains_key(h) || staged.handles.contains_key(h) {
                 return Err(Error::DuplicateHandle(h.to_owned()));
             }
@@ -315,13 +321,7 @@ impl Catalog {
     fn parse_id(&self, s: &str) -> Option<EntityId> {
         // The last `#` splits, so a type name containing `#` still parses;
         // anything with an extra `#` leaves a prefix no type has.
-        let (prefix, digits) = s.rsplit_once('#')?;
-        if digits.is_empty()
-            || digits.starts_with('0')
-            || !digits.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
+        let (prefix, digits) = crate::schema::id_shape(s)?;
         // Digits only, so the only parse failure is overflow.
         let seq: u64 = digits.parse().ok()?;
         // `edge` is what `format_id` writes for every edge, so it wins over

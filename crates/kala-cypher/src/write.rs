@@ -10,7 +10,8 @@ use kala_core::{
     },
 };
 use kala_query::{
-    Datum, Expr, ParameterInput, ParameterValue, Prepared, QueryError, ResultSet, RunOptions, Term,
+    Datum, Expr, ParamKind, ParameterInput, ParameterValue, Prepared, QueryError, ResultSet,
+    RunOptions, Term,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,7 +19,7 @@ use std::{
 };
 
 /// Maximum number of input rows that can drive an update.
-pub const MAX_WRITE_ROWS: usize = 10_000;
+pub use kala_query::MAX_MAP_ROWS as MAX_WRITE_ROWS;
 /// Maximum number of primitives (including no-ops) in one statement.
 pub const MAX_WRITE_PRIMITIVES: usize = 10_000;
 
@@ -30,6 +31,34 @@ pub enum WriteError {
     Store(kala_core::Error),
     Stage(native::WriteError),
     Invalid(String),
+    /// The row that supplied a non-integer tick.
+    RowTick {
+        row: RowRef,
+        /// The row field the tick was read from (`AT TICK row.t`).
+        field: Option<String>,
+    },
+    /// The row whose tick is not there: a key the row lacks, or an offset
+    /// outside the tick list. Only a NULL the client wrote means "no tick".
+    RowTickMissing {
+        row: RowRef,
+        source: MissingTick,
+    },
+    /// A same-tick conflict in a statement driven by rows, with the row
+    /// that met it. The cause keeps what an author
+    /// needs to resolve it: the subject, attribute, tick, and the entry
+    /// holding the tick with its `[:correct …]` form.
+    RowConflict {
+        row: RowRef,
+        cause: Box<native::WriteError>,
+    },
+    /// An error while staging a row of the reading pipeline: the cause's
+    /// own message, after the row. A statement with a reading part needs
+    /// `read`, so nothing here is hidden from its author; an adapter
+    /// reduces the whole failure for an identity without `read`.
+    RowData {
+        row: RowRef,
+        cause: Box<WriteError>,
+    },
 }
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -52,9 +81,179 @@ impl fmt::Display for WriteError {
             ),
             Self::Stage(e) => e.fmt(f),
             Self::Invalid(s) => f.write_str(s),
+            Self::RowData { row, cause } => write!(f, "{row}: {cause}"),
+            Self::RowTick { row, field } => {
+                write!(f, "{row}: write tick requires an integer or NULL")?;
+                match field {
+                    Some(key) => write!(f, " (field `{}`)", kala_core::Echo(key)),
+                    None => Ok(()),
+                }
+            }
+            Self::RowTickMissing { row, source } => {
+                match source {
+                    MissingTick::Field(key) => write!(
+                        f,
+                        "{row}: write tick field `{}` is missing from the row",
+                        kala_core::Echo(key)
+                    )?,
+                    MissingTick::Index(list) => write!(
+                        f,
+                        "{row}: write tick index is NULL or outside the list `${}`",
+                        kala_core::Echo(list)
+                    )?,
+                }
+                f.write_str(" (write NULL for no tick)")
+            }
+            Self::RowConflict { row, cause } => write!(f, "{row}: {cause}"),
         }
     }
 }
+/// Where a write tick was looked for and not found. The offset itself is a
+/// parameter value and is never quoted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MissingTick {
+    /// `AT TICK row.key`: the row has no such key.
+    Field(String),
+    /// `AT TICK $list[i]`: `i` is NULL or outside the named list.
+    Index(String),
+}
+
+/// Why a row's write tick evaluated to NULL, when that is because it is
+/// absent and not because the client wrote NULL. A tick that reaches the
+/// write through a WITH alias is an ordinary value by then and is not traced.
+fn missing_tick(
+    stmt: &WriteStatement,
+    params: &dyn ParameterInput,
+    columns: &[kala_query::Var],
+    row: &[Datum],
+) -> Option<MissingTick> {
+    let column = |var: &str| row.get(columns.iter().position(|c| c.0 == var)?);
+    // `None`: the row is not a map this statement can look into.
+    let field = |parameter: &str, var: &str, key: &str| -> Option<Option<&Datum>> {
+        let ParameterValue::Rows(rows) = params.binding(parameter)? else {
+            return None;
+        };
+        let Datum::Value(Value::I64(i)) = column(var)? else {
+            return None;
+        };
+        Some(rows.get(usize::try_from(*i).ok()?)?.get(key))
+    };
+    match stmt.tick.as_ref()? {
+        Expr::RowField {
+            parameter,
+            row: var,
+            key,
+        } => field(parameter, var, key)?
+            .is_none()
+            .then(|| MissingTick::Field(key.clone())),
+        Expr::ListIndex(list, index) => {
+            let Expr::Param(name) = &**list else {
+                return None;
+            };
+            // A NULL list is a NULL the client wrote.
+            let ParameterValue::Datum(Datum::List(ticks)) = params.binding(name)? else {
+                return None;
+            };
+            let offset = match &**index {
+                Expr::Value(v) => Some(Datum::Value(v.clone())),
+                Expr::Param(p) => Some(match params.binding(p)? {
+                    ParameterValue::Scalar(v) => Datum::Value(v.clone()),
+                    ParameterValue::Datum(d) => d.clone(),
+                    ParameterValue::Rows(_) => return None,
+                }),
+                Expr::Var(var) => Some(column(var)?.clone()),
+                Expr::RowField {
+                    parameter,
+                    row: var,
+                    key,
+                } => field(parameter, var, key)?.cloned(),
+                _ => return None,
+            };
+            match offset {
+                Some(Datum::Value(Value::I64(i)))
+                    if kala_query::rows::list_element(ticks, i).is_some() =>
+                {
+                    None
+                }
+                Some(Datum::Value(Value::I64(_)) | Datum::Null) | None => {
+                    Some(MissingTick::Index(name.clone()))
+                }
+                // Not an integer: the executor has refused it already.
+                Some(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+/// Which row a write error is about, zero-based. The write clauses run once
+/// per row of the reading part's result, and a MATCH can drop or multiply
+/// rows, so a result row's position is not the position of the element the
+/// client supplied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowRef {
+    /// The element of the statement's one UNWIND source (`row 2`).
+    Input(usize),
+    /// A row of the reading part's result, when it cannot be traced to one
+    /// supplied element (`result row 2`).
+    Result(usize),
+}
+impl fmt::Display for RowRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Input(n) => write!(f, "row {n}"),
+            Self::Result(n) => write!(f, "result row {n}"),
+        }
+    }
+}
+
+/// How a result row leads back to the element that produced it.
+enum RowOrigin {
+    /// The reading part is one UNWIND and nothing else: same position.
+    Same,
+    /// One UNWIND over map rows, then clauses that keep its variable: the
+    /// variable holds the element's index.
+    Variable(String),
+    /// Several sources, a WITH in between, or a list source followed by
+    /// other clauses.
+    Unknown,
+}
+impl RowOrigin {
+    fn of(stmt: &WriteStatement, params: &dyn ParameterInput) -> Self {
+        let clauses = &stmt.read.clauses;
+        let mut unwinds = clauses.iter().filter_map(|c| match c {
+            Clause::Unwind(source, var) => Some((source, var)),
+            _ => None,
+        });
+        let (Some((source, var)), None) = (unwinds.next(), unwinds.next()) else {
+            return Self::Unknown;
+        };
+        if clauses.len() == 1 {
+            return Self::Same;
+        }
+        let rows = matches!(source, Expr::RowParameter(p)
+            if matches!(params.binding(p), Some(ParameterValue::Rows(_))));
+        if rows && !clauses.iter().any(|c| matches!(c, Clause::With(..))) {
+            Self::Variable(var.clone())
+        } else {
+            Self::Unknown
+        }
+    }
+    /// The reference for result row `index`, whose value of a variable is
+    /// given by `value`.
+    fn row<'d>(&self, index: usize, value: impl FnOnce(&str) -> Option<&'d Datum>) -> RowRef {
+        match self {
+            Self::Same => RowRef::Input(index),
+            Self::Variable(var) => match value(var) {
+                Some(Datum::Value(Value::I64(i))) => {
+                    usize::try_from(*i).map_or(RowRef::Result(index), RowRef::Input)
+                }
+                _ => RowRef::Result(index),
+            },
+            Self::Unknown => RowRef::Result(index),
+        }
+    }
+}
+
 impl std::error::Error for WriteError {}
 impl From<CypherError> for WriteError {
     fn from(e: CypherError) -> Self {
@@ -92,7 +291,7 @@ pub struct WriteInput<'a> {
     depends_on_snapshot: bool,
     result: ResultSet,
     property_columns: BTreeMap<(String, String), usize>,
-    tick: Option<Tick>,
+    row_ticks: Vec<Option<Tick>>,
     options: RunOptions<'a>,
     bytes: usize,
     steps: u64,
@@ -148,9 +347,9 @@ pub struct CompiledWrite {
 }
 
 impl CompiledWrite {
-    /// Every parameter of the statement, in lexical order, with the kind the
-    /// reading part's compilation computed for it. A parameter used only as
-    /// a write value is a scalar (or NULL / a list); a write tick is a tick.
+    /// Every parameter in order of first appearance. The reading pipeline
+    /// determines its kind, except a write-only value is a scalar (or NULL
+    /// or a list) and a bare trailing write tick is an integer or NULL.
     pub fn parameter_kinds(&self) -> &[(String, kala_query::ParamKind)] {
         &self.kinds
     }
@@ -201,31 +400,108 @@ pub fn compile(world: &World, stmt: &WriteStatement) -> Result<CompiledWrite> {
             expr: Expr::Value(Value::Bool(true)),
         });
     }
+    if let Some(expr) = &stmt.tick {
+        // The tick belongs to the input row. Project it on the snapshot so
+        // no staged write can influence another row's tick expression.
+        let mut name = String::from("\0write-tick");
+        while read.items.iter().any(|item| item.name == name) {
+            name.push('_');
+        }
+        read.items.push(Item {
+            name,
+            expr: expr.clone(),
+        });
+    }
     let prepared = crate::compile::compile(world, "", &read)?;
+    entity_fields_stay_references(world, stmt, &prepared)?;
     let kinds = stmt
         .params
         .iter()
         .map(|name| {
-            let kind = prepared
+            let inferred = prepared
                 .params
                 .iter()
                 .find(|(n, _)| n == name)
                 .map(|(_, kind)| kind.clone())
-                .unwrap_or_else(|| {
-                    if matches!(&stmt.tick, Some(Term::Param(p)) if p == name) {
-                        kala_query::ParamKind::Tick
-                    } else {
-                        kala_query::ParamKind::Scalar
+                .unwrap_or(ParamKind::Scalar);
+            let kind = if matches!(&stmt.read_tick, Some(Term::Param(p)) if p == name) {
+                ParamKind::Tick
+            } else if matches!(&stmt.tick, Some(Expr::Param(p)) if p == name) {
+                match inferred {
+                    ParamKind::Tick => ParamKind::Tick,
+                    ParamKind::Scalar | ParamKind::Value(kala_core::ValueType::I64) => {
+                        ParamKind::NullableTick
                     }
-                });
-            (name.clone(), kind)
+                    _ => {
+                        return Err(WriteError::Syntax(CypherError::new(
+                            "",
+                            0,
+                            crate::ErrorKind::Type,
+                            "incompatible parameter uses",
+                        )));
+                    }
+                }
+            } else {
+                inferred
+            };
+            Ok((name.clone(), kind))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     Ok(CompiledWrite {
         prepared,
         property_columns: props,
         kinds,
     })
+}
+
+/// A row field the reading part compares with a `ref` attribute arrives as
+/// an entity. Refuse a statement that also writes it as plain data (a
+/// handle to create, a value of a non-`ref` attribute) instead of guessing
+/// which of the two the author meant.
+fn entity_fields_stay_references(
+    world: &World,
+    stmt: &WriteStatement,
+    prepared: &Prepared,
+) -> Result<()> {
+    let entity = |parameter: &str, key: &str| {
+        prepared.params.iter().any(|(name, kind)| {
+            name == parameter
+                && matches!(kind, kala_query::ParamKind::Unwind(fields)
+                    if fields.iter().any(|(field, _)| field == key))
+        })
+    };
+    let check = |attribute: &str, value: &Expr<String>| match value {
+        Expr::RowField { parameter, key, .. }
+            if entity(parameter, key)
+                && (attribute == "kala_handle"
+                    || world
+                        .attribute(attribute)
+                        .is_some_and(|def| def.value_type != kala_core::ValueType::Ref)) =>
+        {
+            Err(WriteError::Syntax(crate::compile::row_field_conflict(
+                "", parameter, key,
+            )))
+        }
+        _ => Ok(()),
+    };
+    for update in &stmt.writes {
+        for path in update.paths() {
+            for (key, value) in path
+                .nodes
+                .iter()
+                .flat_map(|n| &n.props)
+                .chain(path.edges.iter().flat_map(|e| &e.props))
+            {
+                check(key, value)?;
+            }
+        }
+        for assignment in update.assignments() {
+            if let Assignment::Property(_, key, Some(value)) = assignment {
+                check(key, value)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Run a compiled reading part on the snapshot it was compiled against. It is
@@ -243,26 +519,46 @@ pub fn run<'a>(
             return Err(QueryError::MissingParam(name.clone()).into());
         }
     }
-    let tick = match &stmt.tick {
-        None => None,
-        Some(Term::Const(Value::I64(t))) => Some(Tick(*t)),
-        Some(Term::Param(p)) => match params.get(p) {
-            Some(Value::I64(t)) => Some(Tick(*t)),
-            _ => {
-                return Err(QueryError::ParamType {
-                    name: p.clone(),
-                    expected: "an integer tick".into(),
-                }
-                .into());
+    for (name, kind) in compiled.parameter_kinds() {
+        if let Some(ParameterValue::Rows(rows)) = params.binding(name) {
+            if !matches!(kind, kala_query::ParamKind::Unwind(_)) {
+                return Err(invalid(kala_query::MAP_ROW_ACCESS_RULE));
             }
-        },
-        _ => return Err(invalid("integer tick required")),
-    };
+            if rows.len() > MAX_WRITE_ROWS {
+                return Err(row_limit());
+            }
+        }
+    }
     let CompiledWrite {
-        prepared,
+        mut prepared,
         property_columns,
         ..
     } = compiled;
+    // A trailing scalar tick historically supplied the read snapshot too.
+    // NULL leaves that snapshot at its default. A row expression can only
+    // affect writes because its inputs do not exist until after the read.
+    if let Some(Expr::Param(name)) = &stmt.tick {
+        match params.binding(name) {
+            Some(
+                ParameterValue::Scalar(Value::I64(t))
+                | ParameterValue::Datum(Datum::Value(Value::I64(t))),
+            ) => {
+                if stmt.read_tick.is_none() {
+                    prepared.plan.default_tick = kala_query::TickSource::Const(Tick(*t));
+                }
+            }
+            Some(ParameterValue::Datum(Datum::Null)) => {}
+            _ => return Err(tick_parameter_type(name).into()),
+        }
+    }
+    let read_tick = match &stmt.read_tick {
+        Some(Term::Const(Value::I64(t))) => Some(Tick(*t)),
+        Some(Term::Param(name)) => match params.get(name) {
+            Some(Value::I64(t)) => Some(Tick(*t)),
+            _ => return Err(tick_parameter_type(name).into()),
+        },
+        _ => None,
+    };
     // The 10,000-row limit is on the rows that reach the write clauses: the
     // run is refused before it builds a larger answer. Intermediate
     // operators keep the caller's own row limit, so a selective MATCH over
@@ -272,7 +568,7 @@ pub fn run<'a>(
             .result_rows
             .map_or(MAX_WRITE_ROWS, |rows| rows.min(MAX_WRITE_ROWS)),
     );
-    let (result, usage) = match kala_query::run_with(world, &prepared.plan, params, bounded) {
+    let (mut result, usage) = match kala_query::run_with(world, &prepared.plan, params, bounded) {
         Err(QueryError::RowLimit { limit }) if limit == MAX_WRITE_ROWS => {
             return Err(row_limit());
         }
@@ -280,6 +576,52 @@ pub fn run<'a>(
     };
     if result.rows.len() > MAX_WRITE_ROWS {
         return Err(row_limit());
+    }
+    let mut row_ticks = Vec::new();
+    let mut bytes = usage.peak_bytes;
+    if stmt.tick.is_some() {
+        bytes = bytes.saturating_add(
+            result
+                .rows
+                .len()
+                .saturating_mul(std::mem::size_of::<Option<Tick>>()),
+        );
+        if bytes > options.limits.max_bytes {
+            return Err(QueryError::MemoryBudget {
+                limit: options.limits.max_bytes,
+            }
+            .into());
+        }
+        row_ticks.reserve_exact(result.rows.len());
+        result.columns.pop();
+        let origin = RowOrigin::of(stmt, params);
+        let columns = &result.columns;
+        for (i, row) in result.rows.iter_mut().enumerate() {
+            row_ticks.push(match row.pop() {
+                Some(Datum::Value(Value::I64(t))) => Some(Tick(t)),
+                Some(Datum::Null) => match missing_tick(stmt, params, columns, row) {
+                    Some(source) => {
+                        let row = origin.row(i, |var| {
+                            let column = columns.iter().position(|c| c.0 == var)?;
+                            row.get(column)
+                        });
+                        return Err(WriteError::RowTickMissing { row, source });
+                    }
+                    None => read_tick,
+                },
+                _ => {
+                    let row = origin.row(i, |var| {
+                        let column = columns.iter().position(|c| c.0 == var)?;
+                        row.get(column)
+                    });
+                    let field = match &stmt.tick {
+                        Some(Expr::RowField { key, .. }) => Some(key.clone()),
+                        _ => None,
+                    };
+                    return Err(WriteError::RowTick { row, field });
+                }
+            });
+        }
     }
     let reads = kala_query::reads::Reads::plan(&prepared.plan, world);
     let defined_names = reads.defined_names(world);
@@ -290,11 +632,18 @@ pub fn run<'a>(
         depends_on_snapshot: stmt.requires_read(),
         result,
         property_columns,
-        tick,
+        row_ticks,
         options,
-        bytes: usage.peak_bytes,
+        bytes,
         steps: usage.steps,
     })
+}
+
+fn tick_parameter_type(name: &str) -> QueryError {
+    QueryError::ParamType {
+        name: name.to_owned(),
+        expected: "a tick (a signed 64-bit integer)".into(),
+    }
 }
 
 fn row_limit() -> WriteError {
@@ -320,6 +669,8 @@ pub struct WriteResult {
     pub staged: StagedWrite,
     pub rows: Vec<Vec<Datum>>,
     pub tick: Tick,
+    /// Effective tick of each RETURN row, including the transaction default.
+    pub row_ticks: Vec<Tick>,
     properties: Vec<(usize, usize, EntityId, String)>,
     limits: kala_query::Limits,
     render_bytes: usize,
@@ -351,6 +702,11 @@ impl WriteResult {
                 }
                 _ => {}
             }
+        }
+        if self.row_ticks.len() != self.rows.len() {
+            return Err(invalid(
+                "RETURN rows or ticks were modified before rendering",
+            ));
         }
         let mut rows = std::mem::take(&mut self.rows);
         // Staging already charged the source rows and property metadata. Keep that
@@ -410,7 +766,7 @@ impl WriteResult {
                             .min(meter.keys().saturating_add(cap as u64)),
                     );
                     let neighbors =
-                        view.neighbors(entity, &key, kala_core::Direction::Out, self.tick)?;
+                        view.neighbors(entity, &key, kala_core::Direction::Out, self.row_ticks[r])?;
                     reserve(neighbors.len().saturating_mul(per_value))?;
                     meter.set_max_keys(self.limits.max_steps);
                     neighbors
@@ -422,7 +778,7 @@ impl WriteResult {
                     view.visit_non_ref_values_charged(
                         entity,
                         &key,
-                        self.tick,
+                        self.row_ticks[r],
                         |encoded| {
                             reserve(encoded.saturating_add(
                                 std::mem::size_of::<Value>() + std::mem::size_of::<Datum>(),
@@ -477,8 +833,8 @@ fn apply(
         .chain(tx.deadline())
         .min();
     input.note_reads(tx)?;
-    let tick = tx.report_tick(input.tick);
-    let stager = Stager::new(tx, input.tick, Default::default(), MAX_WRITE_PRIMITIVES)?;
+    let tick = tx.report_tick(input.row_ticks.first().copied().flatten());
+    let stager = Stager::new(tx, None, Default::default(), MAX_WRITE_PRIMITIVES)?;
     let mut writer = Writer {
         tx,
         stager,
@@ -499,11 +855,16 @@ fn apply(
     };
     let mut rows = Vec::new();
     let mut properties = Vec::new();
+    let mut row_ticks = Vec::new();
+    let origin = RowOrigin::of(stmt, params);
+    let mut current_row = RowRef::Result(0);
     let width = input.property_columns.len();
     let each = |writer: &mut Writer<'_, '_>| -> Result<()> {
-        for mut data in input.result.rows {
+        for (i, mut data) in input.result.rows.into_iter().enumerate() {
+            let at = input.row_ticks.get(i).copied().flatten();
+            writer.tick = writer.tx.report_tick(at);
+            writer.stager.set_row_tick(writer.tx, at);
             writer.snapshot = data.split_off(data.len() - width);
-            writer.step()?;
             let mut row: Row = input
                 .result
                 .columns
@@ -511,6 +872,8 @@ fn apply(
                 .map(|v| v.0.clone())
                 .zip(data)
                 .collect();
+            current_row = origin.row(i, |var| row.get(var));
+            writer.step()?;
             for clause in &stmt.writes {
                 writer.step()?;
                 match clause {
@@ -581,6 +944,7 @@ fn apply(
             if !stmt.returns.is_empty() {
                 writer.charge(
                     std::mem::size_of::<Vec<Datum>>()
+                        + std::mem::size_of::<Tick>()
                         + stmt
                             .returns
                             .len()
@@ -600,18 +964,44 @@ fn apply(
                     cells.push(d);
                 }
                 rows.push(cells);
+                row_ticks.push(writer.tick);
             }
         }
         Ok(())
     };
     if let Err(error) = each(&mut writer) {
-        return Err(writer.limit(error));
+        let has_reading_part = stmt.has_reading_part();
+        let per_row_tick = stmt
+            .tick
+            .as_ref()
+            .is_some_and(|e| !matches!(e, Expr::Value(_) | Expr::Param(_) | Expr::Null));
+        let error = match error {
+            WriteError::Stage(cause)
+                if (has_reading_part || per_row_tick)
+                    && matches!(cause.cause, native::Failure::SameTick(_)) =>
+            {
+                return Err(WriteError::RowConflict {
+                    row: current_row,
+                    cause: Box::new(cause),
+                });
+            }
+            other => other,
+        };
+        let error = writer.limit(error);
+        if has_reading_part {
+            return Err(WriteError::RowData {
+                row: current_row,
+                cause: Box::new(error),
+            });
+        }
+        return Err(error);
     }
     writer.meter.check()?;
     Ok(WriteResult {
         retained_bytes: writer.stager.retained_bytes(),
         staged: writer.stager.finish(),
         rows,
+        row_ticks,
         tick,
         properties,
         limits: input.options.limits,
@@ -683,6 +1073,27 @@ impl Writer<'_, '_> {
             })?;
         Ok(())
     }
+    /// Borrow a single row field, preserving NULL for an absent key.
+    fn row_field<'p>(
+        params: &'p dyn ParameterInput,
+        parameter: &str,
+        index: Option<&Datum>,
+        key: &str,
+    ) -> Result<&'p Datum> {
+        match (params.binding(parameter), index) {
+            (Some(ParameterValue::Rows(rows)), Some(Datum::Value(Value::I64(i)))) => {
+                Ok(usize::try_from(*i)
+                    .ok()
+                    .and_then(|i| rows.get(i))
+                    .and_then(|r| r.get(key))
+                    .unwrap_or(&Datum::Null))
+            }
+            (_, Some(Datum::Null)) => Ok(&Datum::Null),
+            _ => Err(invalid(
+                "row.key requires an UNWIND parameter containing map rows",
+            )),
+        }
+    }
     /// The bulk import lists can be much larger than one updated property.
     /// Inspect the bindings in place and charge before cloning only the selected cell.
     fn indexed_value(
@@ -692,32 +1103,33 @@ impl Writer<'_, '_> {
         row: &Row,
     ) -> Result<Datum> {
         self.step()?;
-        let list = match list {
-            Expr::Param(name) => self
-                .params
-                .binding(name)
-                .ok_or_else(|| QueryError::MissingParam(name.clone()))?,
-            Expr::Var(name) => ParameterValue::Datum(
-                row.get(name)
-                    .ok_or_else(|| invalid("unbound list variable"))?,
-            ),
-            _ => {
-                return Err(invalid(
-                    "write indexing expects a list parameter or variable",
-                ));
+        let operand = |e: &'_ Expr<String>| -> Result<ParameterValue<'_>> {
+            match e {
+                Expr::Null => Ok(ParameterValue::Datum(&Datum::Null)),
+                Expr::Var(name) => row
+                    .get(name)
+                    .map(ParameterValue::Datum)
+                    .ok_or_else(|| invalid("unbound list operand")),
+                Expr::Param(name) => self
+                    .params
+                    .binding(name)
+                    .ok_or_else(|| QueryError::MissingParam(name.clone()).into()),
+                Expr::RowField {
+                    parameter,
+                    row: var,
+                    key,
+                } => Self::row_field(self.params, parameter, row.get(var), key)
+                    .map(ParameterValue::Datum),
+                _ => Err(invalid(
+                    "list indexing requires a list and an integer offset",
+                )),
             }
         };
-        let index = match index {
-            Expr::Null => return Ok(Datum::Null),
-            Expr::Value(v) => ParameterValue::Scalar(v),
-            Expr::Param(p) => self
-                .params
-                .binding(p)
-                .ok_or_else(|| QueryError::MissingParam(p.clone()))?,
-            Expr::Var(v) => {
-                ParameterValue::Datum(row.get(v).ok_or_else(|| invalid("unbound list offset"))?)
-            }
-            _ => return Err(invalid("a list offset needs an integer")),
+        let list = operand(list)?;
+        let index = if let Expr::Value(v) = index {
+            ParameterValue::Scalar(v)
+        } else {
+            operand(index)?
         };
         if matches!(list, ParameterValue::Datum(Datum::Null))
             || matches!(index, ParameterValue::Datum(Datum::Null))
@@ -768,6 +1180,11 @@ impl Writer<'_, '_> {
                     return self.property(id, key);
                 }
             }
+            Expr::RowField {
+                parameter,
+                row: var,
+                key,
+            } => Some(Self::row_field(self.params, parameter, row.get(var), key)?),
             Expr::Null => return Ok(Datum::Null),
             Expr::Value(v) => {
                 self.charge(value_bytes(v))?;
@@ -783,6 +1200,9 @@ impl Writer<'_, '_> {
                     return Ok(Datum::Value(v.clone()));
                 }
                 ParameterValue::Datum(d) => Some(d),
+                ParameterValue::Rows(_) => {
+                    return Err(invalid("map rows must be accessed through row.key"));
+                }
             },
             Expr::List(xs) => {
                 return xs
@@ -866,6 +1286,8 @@ impl Writer<'_, '_> {
         }
         for value in values {
             if let Value::Str(handle) = value {
+                // A string is a handle, only: an ID has no syntax in
+                // Cypher, and no handle can be spelled like one.
                 let Some(entity) = self.tx.entity_by_handle(handle) else {
                     self.tx.abort();
                     return Err(native::WriteError {

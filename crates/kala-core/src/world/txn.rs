@@ -946,6 +946,12 @@ impl Txn<'_> {
                     precision,
                 } => (value, tick, op, precision),
             };
+            // The one rule for an integer where an f64 is declared, here
+            // where the corrected fact's type is known: every caller (the
+            // native API, the fixture loader, each language) agrees, and
+            // a replay of this call applies it again.
+            let declared = txn.world.catalog.attributes[target.fact.attr.0 as usize].value_type;
+            let value = value.map(|v| v.widened_for(declared));
             // The new fact is the current one with the given fields
             // replaced, validated like a write. The subject is the current
             // fact's (stored) entity; a bidirectional pair is renormalised,

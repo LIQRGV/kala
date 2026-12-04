@@ -20,6 +20,7 @@ pub(crate) fn compile(world: &World, text: &str, q: &Query) -> Result<Prepared, 
         ordinal: None,
         nullable: false,
         unwind_params: BTreeMap::new(),
+        row_fields: BTreeMap::new(),
         list_params: BTreeSet::new(),
         loose: BTreeSet::new(),
         untyped: BTreeSet::new(),
@@ -31,6 +32,9 @@ struct Compiler<'a> {
     ordinal: Option<Var>,
     nullable: bool,
     unwind_params: BTreeMap<String, String>,
+    /// `(parameter, key)` of each row field compared with a typed property
+    /// or literal, with the value type that position gives it.
+    row_fields: BTreeMap<(String, String), ValueType>,
     list_params: BTreeSet<String>,
     text: &'a str,
     root: Op,
@@ -121,6 +125,20 @@ impl Compiler<'_> {
         }
         Ok(())
     }
+    /// Note the type a row field's position gives it. A scalar parameter
+    /// compared with a `ref` attribute names an entity (a handle or an ID),
+    /// and so does a row field; the binding seam can resolve it only one
+    /// way, so a field that is also compared as a plain value is refused.
+    fn field(&mut self, parameter: &str, key: &str, ty: ValueType) -> Result<(), CypherError> {
+        let old = *self
+            .row_fields
+            .entry((parameter.into(), key.into()))
+            .or_insert(ty);
+        if (old == ValueType::Ref) != (ty == ValueType::Ref) {
+            return Err(row_field_conflict(self.text, parameter, key));
+        }
+        Ok(())
+    }
     fn time(&mut self, t: &Term, kind: ParamKind) -> Result<TickSource, CypherError> {
         match t {
             Term::Const(Value::I64(n)) => Ok(TickSource::Const(Tick(*n))),
@@ -163,6 +181,24 @@ impl Compiler<'_> {
                     .0
                     .clone(),
             ),
+            Expr::RowParameter(p) => {
+                self.param(p, ParamKind::Unwind(Vec::new()))?;
+                Expr::RowParameter(p.clone())
+            }
+            Expr::RowField {
+                parameter,
+                row,
+                key,
+            } => Expr::RowField {
+                parameter: parameter.clone(),
+                row: self
+                    .bindings
+                    .get(row)
+                    .ok_or_else(|| self.error("unbound parameter row"))?
+                    .0
+                    .clone(),
+                key: key.clone(),
+            },
             Expr::Value(v) => Expr::Value(v.clone()),
             Expr::Null => Expr::Null,
             Expr::Function(f, e) => Expr::Function(*f, Box::new(self.expr(e)?)),
@@ -215,20 +251,31 @@ impl Compiler<'_> {
             Expr::Var(v) => self.unwind_params.get(v).cloned(),
             _ => None,
         };
-        if let Some(p) = parameter {
-            let ty = match a {
-                Expr::Property { key, .. } => {
-                    if key == "kala_handle" {
-                        Some(ValueType::Str)
-                    } else {
-                        self.world.attribute(key).map(|d| d.value_type)
-                    }
+        let field = match b {
+            Expr::RowField { parameter, key, .. } => Some((parameter, key)),
+            _ => None,
+        };
+        if parameter.is_none() && field.is_none() {
+            return Ok(());
+        }
+        let ty = match a {
+            Expr::Property { key, .. } => {
+                if key == "kala_handle" {
+                    Some(ValueType::Str)
+                } else {
+                    self.world.attribute(key).map(|d| d.value_type)
                 }
-                Expr::Value(v) => Some(v.value_type()),
-                _ => None,
-            };
-            if let Some(ty) = ty {
+            }
+            Expr::Function(kala_query::RowFn::ElementId, _) => Some(ValueType::Str),
+            Expr::Value(v) => Some(v.value_type()),
+            _ => None,
+        };
+        if let Some(ty) = ty {
+            if let Some(p) = parameter {
                 self.param(&p, ParamKind::Value(ty))?;
+            }
+            if let Some((parameter, key)) = field {
+                self.field(parameter, key, ty)?;
             }
         }
         Ok(())
@@ -254,6 +301,21 @@ impl Compiler<'_> {
                         .map_or(ParamKind::Scalar, |d| ParamKind::Value(d.value_type))
                 };
                 self.param(&p, kind)?;
+            }
+            if let Expr::RowField {
+                parameter,
+                key: field,
+                ..
+            } = value
+            {
+                let ty = if key == "kala_handle" {
+                    Some(ValueType::Str)
+                } else {
+                    self.world.attribute(key).map(|d| d.value_type)
+                };
+                if let Some(ty) = ty {
+                    self.field(parameter, field, ty)?;
+                }
             }
             let rhs = self.expr(value)?;
             self.row(RowAction::Select(Expr::Compare(
@@ -359,10 +421,18 @@ impl Compiler<'_> {
             canon: self.canon,
             root: self.root,
         };
-        Ok(Prepared {
-            plan,
-            params: self.params,
-        })
+        let mut params = self.params;
+        for (name, kind) in &mut params {
+            if let ParamKind::Unwind(fields) = kind {
+                *fields = self
+                    .row_fields
+                    .iter()
+                    .filter(|((p, _), ty)| p == name && **ty == ValueType::Ref)
+                    .map(|((_, key), _)| (key.clone(), ParamKind::Entity))
+                    .collect();
+            }
+        }
+        Ok(Prepared { plan, params })
     }
     /// Record a variable an UNWIND, YIELD or WITH expression bound: any
     /// value, known only at run time.
@@ -564,6 +634,9 @@ impl Compiler<'_> {
             let known: BTreeSet<Var> = self.bindings.values().map(|b| b.0.clone()).collect();
             (self.loose.clone(), self.untyped.clone(), known)
         });
+        if !m.optional {
+            self.id_seeks(m)?;
+        }
         let mut scope = MatchScope {
             tick,
             edge_count: if m
@@ -597,6 +670,120 @@ impl Compiler<'_> {
             self.loose.extend(new.filter(|v| !known.contains(v)));
         }
         Ok(())
+    }
+    /// Seek the nodes named by a top-level `elementId(n) = <text>` conjunct
+    /// before the paths bind them. Only equality is seekable, only under
+    /// conjunction, and only a node variable this clause introduces once.
+    /// The predicate itself stays in the `Select` below.
+    fn id_seeks(&mut self, m: &Match) -> Result<(), CypherError> {
+        let Some(predicate) = &m.predicate else {
+            return Ok(());
+        };
+        // A var repeated among the clause's node positions is not uniquely
+        // named by it, so let the filter compare it instead.
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut edge_vars = BTreeSet::new();
+        for path in &m.paths {
+            for node in &path.nodes {
+                if let Some(name) = &node.name {
+                    *counts.entry(name.as_str()).or_default() += 1;
+                    if !path.edges.is_empty() {
+                        edge_vars.insert(name.as_str());
+                    }
+                }
+            }
+        }
+        let mut conjuncts = Vec::new();
+        let mut pending = vec![predicate];
+        while let Some(e) = pending.pop() {
+            match e {
+                Expr::And(a, b) => {
+                    pending.push(a);
+                    pending.push(b);
+                }
+                _ => conjuncts.push(e),
+            }
+        }
+        let mut sought = BTreeSet::new();
+        for conjunct in conjuncts {
+            let Expr::Compare(CmpOp::Eq, a, b) = conjunct else {
+                continue;
+            };
+            let candidate = Self::element_id_var(a)
+                .and_then(|name| Self::seek_text(b, name).map(|text| (name, text)))
+                .or_else(|| {
+                    Self::element_id_var(b)
+                        .and_then(|name| Self::seek_text(a, name).map(|text| (name, text)))
+                });
+            let Some((name, text)) = candidate else {
+                continue;
+            };
+            if counts.get(name).copied() != Some(1)
+                || self.bindings.contains_key(name)
+                || sought.contains(name)
+            {
+                continue;
+            }
+            let Some(id) = self.seek_value(text, name)? else {
+                continue;
+            };
+            sought.insert(name.to_owned());
+            let var = Var(name.to_owned());
+            self.row(RowAction::NodeById {
+                var: var.clone(),
+                id,
+                edges: edge_vars.contains(name),
+            });
+            self.bound.insert(var);
+        }
+        Ok(())
+    }
+    /// The variable argument of an `elementId` call.
+    fn element_id_var(e: &Expr<String>) -> Option<&str> {
+        let Expr::Function(kala_query::RowFn::ElementId, argument) = e else {
+            return None;
+        };
+        let Expr::Var(name) = argument.as_ref() else {
+            return None;
+        };
+        Some(name)
+    }
+    /// The text operand of a seekable comparison, when it may name `node`.
+    fn seek_text<'e>(e: &'e Expr<String>, node: &str) -> Option<&'e Expr<String>> {
+        match e {
+            Expr::Value(Value::Str(_)) | Expr::Param(_) | Expr::RowField { .. } => Some(e),
+            Expr::Var(name) if name != node => Some(e),
+            _ => None,
+        }
+    }
+    /// Bind the seek's text operand to a slot of its own: a literal, a
+    /// string parameter, a map-row field or an earlier clause's variable.
+    fn seek_value(&mut self, e: &Expr<String>, node: &str) -> Result<Option<Var>, CypherError> {
+        match e {
+            Expr::Value(v @ Value::Str(_)) => Ok(Some(self.bind_fresh(Expr::Value(v.clone())))),
+            Expr::Param(p) => {
+                self.param(p, ParamKind::Value(ValueType::Str))?;
+                Ok(Some(self.bind_fresh(Expr::Param(p.clone()))))
+            }
+            Expr::RowField { parameter, key, .. } => {
+                self.field(parameter, key, ValueType::Str)?;
+                let value = self.expr(e)?;
+                Ok(Some(self.bind_fresh(value)))
+            }
+            Expr::Var(name) => {
+                let Some(var) = self.bindings.get(name).map(|(v, _, _)| v.clone()) else {
+                    return Ok(None);
+                };
+                if !self.bound.contains(&var) || name == node {
+                    return Ok(None);
+                }
+                if let Some(p) = self.unwind_params.get(name).cloned() {
+                    self.param(&p, ParamKind::Value(ValueType::Str))?;
+                }
+                Ok(Some(var))
+            }
+            _ => Ok(None),
+        }
     }
     /// One path: bind its node variables, seek nodes named by handle, expand
     /// each edge, then scan and filter the nodes.
@@ -745,6 +932,24 @@ impl Compiler<'_> {
                         if let Some(p) = self.unwind_params.get(name).cloned() {
                             self.param(&p, ParamKind::Value(ValueType::Str))?;
                         }
+                        self.row(RowAction::NodeByHandle {
+                            var: v.clone(),
+                            handle,
+                        });
+                        self.bound.insert(v.clone());
+                        handles.insert((position, i));
+                        continue;
+                    }
+                    // A map row's field: evaluate it into a slot of the row,
+                    // then seek by it, as for a bound value. Without this
+                    // every row would scan every node.
+                    Expr::RowField { parameter, key, .. } => {
+                        if self.bound.contains(v) {
+                            continue;
+                        }
+                        self.field(parameter, key, ValueType::Str)?;
+                        let field = self.expr(value)?;
+                        let handle = self.bind_fresh(field);
                         self.row(RowAction::NodeByHandle {
                             var: v.clone(),
                             handle,
@@ -1016,4 +1221,17 @@ struct Returned {
     aliases: BTreeMap<String, Var>,
     /// Each item's source expression and slot.
     items: Vec<(Expr<String>, Var)>,
+}
+
+/// One row field cannot name an entity in one place and be plain data in
+/// another: the handle would have to be both a string and a reference.
+pub(crate) fn row_field_conflict(text: &str, parameter: &str, key: &str) -> CypherError {
+    CypherError::new(
+        text,
+        0,
+        ErrorKind::Type,
+        format!(
+            "row field `{key}` of ${parameter} is used both as an entity (compared with a ref attribute) and as a plain value; pass it in two fields"
+        ),
+    )
 }

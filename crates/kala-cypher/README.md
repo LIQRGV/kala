@@ -72,6 +72,21 @@ limits; exceeding a limit fails, never truncates the answer.
 relationship list `rs`. Fixed multi-edge and zero-edge paths are also supported:
 `p = (a)-[:x]->(b)<-[:y]-(c)` and `p = (a)`. `length(p)`, `nodes(p)`,
 `relationships(p)`, and `size(list)` are the supported list/path functions.
+`elementId(n)` (case-insensitive) returns the node or relationship bound to
+`n` as its permanent `format_id` text (`CHARACTER#1`, `edge#9`), matching Bolt
+`element_id`; NULL gives NULL, and any other runtime value is a type error. Its
+argument must be a variable. In a non-OPTIONAL MATCH, `elementId(n) = x` (or
+the operands swapped) as a top-level `AND` conjunct seeks `n` by ID when `x` is
+a string literal, a parameter, a map-row field, or a variable an earlier clause
+bound, so the plan shows `Row seek ?n by id` instead of a node scan. The
+comparison is still evaluated, and the text is an ID, never a handle:
+`elementId(n) = 'greg'` matches nothing. A variable at the end of a
+relationship pattern that holds an edge can be sought by its `edge#…` ID; a
+bare node pattern never binds an edge, so it does not match one. Relationship
+IDs filter by value but have no seek, and `id()` is not supported.
+`elementId()` works in the reading part only: `CREATE … RETURN elementId(n)`
+and `SET n.x = elementId(m)` are refused. A write returns `n`, and the client
+reads its `element_id`.
 A path never repeats an edge; all relationship patterns in one MATCH also
 exclude edges used by its other patterns. Nodes may repeat; a bidirectional
 relationship is still one edge. Separate MATCH clauses may reuse an edge.
@@ -116,8 +131,13 @@ twice in one clause is a syntax error); a later MATCH reusing `r` constrains it
 to the same edge.
 
 `kala_handle` is the permanent, read-only world handle, looked up through the
-handle index for a string literal or a `$parameter`; `handle` is ordinary
-data. Unknown labels/types match nothing; unknown properties yield NULL,
+handle index when a pattern's property map gives it a string literal, a
+`$parameter`, a value an earlier clause bound (`UNWIND $hs AS h MATCH (n
+{kala_handle: h})`) or a map row's field (`UNWIND $rows AS row MATCH (a
+{kala_handle: row.src}), (b {kala_handle: row.dst})`): one lookup per row,
+whatever the world's size. A `WHERE n.kala_handle = …` comparison is an
+ordinary filter over the nodes the pattern scans, for every kind of value;
+put the handle in the property map. `handle` is ordinary data. Unknown labels/types match nothing; unknown properties yield NULL,
 including names not yet defined at the requested canon. Name resolution uses
 the latest name table, as elsewhere in Kala.
 
@@ -177,6 +197,17 @@ Integer is a type error. On the CLI, an untyped `--param` is an integer when
 it parses as one, and a float only when it looks numeric (`1.5`, `.5`, `2e3`),
 so `nan`, `inf` and `Infinity` stay strings.
 
+Writing an integer to an attribute declared `f64` stores that `f64`: an
+integer literal (`SET n.weight = 1`, a CREATE or MERGE property map), a
+scalar parameter (`$w`), a list element (`$ws[i]`) and a map-row field
+(`row.w`) are all widened on write when |n| <= 2^53. It is the same rule,
+and the same code, as for Datalog write forms and `[:migrate]`, so the same
+number written in either language has the same bytes. A larger integer is an
+error naming the attribute. The value is never stored as an integer and cast
+on read: an attribute has one type. Nothing else changes: an integer written
+to an undeclared attribute still declares it `i64`, an `i64` attribute still
+refuses a float, and reads and comparisons do not convert.
+
 The CLI uses `kala query WORLD --lang cypher QUERY` and
 `kala explain WORLD --lang cypher QUERY`; its default remains Datalog.
 Unprefixed Bolt RUN text selects Cypher, as does `// kala:cypher` on the first
@@ -197,7 +228,27 @@ pipeline on one snapshot, then applies the write clauses once per row in
 order. A statement starting with a write has one input row. Each statement
 allows 10,000 input rows and 10,000 write primitives. The row limit counts
 the rows that reach the write clauses, not the rows a MATCH scans on the
-way. The reads that SET, REMOVE and DELETE make are bounded by 256 index
+way.
+
+The primitive limit is shared by all rows, so it is usually the one an
+import meets first. Every node a CREATE or MERGE names, every relationship,
+every label and every property written counts one, also when it changes
+nothing; a SET that replaces a value counts two (a retract and an assert),
+and a list counts each member it adds or removes. A statement therefore
+takes 10,000 divided by the primitives of one row:
+
+| One row writes | Primitives | Rows per statement |
+|---|---|---|
+| `MERGE (n {kala_handle: row.h})` | 1 | 10,000 |
+| `MERGE … SET n.name = row.name` | 2 | 5,000 |
+| `MERGE …` and 7 new properties | 8 | 1,250 |
+| `MERGE …` and 16 new properties | 17 | 588 |
+
+The row that passes the limit fails with `row N: … statement exceeds the
+10000-primitive write limit` and nothing is written. Split a larger import
+over statements (several can share one transaction).
+
+The reads that SET, REMOVE and DELETE make are bounded by 256 index
 keys per primitive (2,560,000 a statement) and by the statement's step
 budget and deadline; one SET takes at most 256 values for a property. Each
 limit has its own error message. A failure rolls back
@@ -213,10 +264,53 @@ ON CREATE SET n.name = $names[i]
 ```
 
 Positions start at zero. Negative offsets count from the end, and a missing
-element produces NULL. Parameters support scalars, lists and NULL.
-Map-valued parameters (`UNWIND $rows AS row … row.name`) are not supported
-yet; use parallel lists. `UNWIND … CREATE` has a reading part, so it is a
-reading statement: over Bolt it needs `read` as well as `write`.
+element produces NULL. `[…]` indexes a list parameter, a list variable or a
+row field. A graph property is never indexed (`n.alias[0]` is a syntax
+error at the `[`): an attribute's values are an unordered set. Drivers can
+also supply a list of maps directly:
+
+```cypher
+UNWIND $rows AS row
+MERGE (n:NPC {kala_handle: row.handle})
+SET n.name = row.name AT TICK row.tick
+```
+
+For example, pass `rows=[{"handle":"kael","name":"Kael","tick":-20}]`.
+Read a field with `row.key` in a read or write expression. A missing field
+yields NULL, except as a write tick (below). A field holds a scalar, NULL or a list of scalars. Its type must
+agree across rows that supply a non-NULL value, except that integers and
+floats are one numeric field (`[{"w":1},{"w":2.5}]` is fine). Where such a
+field is then used as an integer, the row that holds a float fails on its
+own: `row 1: write tick requires an integer or NULL (field `t`)` for a
+write tick, the attribute's type error after `row 1:` for an `i64`
+attribute. Keys are data, including
+keys that happen to share a graph property's name. Maps must arrive through
+a direct parameter UNWIND. Returning, comparing or storing the row itself,
+nesting maps and `SET n += row` are errors. With a map-row variable in
+scope, `WITH DISTINCT *` and wildcard projections with aggregates are
+refused. To group by a field, project it explicitly, as in
+`WITH row.name AS name, count(*) AS count`. `UNWIND … CREATE` requires both
+`read` and `write` over Bolt.
+
+A row table is limited to 10,000 rows and to 16 MiB of memory once bound:
+24 bytes a row, and for each field 96 bytes plus the bytes of its key and of
+a string value (a list field: 72 bytes an element). That is 10,000 rows of
+16 fields when keys and string values are a few bytes each, about 9,500 such
+rows with 8-byte keys and strings, and 10,000 rows of 8 fields comfortably.
+A larger table is refused before anything runs; split it over statements.
+(Over Bolt the RUN is also charged while it is decoded, at a lower rate; see
+the Bolt README.) The primitive limit above usually ends a table sooner.
+
+A write tick that is not there is an error, never the default tick: `AT
+TICK row.tik` on a row with no `tik` key fails with `row 0: write tick
+field `tik` is missing from the row (write NULL for no tick)`, and `AT TICK
+$ticks[i]` with `i` NULL or outside the list fails with `row 1: write tick
+index is NULL or outside the list `$ticks` (write NULL for no tick)`.
+Nothing is written. Only a NULL the client wrote means "no tick": a literal
+`AT TICK NULL`, a NULL parameter, a NULL field (`{"tick": null}`) or a NULL
+list element. A tick that passes through a WITH alias (`WITH row.tick AS t …
+AT TICK t`) is an ordinary value by then: a missing field is NULL there and
+the write uses the default tick.
 
 Parameters take the kind their position gives them, as in a read query: a
 handle string given where the reading part compares a ref attribute
@@ -224,7 +318,23 @@ handle string given where the reading part compares a ref attribute
 wrong type is a type error before anything runs. A string written to a ref
 attribute (`SET c.located_in = $place`, `SET c.located_in = 'varrow'`, a
 CREATE property map) is a handle too, as in a Datalog form; a handle nobody
-holds is the `unknown entity` error.
+holds is the `unknown entity` error. Wherever a string names an entity (a
+literal, a parameter, a list element or a row field written to a ref
+attribute or compared with one, a `kala_handle` lookup) it is a handle and
+nothing else. Cypher has no syntax for an ID: `SET c.located_in = 'PLACE#3'`
+looks up the handle `PLACE#3`, which no entity can have, and is ``unknown
+entity `PLACE#3` ``. (An ID is written in Datalog, as the token `PLACE#3`, or
+as CLI parameter text: `--param p=PLACE#3` for a parameter the reading part
+compares with a ref attribute.)
+
+A row field behaves the same. Where the reading part compares it with a ref
+attribute (`MATCH (c {located_in: row.place})`, `WHERE c.located_in =
+row.place`), its string is a handle and names that entity;
+a handle nobody holds is the same type error a scalar parameter gives, never
+an empty result. One field cannot be both: a field compared with a ref
+attribute and also used as plain data (compared with a string property,
+written as a `kala_handle` or to a non-ref attribute) is a type error that
+names the field. Pass the handle in two fields.
 
 The following pairs show the primitive operations for one input row.
 The SET, REMOVE and DELETE examples assume a preceding MATCH binds the named
@@ -277,13 +387,41 @@ relationship's own properties keep their history too. `kala doctor` can
 warn about a property held on an inactive edge. Summaries count retracted
 relationships and omit a nodes-deleted counter.
 
-One `AT TICK` applies to both reads and writes. Supply it after MATCH and
-again after the writes to choose different ticks. A tick-less write uses
-the transaction's starting latest tick. Corrections use the Datalog
-`[:correct …]` form: a same-tick conflict from any clause (SET, CREATE,
-MERGE, labels, DELETE) names the entry that holds the tick and the
-`[:correct N …]` to use, or, when the same statement or transaction staged
-it, the operation to change.
+A read-side `AT TICK` takes one integer literal or parameter. After the
+write clauses, `AT TICK` takes one of: an integer literal, a parameter, a
+variable bound by `UNWIND` over a parameter or literal list, a `WITH` alias
+of an allowed tick expression, a row field (`row.tick`), an indexed
+list parameter (`$ticks[i]`), or NULL. Anything else (an aggregate, a
+function call, a graph property such as `n.age`) is a syntax error at the
+tick. `row.tick` must really be a row field: if the UNWIND variable is also
+used whole (so it holds values or entities, not map rows) or was renamed by
+a WITH, `variable.key` would be a graph property and gets the same error.
+Each integer selects that row's write tick. NULL behaves like an omitted
+write tick. The reading pipeline's explicit tick takes precedence, then
+the last explicit MATCH tick, the transaction default, and the
+transaction's starting latest tick. A trailing integer literal or scalar
+tick parameter also supplies the MATCH tick when MATCH has none.
+
+Bolt's write summary reports `kala.tick_min`, `kala.tick_max` and
+`kala.tick_count` for the reported operations. Each operation counts once,
+including a no-op. A same-tick conflict names the subject, the attribute,
+the tick and what holds it: the occupying entry with its `[:correct …]`
+form, or the earlier staged operation. A staging error in a statement
+with a reading part starts with the row it happened on, followed by the
+store rule's own message, the same with or without parameters (``result row
+0: unknown entity `nowhere` ``, `row 1: op 2 (:create): handle "kael" is
+already in use`): such a statement needs `read`, so nothing is withheld from
+its author, over Bolt or on the CLI. A non-integer per-row tick names its
+row too. A bare tick parameter of the wrong type is
+refused during binding and names the parameter. `row 3: …` is the zero-based
+element of the statement's UNWIND source: the fourth map of `$rows`, even
+when a MATCH after the UNWIND dropped earlier rows, or the fourth element of
+a list when the UNWIND is the whole reading part. When the row cannot be
+traced to one supplied element (more than one UNWIND, a WITH between the
+source and the writes, a list source followed by other clauses, or no UNWIND
+at all) the message says `result row 3: …` instead: the fourth row the
+reading part produced.
+Corrections use the Datalog `[:correct …]` form.
 
 ### Declaring a property type
 
@@ -313,7 +451,7 @@ and ignored. Uniqueness, existence, key and relationship constraints,
 
 A write without RETURN produces zero records. RETURN accepts bound variables,
 property access, literals and parameters. Auto-commit renders graph values
-at the write tick with final IDs and committed properties. Within BEGIN,
+at each row's write tick with final IDs and committed properties. Within BEGIN,
 write RETURN can read staged properties. Sending a provisional identity
 protects it against renumbering at COMMIT. A later MATCH still reads the
 transaction snapshot. Ordering, aggregation and a new reading pipeline

@@ -205,8 +205,8 @@ fn a_handle_string_written_to_a_ref_attribute_resolves_to_the_entity() {
         "MATCH (c {kala_handle:'greg'}) SET c.located_in = $place AT TICK 701",
         map(&[("place", string("nowhere"))]),
     );
-    assert!(
-        message.contains("unknown entity `nowhere`"),
+    assert_eq!(
+        message, "result row 0: unknown entity `nowhere`",
         "{code}: {message}"
     );
     assert!(!code.starts_with("Neo.TransientError"), "{code}");

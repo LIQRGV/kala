@@ -13,6 +13,14 @@ pub enum Expr<V = Var, C = Value> {
     Null,
     /// A scalar, NULL or list query parameter.
     Param(String),
+    /// Direct UNWIND source. A row parameter expands to ordered row indices.
+    RowParameter(String),
+    /// Read a field from the parameter row at its bound index.
+    RowField {
+        parameter: String,
+        row: V,
+        key: String,
+    },
     /// An optional property read at the variable's binding tick.
     Property {
         entity: V,
@@ -68,7 +76,12 @@ impl<V, C> Expr<V, C> {
                 Self::Path { .. } => {}
                 Self::List(xs) => todo.extend(xs),
                 Self::Aggregate { argument, .. } => todo.extend(argument.as_deref()),
-                Self::Var(_) | Self::Value(_) | Self::Null | Self::Param(_) => {}
+                Self::Var(_)
+                | Self::Value(_)
+                | Self::Null
+                | Self::Param(_)
+                | Self::RowField { .. }
+                | Self::RowParameter(_) => {}
             }
         }
     }
@@ -152,6 +165,12 @@ pub enum RowAction<V = Var, C = Value> {
     /// non-string or a string that is nobody's handle matches nothing; a
     /// `var` that is already bound must be that node.
     NodeByHandle { var: V, handle: V },
+    /// Seek the entity whose ID text is the bound value `id`. NULL, a
+    /// non-string, syntax that is not an ID or an undefined ID matches
+    /// nothing. An edge ID matches only when `edges` is set, for a variable
+    /// whose path may bind an edge. A `var` that is already bound must be
+    /// that entity.
+    NodeById { var: V, id: V, edges: bool },
     /// Scan nodes into an unbound `var`, or constrain a bound one: NULL
     /// matches nothing, a value that is not an entity is a type error. Every
     /// label is required. Unknown labels match nothing.
@@ -184,7 +203,10 @@ impl<V, C> RowAction<V, C> {
                 }
             }
             Self::Values { rows, .. } => rows.attributes(out),
-            Self::CheckParameter { .. } | Self::Project { .. } | Self::NodeByHandle { .. } => {}
+            Self::CheckParameter { .. }
+            | Self::Project { .. }
+            | Self::NodeByHandle { .. }
+            | Self::NodeById { .. } => {}
             Self::Trail {
                 attr, properties, ..
             } => {
@@ -266,6 +288,7 @@ pub const MAX_VAR_LENGTH: usize = 10;
 /// Functions over query lists and path histories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowFn {
+    ElementId,
     Length,
     Nodes,
     Relationships,
@@ -275,6 +298,7 @@ impl RowFn {
     /// Stable query/explain spelling.
     pub fn name(self) -> &'static str {
         match self {
+            Self::ElementId => "elementId",
             Self::Length => "length",
             Self::Nodes => "nodes",
             Self::Relationships => "relationships",

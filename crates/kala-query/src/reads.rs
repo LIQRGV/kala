@@ -48,7 +48,9 @@ impl Reads {
                         // declaring that node type changes their interpretation.
                         reads.types.extend(labels.iter().cloned());
                     }
-                    RowAction::NodeByHandle { .. } => reads.definitions = true,
+                    RowAction::NodeByHandle { .. } | RowAction::NodeById { .. } => {
+                        reads.definitions = true
+                    }
                     RowAction::Source { .. } => reads.all = true,
                     _ => {}
                 },

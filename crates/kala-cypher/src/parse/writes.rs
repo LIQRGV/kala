@@ -2,6 +2,7 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const WRITE_TICK_RULE: &str = "AT TICK on a write takes an integer literal, a parameter, a variable bound by UNWIND or WITH, a row field (row.tick), an indexed list parameter ($ticks[i]) or NULL";
 const NARROW_MERGE: &str = "MERGE matches nodes by kala_handle only; put other properties in ON CREATE SET / ON MATCH SET or use MATCH … SET";
 
 impl Parser<'_> {
@@ -57,7 +58,12 @@ impl Parser<'_> {
         self.write_values = false;
         let explicit_write_tick = if self.kw("AT") {
             self.need_kw("TICK")?;
-            Some(self.integer(false)?)
+            let start = self.token().start;
+            self.write_tick_at = Some(start);
+            // Whatever else stands here, the author needs the rule.
+            Some(self.item().map_err(|_| {
+                CypherError::new(self.text, start, ErrorKind::Syntax, WRITE_TICK_RULE)
+            })?)
         } else {
             None
         };
@@ -69,14 +75,26 @@ impl Parser<'_> {
             }
         });
         let read_tick = pipeline_tick.or(local_tick);
+        // A trailing scalar tick also supplies the historical MATCH default.
+        // A row expression is only known after MATCH has run.
+        let constant_tick = match &explicit_write_tick {
+            Some(Expr::Value(Value::I64(t))) => Some(Term::Const(Value::I64(*t))),
+            _ => None,
+        };
         for c in &mut clauses {
             if let Clause::Match(m) = c
                 && m.tick.is_none()
             {
-                m.tick = read_tick.as_ref().or(explicit_write_tick.as_ref()).cloned();
+                m.tick = read_tick.as_ref().or(constant_tick.as_ref()).cloned();
             }
         }
-        let tick = explicit_write_tick.or(read_tick);
+        let tick = explicit_write_tick.or_else(|| {
+            read_tick.clone().map(|t| match t {
+                Term::Const(v) => Expr::Value(v),
+                Term::Param(p) => Expr::Param(p),
+                _ => unreachable!("read ticks are integer literals or parameters"),
+            })
+        });
         if self.is_kw("CANON") {
             return Err(self.err("CANON is not allowed in a write statement"));
         }
@@ -127,6 +145,7 @@ impl Parser<'_> {
         Ok(Statement::Write(WriteStatement {
             read,
             writes,
+            read_tick,
             tick,
             returns,
             params,
@@ -222,6 +241,7 @@ impl Parser<'_> {
                 if_not_exists,
             }],
             tick: None,
+            read_tick: None,
             returns: vec![],
             params: vec![],
         }))
@@ -373,7 +393,7 @@ impl Parser<'_> {
             } else if !remove && self.sym("+") {
                 self.need("=")?;
                 if !matches!(self.token().kind, Kind::Symbol("{")) {
-                    return Err(self.err("SET += requires a property map"));
+                    return Err(self.err("SET += requires a property map literal; use row.key for each map row field"));
                 }
                 for (key, e) in self.props()? {
                     self.update_expr(&e, bindings)?;
@@ -455,6 +475,67 @@ impl Parser<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether the reading pipeline binds the tick using only author-supplied
+/// data. Check after row-field lowering so graph properties stay distinct.
+pub(super) fn valid_write_tick(tick: &Expr<String>, clauses: &[Clause]) -> bool {
+    let mut values = BTreeSet::new();
+    for c in clauses {
+        match c {
+            Clause::Unwind(source, name) => {
+                if matches!(source, Expr::Param(_) | Expr::RowParameter(_))
+                    || matches!(source, Expr::List(items) if items.iter().all(literal))
+                {
+                    values.insert(name.clone());
+                } else {
+                    values.remove(name);
+                }
+            }
+            Clause::With(q, _) => {
+                let projected: BTreeSet<_> = q
+                    .items
+                    .iter()
+                    .filter(|i| write_tick_shape(&i.expr, &values))
+                    .map(|i| i.name.clone())
+                    .collect();
+                if q.include_all {
+                    for item in &q.items {
+                        values.remove(&item.name);
+                    }
+                    values.extend(projected);
+                } else {
+                    values = projected;
+                }
+            }
+            Clause::Match(_) | Clause::Source(_) => {}
+        }
+    }
+    write_tick_shape(tick, &values)
+}
+
+fn literal(expr: &Expr<String>) -> bool {
+    match expr {
+        Expr::Value(_) | Expr::Null => true,
+        Expr::List(items) => items.iter().all(literal),
+        _ => false,
+    }
+}
+
+/// Whether a write's `AT TICK` is a per-row integer the reading part already
+/// determines (see [`WRITE_TICK_RULE`]). Anything computed from the graph or
+/// across rows would let the statement choose its own place in story time.
+fn write_tick_shape(e: &Expr<String>, values: &BTreeSet<String>) -> bool {
+    let scalar = |e: &Expr<String>| match e {
+        Expr::Value(Value::I64(_)) | Expr::Param(_) | Expr::RowField { .. } => true,
+        Expr::Var(n) => values.contains(n),
+        _ => false,
+    };
+    match e {
+        Expr::Null => true,
+        Expr::ListIndex(list, index) => matches!(**list, Expr::Param(_)) && scalar(index),
+        e => scalar(e),
     }
 }
 

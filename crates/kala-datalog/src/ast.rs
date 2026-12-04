@@ -277,6 +277,9 @@ pub enum Item {
     Id(String, Span),
     /// A string literal, escapes resolved.
     Str(String, Span),
+    /// An entity a write parameter supplied already resolved (a transport
+    /// with ID syntax read an ID). Never produced by the parser.
+    Ref(kala_core::EntityId, Span),
     /// An integer literal.
     Int(i64, Span),
     /// A float literal (always finite).
@@ -294,6 +297,7 @@ impl Item {
             | Item::Keyword(_, s)
             | Item::Id(_, s)
             | Item::Str(_, s)
+            | Item::Ref(_, s)
             | Item::Int(_, s)
             | Item::Float(_, s)
             | Item::Bool(_, s) => *s,
@@ -331,6 +335,10 @@ pub struct WriteTxn {
 /// A literal value or an edge triple used as a reference.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WriteValue {
+    /// Typed parameter data, with the parameter's name for messages. String
+    /// references resolve when the operation stages, so handles created by
+    /// an earlier operation are already visible.
+    Bound(kala_core::Value, String),
     Scalar(Item),
     Edge {
         source: Item,

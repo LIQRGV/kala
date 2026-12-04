@@ -52,6 +52,14 @@ pub fn entity_err(arg: &str) -> impl Fn(kala_core::Error) -> CliError + '_ {
     }
 }
 
+/// Text typed on the command line (an argument, a `--param` or `.param`
+/// value) read as an ID: `CHARACTER#1`, `edge#9`. The CLI's one reading of
+/// ID syntax; text that isn't an ID is a handle. Whether the ID is defined
+/// is the caller's question.
+pub fn typed_id(world: &World, arg: &str) -> Option<EntityId> {
+    world.parse_id(arg)
+}
+
 /// Opens a world file for reading with [`World::open_read_only`]: no lock
 /// (it works while another process has the world open), and the file is
 /// never changed (a torn or damaged tail is left in it and only left out of
@@ -92,35 +100,11 @@ impl Ctx {
         Labeler::new(&self.world, self.canon, tick)
     }
 
-    /// [`Ctx::entity`], but an ID that this world never defined is an
-    /// error (kala-core's `UnknownEntity`, exit 1) here rather than left to
-    /// a read: for query parameters, whose reads find nothing for an
-    /// undefined ID instead of reporting it. Linear in the entity's node
-    /// type; one call per argument.
-    pub fn defined_entity(&self, arg: &str) -> Result<EntityId, CliError> {
-        let id = self.entity(arg)?;
-        let w = &self.world;
-        let defined = match id.as_edge() {
-            Some(edge) => w.edge(edge).is_some(),
-            // Node type IDs are their position in the schema's node types.
-            None => w
-                .node_types()
-                .nth(usize::from(id.node_type().0))
-                .and_then(|t| w.entities_of_type(t).ok())
-                .is_some_and(|mut it| it.any(|e| e == id)),
-        };
-        if defined {
-            Ok(id)
-        } else {
-            Err(entity_err(arg)(kala_core::Error::UnknownEntity(id)))
-        }
-    }
-
     /// An entity argument: an ID (`CHARACTER#1`, `edge#9`) if it parses as
     /// one (whether it is defined is left to the read, which reports an
     /// unknown entity), else a handle.
     pub fn entity(&self, arg: &str) -> Result<EntityId, CliError> {
-        if let Some(id) = self.world.parse_id(arg) {
+        if let Some(id) = typed_id(&self.world, arg) {
             return Ok(id);
         }
         self.world.entity_by_handle(arg).ok_or_else(|| {

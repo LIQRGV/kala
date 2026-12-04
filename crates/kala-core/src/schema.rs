@@ -325,6 +325,25 @@ pub fn check_undotted_name(name: &str) -> Result<(), crate::Error> {
     Ok(())
 }
 
+/// The two parts of text shaped like an ID, `prefix#seq`: the last `#`
+/// splits, and `seq` is plain decimal (ASCII digits, no sign, no leading
+/// zero, so at least 1). The one syntactic test behind `World::parse_id`
+/// and the refusal of ID-shaped handles.
+pub(crate) fn id_shape(s: &str) -> Option<(&str, &str)> {
+    let (prefix, digits) = s.rsplit_once('#')?;
+    (!digits.is_empty() && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then_some((prefix, digits))
+}
+
+/// Check that a handle does not have the form of an ID (`TYPE#n`, `edge#n`),
+/// whatever node types exist. Importers can check before creating a world file.
+pub fn check_handle_is_not_an_id(handle: &str) -> Result<(), crate::Error> {
+    if id_shape(handle).is_some() {
+        return Err(crate::Error::IdShapedHandle(handle.to_owned()));
+    }
+    Ok(())
+}
+
 /// The node type that marks Kala's own `system` (accounts) world. It is a
 /// reserved name, so only a genesis schema can carry it: a world either has
 /// the marker from its first entry or never gets it. See

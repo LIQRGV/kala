@@ -36,6 +36,13 @@ pub enum Failure {
     SystemWorld,
     /// Empty replacements cannot infer an attribute's type.
     EmptyUnknownAttribute(String),
+    /// A string supplied as a parameter for an attribute that is not
+    /// defined when the operation is staged: it cannot say whether it is a
+    /// handle (a relationship) or text, so nothing can be inferred from it.
+    UntypedString {
+        parameter: String,
+        attribute: String,
+    },
     /// Events can only be removed from canon through a correction.
     SetEvent(String),
     /// Replacement work exceeded the documented per-form budget.
@@ -112,6 +119,17 @@ impl std::fmt::Display for WriteError {
                 "cannot set unknown attribute :{} to []; declare it first",
                 crate::Echo(name)
             ),
+            Failure::UntypedString {
+                parameter,
+                attribute,
+            } => {
+                let attribute = crate::Echo(attribute);
+                write!(
+                    f,
+                    "string parameter ?{} is written to :{attribute}, which is not declared: a string cannot say whether it is a handle or text; declare the attribute first ([:attribute :{attribute} :ref] or [:attribute :{attribute} :string])",
+                    crate::Echo(parameter)
+                )
+            }
             Failure::SetEvent(name) => write!(
                 f,
                 "cannot set event :{}: events are never retracted; use [:correct …]",
@@ -383,6 +401,13 @@ impl Stager {
         })
     }
 
+    /// Change the default for the next input row while keeping the statement's
+    /// primitive, byte and read budgets and its operation history.
+    pub fn set_row_tick(&mut self, tx: &Txn<'_>, at: Option<Tick>) {
+        self.state.form_tick = at;
+        self.state.fallback = tx.report_tick(at);
+    }
+
     /// A text form with a bounded operation count before staging. Only its
     /// replacement operations need an aggregate byte budget: a fact literal
     /// from the source cannot expand across rows.
@@ -501,6 +526,7 @@ impl Stager {
             Op::Assert => "assert",
             Op::Retract => "retract",
         };
+        let value = widened(tx, attr, value);
         self.apply(tx, kind, |tx, state| {
             if state.bounded_statement {
                 state.charge(attr.len())?;
@@ -543,6 +569,17 @@ impl Stager {
         at: Option<Tick>,
         precision: Precision,
     ) -> Result<(), WriteError> {
+        let declared_f64 = declared_type(tx, attr) == Some(crate::ValueType::F64);
+        let widened: Vec<Value>;
+        let values = if declared_f64 && values.iter().any(|v| matches!(v, Value::I64(_))) {
+            widened = values
+                .iter()
+                .map(|v| v.clone().widened_for(crate::ValueType::F64))
+                .collect();
+            &widened[..]
+        } else {
+            values
+        };
         self.apply(tx, "set", |tx, state| {
             stage_set(tx, entity, attr, values, at, precision, state)
         })
@@ -715,6 +752,24 @@ fn stage_create(
 }
 
 /// Replace by difference, retaining existing members and their precision.
+/// The declared type of `attr` as the transaction sees it now, without
+/// recording a read (an undeclared name is simply `None`).
+fn declared_type(tx: &Txn<'_>, attr: &str) -> Option<crate::ValueType> {
+    tx.base_world().attribute(attr).map(|def| def.value_type)
+}
+
+/// An integer written to an attribute declared `f64` is stored as that
+/// `f64` ([`Value::widened_for`]), in every language: this stager is where
+/// their writes meet. An undeclared attribute is untouched (an integer
+/// still infers `i64`), and an integer an `f64` cannot hold exactly stays
+/// an integer, which the store refuses naming the attribute.
+fn widened(tx: &Txn<'_>, attr: &str, value: Value) -> Value {
+    match (&value, declared_type(tx, attr)) {
+        (Value::I64(_), Some(declared)) => value.widened_for(declared),
+        _ => value,
+    }
+}
+
 fn stage_set(
     tx: &mut Txn<'_>,
     entity: EntityId,

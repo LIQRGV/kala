@@ -32,7 +32,10 @@ pub use rows::{
 };
 
 mod params;
-pub use params::{ParameterInput, ParameterValue, QueryParams};
+pub use params::{
+    MAP_ROW_ACCESS_RULE, MAX_MAP_ROWS, MAX_STAGED_BYTES, ParameterInput, ParameterRow,
+    ParameterValue, QueryParams,
+};
 
 mod sources;
 pub use sources::{DatabaseSelection, RowSource, SERVER_ROWS_PARAMETER, ServerRequest};

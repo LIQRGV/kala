@@ -927,6 +927,29 @@ and `query --json` work with either language. Parameters are typed by usage;
 unconstrained scalar parameters infer bool/integer/float, otherwise string.
 Cypher also accepts JSON lists and `null` in `--param`; quote a JSON string to
 distinguish the string `"null"` from NULL. List input order is preserved.
+A value is read as JSON only when it is exactly `null` or starts with `[` or
+`"`; a direct `UNWIND $rows` source (a list of map rows) is JSON when it
+starts, after any whitespace, with `[`, `{` or `"`. Any other text is the
+value itself, so `--param 'x={draft}'` and `--param 'note= [x'` are strings.
+The `--param` texts of one `kala query --lang cypher` may total 1 MiB; those
+of `kala transact` count toward the 16 MiB transaction budget, in either
+language.
+Parameter text is typed, not a string value. Where the statement expects an
+entity (a Datalog `?who` in an entity position, a Cypher `$p` compared with
+a ref attribute, a Datalog write's subject, ref value or edge endpoint),
+text that parses as an ID is that ID (`--param p=PLACE#1`, `.param p
+PLACE#1`), which must be defined (`PLACE#999: unknown entity …` otherwise),
+and any other text is a handle (`--param p=varrow`). A JSON string
+(`--param 'p="PLACE#1"'`, a map-row field) is a string value and therefore a
+handle only, as over Bolt; so is a value a Cypher write stores
+(`SET n.located_in = $p`), whose text is a string.
+A parameter the statement uses and the command line lacks is named with how
+to give it (``missing parameter `?who`: give it with `--param who=VALUE` ``).
+A canon parameter is read like `--canon`: `tx#N` or `N`, so `-0` is refused.
+A refused value names its parameter and the kind its position takes
+(``unknown entity `gregg`: not a handle or an ID of this world (parameter `?who`)``).
+For an unknown entity in a map row, the message quotes the individual
+field value and identifies the parameter, zero-based row index and field.
 JSON keeps the existing document/column/row shape; NULL cells are
 `{"type":"null","value":null}` and lists are `{"type":"list","value":[...]}`
 containing typed cells. Output preserves ORDER BY and duplicate Cypher rows.

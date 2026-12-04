@@ -125,6 +125,25 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(node["kala_handle"], "varrow")
             self.assertEqual(len(list(session.run(ALLIES))), 2)
 
+    def test_element_id_addresses_a_node_by_the_id_the_driver_returned(self):
+        with self.driver.session(database="varrow") as session:
+            node = session.run("MATCH (p {kala_handle: 'varrow'}) RETURN p").single()[0]
+            again = session.run(
+                "MATCH (n) WHERE elementId(n) = $id RETURN n, elementId(n)", id=node.element_id
+            ).single()
+            self.assertEqual(again[0].element_id, node.element_id)
+            self.assertEqual(again[0]["kala_handle"], "varrow")
+            self.assertEqual(again[1], node.element_id)
+            # The text is an ID and never a handle.
+            self.assertEqual(
+                list(session.run("MATCH (n) WHERE elementId(n) = $id RETURN n", id="varrow")), []
+            )
+            rows = session.run(
+                "UNWIND $rows AS row MATCH (n) WHERE elementId(n) = row.id RETURN n.kala_handle",
+                rows=[{"id": node.element_id}, {"id": "PLACE#999999"}],
+            )
+            self.assertEqual([r[0] for r in rows], ["varrow"])
+
     def test_plain_cypher_relationship_null_list_order_and_syntax(self):
         with self.driver.session(database="varrow") as session:
             row = session.run("MATCH (e {kala_handle: 'edwin'})-[r:present]->(p) AT TICK -240 RETURN r, r.disguised, p.name").single()
@@ -601,6 +620,22 @@ class WriteDriverTests(unittest.TestCase):
                 self.assertEqual(summary.metadata["kala"]["changed"], 0)
             self.assertEqual(names(), handles)
 
+    def test_map_row_parameters_write_at_independent_ticks(self):
+        rows = [
+            {"handle": "py_sparrow", "name": "Sparrow", "tick": -12},
+            {"handle": "py_warbler", "name": "Warbler", "tick": 4},
+        ]
+        query = ("UNWIND $rows AS row MERGE (n:CHARACTER {kala_handle:row.handle}) "
+                 "SET n.name=row.name AT TICK row.tick")
+        with self.driver().session(database="annex") as session:
+            session.execute_write(lambda tx: tx.run(query, rows=rows).consume())
+            for row in rows:
+                for tick, expected in [(row["tick"] - 1, None), (row["tick"], row["name"])]:
+                    actual = session.run(
+                        "MATCH (n {kala_handle:$h}) AT TICK $t RETURN n.name",
+                        h=row["handle"], t=tick).single()[0]
+                    self.assertEqual(actual, expected)
+
     def test_cypher_parallel_list_merge_with_native_driver_parameters(self):
         query = ("UNWIND $indices AS i MERGE (n:CHARACTER {kala_handle:$handles[i]}) "
                  "ON CREATE SET n.name=$names[i] AT TICK 8240")
@@ -687,7 +722,8 @@ class WriteDriverTests(unittest.TestCase):
                 if code:
                     self.assertEqual(error.exception.code, code)
                 else:
-                    self.assertIn("unknown entity `no-such-place`", error.exception.message)
+                    self.assertEqual(error.exception.message,
+                                     "result row 0: unknown entity `no-such-place`")
 
     def test_refused_cypher_writes_are_logged_without_text_or_values(self):
         private_value = "cypher-log-private-value-551907"
