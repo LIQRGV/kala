@@ -177,6 +177,7 @@ fn execute(
             result_bytes: limits.max_bytes,
             preview: false,
             row_ticks: &[],
+            element_ids: Some(&result.provisional_element_ids),
         },
     )
 }
@@ -253,12 +254,17 @@ pub(crate) struct RenderOptions<'a> {
     system: bool,
     result_bytes: usize,
     row_ticks: &'a [Tick],
+    element_ids: Option<&'a std::collections::HashSet<String>>,
     /// A size check before a commit: nothing is sent, so nothing is read on
     /// the client's behalf and no read at all is recorded on the
     /// transaction (`Txn::without_read_recording`).
     preview: bool,
 }
 impl<'a> RenderOptions<'a> {
+    pub fn with_element_ids(mut self, ids: &'a std::collections::HashSet<String>) -> Self {
+        self.element_ids = Some(ids);
+        self
+    }
     pub fn preview(self) -> Self {
         Self {
             preview: true,
@@ -278,6 +284,7 @@ impl<'a> RenderOptions<'a> {
             system: false,
             result_bytes: crate::write::MAX_STAGED_BYTES,
             row_ticks,
+            element_ids: None,
             preview: false,
         }
     }
@@ -319,6 +326,7 @@ pub(crate) fn render(
         system,
         result_bytes,
         preview: _,
+        element_ids,
         row_ticks,
     } = options;
     let limits = Limits {
@@ -345,12 +353,18 @@ pub(crate) fn render(
         budget.step(&meter)?;
         let mut values = Vec::new();
         for datum in row {
+            provisional |=
+                element_ids.is_some_and(|ids| !ids.is_empty() && contains_element_id(&datum, ids));
             // Graph-value enrichment reads properties beyond those explicitly named.
             visit_ids(&datum, &mut |id| {
                 reads.rendered(id);
                 if let Graph::Staged(tx) = &view {
                     tx.note_read_entity(id);
                     provisional |= tx.is_provisional(id);
+                } else if let Graph::Snapshot(v) = &view {
+                    let world = v.world();
+                    provisional |= v.canon() > world.committed_canon()
+                        && !world.at_canon(world.committed_canon()).is_defined(id);
                 }
             });
             values.push(datum_value(datum, &view, tick, &meter, &mut budget)?);
@@ -742,6 +756,14 @@ fn path_value(
         0x50,
         vec![Value::List(nodes), Value::List(rels), Value::List(indices)],
     ))
+}
+
+fn contains_element_id(datum: &Datum, ids: &std::collections::HashSet<String>) -> bool {
+    match datum {
+        Datum::Value(CoreValue::Str(s)) => ids.contains(s),
+        Datum::List(values) => values.iter().any(|v| contains_element_id(v, ids)),
+        _ => false,
+    }
 }
 
 fn visit_ids(datum: &Datum, visit: &mut impl FnMut(EntityId)) {

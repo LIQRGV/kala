@@ -933,20 +933,20 @@ fn a_precision_write_with_no_tick_uses_the_latest_tick_and_reports_it() {
 }
 
 #[test]
-fn txn_precision_writes_use_the_txn_default_then_the_latest_tick_at_begin() {
+fn txn_precision_writes_follow_staged_ticks_and_explicit_defaults() {
     let (mut w, g, _) = mem();
     w.assert(g, "name", s("seed"), t(100)).unwrap();
     let mut tx = w.begin();
-    // no default: the latest tick at begin (100), for every tick-less write
+    // The initial fallback is the latest tick at begin.
     let a = tx
         .assert_with_precision(g, "name", s("a"), None, Precision::Month)
         .unwrap();
-    // a write with a later tick doesn't move it
+    // A later staged fact advances the fallback.
     tx.assert(g, "name", s("far"), t(900)).unwrap();
     let b = tx
         .assert_with_precision(g, "name", s("b"), None, Precision::Year)
         .unwrap();
-    assert_eq!((a.tick, b.tick), (Tick(100), Tick(100)));
+    assert_eq!((a.tick, b.tick), (Tick(100), Tick(900)));
     // a default wins over the latest tick; a write's own tick wins over both
     tx.set_default_tick(Tick(-208));
     let c = tx

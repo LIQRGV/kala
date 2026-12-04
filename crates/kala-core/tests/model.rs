@@ -656,7 +656,12 @@ impl MTxn {
         if !w.assert && ATTRS[a].event {
             return Err(EK::RetractEvent);
         }
-        let tick = w.tick.or(self.default).unwrap_or(self.base_tick);
+        let tick = w.tick.or(self.default).unwrap_or_else(|| {
+            self.staged
+                .iter()
+                .map(|f| f.tick)
+                .fold(self.base_tick, i64::max)
+        });
         let (subj, mv) = match mv {
             MV::Ref(t) if subj.0 != EDGE_T => {
                 let (x, y) = norm(a, subj, *t);

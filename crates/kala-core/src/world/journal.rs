@@ -35,6 +35,7 @@ impl Chain {
 pub(super) struct Journal {
     /// The last committed transaction (0 = none yet).
     latest_tx: TxId,
+    pub(super) transaction_context: Option<(TxId, Tick)>,
     /// The correction state of every revision chain a correction touched,
     /// by base entry. Derived from the log; maintained on commit and replay.
     chains: HashMap<EntryId, Chain>,
@@ -68,11 +69,22 @@ impl Journal {
     pub(super) fn in_memory() -> Journal {
         Journal {
             latest_tx: TxId(0),
+            transaction_context: None,
             chains: HashMap::new(),
             entries: Vec::new(),
             log: None,
             reader: None,
             bytes_read: 0,
+        }
+    }
+
+    /// Copy the in-memory history without a file descriptor or writer lock.
+    pub(super) fn detached(&self) -> Self {
+        Self {
+            latest_tx: self.latest_tx,
+            chains: self.chains.clone(),
+            entries: self.entries.clone(),
+            ..Self::in_memory()
         }
     }
 

@@ -55,7 +55,16 @@ impl Exec<'_, '_> {
                 ));
             };
             let text = self.world.format_id(id);
-            return self.intern_str(&text);
+            let value = self.intern_str(&text)?;
+            let committed = self.world.committed_canon();
+            if self.view.canon() > committed
+                && !self.world.at_canon(committed).is_defined(id)
+                && !self.provisional_element_ids.contains(&text)
+            {
+                self.budget.charge_bytes(64 + text.len())?;
+                self.provisional_element_ids.insert(text);
+            }
+            return Ok(value);
         }
         let values = match (f, value) {
             (RowFn::Length, Val::Path(_, p)) => return Ok(Val::I64(p.edges().len() as i64)),

@@ -878,13 +878,9 @@ impl Txn<'_> {
         // fell back to the base tick was actually made (not only resolved).
         let used = self.s.used_base_tick.get()
             && (!self.s.track
-                || ops.iter().any(|r| {
-                    matches!(
-                        r.call,
-                        Call::Write { tick, .. } | Call::InferredWrite { tick, .. }
-                            if tick == from
-                    )
-                }));
+                || ops
+                    .iter()
+                    .any(|r| matches!(r.call, Call::Write { .. } | Call::InferredWrite { .. })));
         (used && to != from).then_some(TickMoved { from, to })
     }
 

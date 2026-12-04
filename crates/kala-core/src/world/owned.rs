@@ -39,6 +39,11 @@ use super::*;
 /// the next borrow). A query run through `world()` therefore can't see a
 /// name the transaction has only staged, or miss one it has renamed away.
 ///
+/// [`OwnedTxn::read_view`] adds this transaction's staged changes to its
+/// snapshot for query execution. Its latest canon is private and can be
+/// renumbered at commit. Use [`World::committed_canon`] for the last
+/// durable version visible to an explicit historical query.
+///
 /// # Ending it
 ///
 /// [`OwnedTxn::commit`] and [`OwnedTxn::rollback`] give the world handle
@@ -58,6 +63,14 @@ pub struct OwnedTxn {
     /// with the rest of its provisional schema (which is kept in
     /// `state.schema_before`'s place, see [`SchemaSnapshot::park`]).
     parked_types: Vec<NodeType>,
+    view: Option<Box<ReadView>>,
+}
+
+#[derive(Debug)]
+struct ReadView {
+    world: World,
+    applied: usize,
+    migrating: bool,
 }
 
 impl World {
@@ -68,11 +81,56 @@ impl World {
     /// latest tick is captured now.
     pub fn into_transaction(mut self) -> OwnedTxn {
         self.catch_up_if_grown();
+        self.own_transaction()
+    }
+
+    /// Start a writer at a previously observed file snapshot. A commit
+    /// catches up and validates intervening writes under the ordinary lock.
+    pub fn into_transaction_at(mut self, pinned: &World) -> Result<OwnedTxn, Error> {
+        self.writable()?;
+        if self.journal.log.is_none() {
+            return Err(Error::ReadOnly);
+        }
+        let tip = pinned.chain_tip().ok_or(Error::LogDiverged)?;
+        let last = EntryId(pinned.journal.next_entry().0 - 1);
+        let commit = EntryBody::Commit {
+            tx: tip.tx,
+            checksum: tip.checksum,
+        };
+        if self
+            .journal
+            .kept_entry(last)
+            .is_none_or(|entry| entry.body != commit)
+        {
+            return Err(Error::LogDiverged);
+        }
+        if self.latest_tx() != tip.tx {
+            let mut base = pinned.detached_snapshot();
+            let mut log = self.journal.log.take().ok_or(Error::ReadOnly)?;
+            log.stand_at(Some(tip));
+            base.journal.log = Some(log);
+            base.gate = self.gate;
+            self = base;
+        }
+        Ok(self.own_transaction())
+    }
+
+    fn detached_snapshot(&self) -> World {
+        World {
+            catalog: self.catalog.clone(),
+            indexes: self.indexes.clone(),
+            journal: self.journal.detached(),
+            gate: WriteGate::read_only(Default::default()),
+        }
+    }
+
+    fn own_transaction(self) -> OwnedTxn {
         let state = self.new_txn_state();
         OwnedTxn {
             world: self,
             state,
             parked_types: Vec::new(),
+            view: None,
         }
     }
 }
@@ -113,6 +171,43 @@ impl OwnedTxn {
         &self.world
     }
 
+    /// The private query view. The first read after staging materializes the
+    /// base once, costing memory proportional to the committed world. Each
+    /// subsequent read indexes just the newly staged entries.
+    pub fn read_view(&mut self) -> Result<&World, Error> {
+        self.state.check_deadline()?;
+        if self.state.poisoned {
+            return Err(Error::TransactionAborted);
+        }
+        if self.state.order.is_empty() && self.state.current_tick() == self.world.latest_tick() {
+            return Ok(&self.world);
+        }
+        if self.view.is_none() {
+            self.view = Some(Box::new(ReadView {
+                world: self.world.detached_snapshot(),
+                applied: 0,
+                migrating: false,
+            }));
+        }
+        let view = self.view.as_mut().expect("initialized above");
+        for entry in &self.state.order[view.applied..] {
+            self.state.check_deadline()?;
+            let id = view.world.journal.next_entry();
+            self.state
+                .apply_one(&mut view.world, entry, id, &mut view.migrating);
+            let body = self.state.log_item(entry).to_body();
+            view.world
+                .journal
+                .record_one(LogEntry { id, body }, self.state.tx);
+            view.applied += 1;
+        }
+        self.state.check_deadline()?;
+        let base = self.world.latest_tx();
+        view.world.journal.transaction_context = Some((base, self.state.current_tick()));
+        view.world.journal.set_latest_tx(self.state.tx);
+        Ok(&view.world)
+    }
+
     /// The latest committed tx of the world this transaction began on (see
     /// [`Txn::snapshot_tx`]).
     pub fn snapshot_tx(&self) -> TxId {
@@ -134,6 +229,7 @@ impl OwnedTxn {
     /// and [`Txn::commit`] describe (reopen it, or acknowledge the
     /// recovery).
     pub fn commit(mut self) -> (World, Result<CommitResult, Error>) {
+        drop(self.view.take());
         let stand_in = self.world.new_txn_state();
         let result = resume(
             &mut self.world,

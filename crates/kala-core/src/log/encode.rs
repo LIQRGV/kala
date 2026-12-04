@@ -220,7 +220,7 @@ fn push_schema(b: &mut Vec<u8>, edit: &SchemaEdit) -> Result<(), Error> {
 impl NewEntry<'_> {
     /// What the entry says once appended: the [`EntryBody`]
     /// [`read_log`](super::read_log) returns for it.
-    fn to_body(self) -> EntryBody {
+    pub(crate) fn to_body(self) -> EntryBody {
         match self {
             NewEntry::Schema(edit) => EntryBody::Schema(edit.clone()),
             NewEntry::NodeType { id, name } => EntryBody::DefineNodeType {

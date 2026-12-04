@@ -85,9 +85,8 @@
 //! - `assert: [subject, attr, value]` / `retract: [subject, attr, value]`,
 //!   with optional `tick` (an i64), `precision` (`exact | day | month | year
 //!   | decade | century`, default `exact`) and `label`. A missing tick is the
-//!   transaction's `tick`, else the world's latest tick when the transaction
-//!   started (the CLAUDE.md rule: every tick-less write in one transaction
-//!   lands on the same tick).
+//!   transaction's `tick`, else the highest of the starting latest tick and
+//!   the ticks already staged.
 //! - `create: [NODE_TYPE, handle]`: a new entity, usable by the later ops of
 //!   its transaction and every later transaction.
 //! - `correct: <label>` with either `delete: true` or `replace: { value?,

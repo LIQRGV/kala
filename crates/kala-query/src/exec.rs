@@ -132,6 +132,8 @@ pub struct ResultSet {
     pub tick: Tick,
     /// The canon the query read at.
     pub canon: TxId,
+    /// Provisional identities formatted by elementId during this execution.
+    pub provisional_element_ids: std::collections::HashSet<String>,
 }
 
 /// Measured resource usage of a successful run. A batch can deduct these
@@ -281,7 +283,7 @@ impl Request<'_> {
     fn canon(&self) -> Result<TxId, QueryError> {
         let latest = self.world.latest_tx();
         let canon = match &self.plan.canon {
-            CanonSource::Latest => latest,
+            CanonSource::Latest => return Ok(latest),
             CanonSource::Const(n) => TxId(*n),
             CanonSource::Param(name) => match self.params.scalar(name)? {
                 Value::I64(n) if *n >= 0 => TxId(n.unsigned_abs()),
@@ -293,7 +295,7 @@ impl Request<'_> {
                 }
             },
         };
-        Ok(canon.min(latest))
+        Ok(canon.min(self.world.committed_canon()))
     }
 
     /// Runs the plan on `view` under a meter bounded by the step budget,
@@ -367,6 +369,7 @@ impl Request<'_> {
                 rows,
                 tick: default_tick,
                 canon: view.canon(),
+                provisional_element_ids: ex.provisional_element_ids,
             },
             Usage {
                 steps: ex.budget.steps,

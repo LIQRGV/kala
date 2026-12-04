@@ -1082,7 +1082,7 @@ fn a_missing_write_tick_is_an_error_and_only_a_written_null_falls_back() {
         (
             vec![i(0), i(1)],
             vec![i(5), Datum::Null],
-            vec![Tick(5), Tick(0)],
+            vec![Tick(5), Tick(5)],
         ),
     ] {
         let mut w = world();

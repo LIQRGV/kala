@@ -206,14 +206,14 @@ fn set_sees_earlier_ops_and_handles_edge_subjects() {
 }
 
 #[test]
-fn set_default_tick_is_the_transaction_start_tick_and_extremes_work() {
+fn set_follows_the_staged_tick_and_accepts_extremes() {
     let f = build(EMPTY);
     apply(&f, "[:assert :greg :name \"initial\" :at -100]");
     let j = apply(
         &f,
         "[[:assert :greg :age 1 :at 900] [:set :greg :name \"initial\"]]",
     );
-    assert_eq!(j["ops"][1]["tick"], -100);
+    assert_eq!(j["ops"][1]["tick"], 900);
     assert_eq!(j["ops"][1]["changed"], 0);
     let j = apply(&f, "[:set :greg :name \"latest\"]");
     assert_eq!(j["ops"][0]["tick"], 900);

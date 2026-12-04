@@ -651,7 +651,6 @@ impl Session<'_> {
             cypher_forms: Vec::new(),
             server_statement: false,
             pending: crate::reads::Reads::default(),
-            begun: None,
             deadline: now + options.timeout,
             idle_deadline: Instant::now() + self.config.tx_idle_timeout,
         });
@@ -889,14 +888,15 @@ impl Session<'_> {
                     self.id
                 );
                 let output = if let Some(tx) = &mut self.transaction {
+                    let deadline = tx.deadline;
                     let output = query::run(
-                        tx.world(),
+                        tx.read_view()?,
                         text,
                         params,
                         stop,
                         self.config.max_message_bytes,
                         self.config.max_depth,
-                        tx.deadline,
+                        deadline,
                     )?;
                     tx.record(&output.reads, true);
                     output
@@ -1042,7 +1042,7 @@ impl Session<'_> {
                 .map(|id| format!("{}@{}", id.principal, id.host))
                 .ok_or_else(Failure::invalid)?;
             write::charge(&mut tx.bytes, input_bytes)?;
-            let (params, input) = prepare(tx.world(), full)?;
+            let (params, input) = prepare(tx.read_view()?, full)?;
             // Pin BEGIN even for the one empty input row of a blind CREATE.
             // A later MATCH reads that same snapshot.
             tx.record(input.reads(), rw);
@@ -1056,7 +1056,8 @@ impl Session<'_> {
                     result.rows,
                     result.tick,
                     Default::default(),
-                    query::RenderOptions::write(stop, max, depth, &result.row_ticks),
+                    query::RenderOptions::write(stop, max, depth, &result.row_ticks)
+                        .with_element_ids(&result.provisional_element_ids),
                 )?;
                 Ok::<_, Failure>((output, result.staged, result.retained_bytes))
             })?;

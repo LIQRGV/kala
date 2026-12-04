@@ -391,7 +391,7 @@ pub(super) fn seek_entry<'i, M: OrderedKv<Value = Mark>>(
 /// alongside them (the value table, tick counts and planner statistics).
 /// All of it is a copy of the log: written only by [`World::index_entry`],
 /// on commit and replay, and rebuilt from the log on open.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Indexes {
     /// Forward index `E|entity|attr|value|^tick|^tx -> mark` (layout in
     /// [`crate::key`]): every stored fact and `DELETED` marker. With
