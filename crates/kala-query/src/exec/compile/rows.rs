@@ -183,6 +183,24 @@ impl Compiler<'_, '_> {
                 bound.insert(var);
                 RowAction::NodeByHandle { var, handle }
             }
+            RowAction::NodeById { var, id, edges } => {
+                let id = match self.slots.get(id) {
+                    Some(s) if bound.contains(&s) => s,
+                    _ => {
+                        return Err(QueryError::Plan(format!(
+                            "id seek value ?{} is not bound by its input",
+                            id.0
+                        )));
+                    }
+                };
+                let var = self.slots.slot(var);
+                bound.insert(var);
+                RowAction::NodeById {
+                    var,
+                    id,
+                    edges: *edges,
+                }
+            }
             RowAction::Nodes { var, labels, tick } => {
                 let tick = self.row_tick(tick)?;
                 let var = self.slots.slot(var);

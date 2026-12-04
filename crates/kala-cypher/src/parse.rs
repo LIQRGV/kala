@@ -702,6 +702,43 @@ impl Parser<'_> {
             Kind::Ident(s, _) => {
                 if self.sym("(") {
                     let name = s.to_ascii_lowercase();
+                    if name == "elementid" {
+                        // A bad argument must be reported at the argument,
+                        // before the generic expression parser can run.
+                        let start = self.token().start;
+                        let variable = match &self.token().kind {
+                            Kind::Ident(n, quoted)
+                                if *quoted
+                                    || (!n.eq_ignore_ascii_case("null")
+                                        && !n.eq_ignore_ascii_case("true")
+                                        && !n.eq_ignore_ascii_case("false")) =>
+                            {
+                                let n = n.clone();
+                                self.bump();
+                                n
+                            }
+                            _ => {
+                                return Err(CypherError::new(
+                                    self.text,
+                                    start,
+                                    ErrorKind::Syntax,
+                                    "elementId() takes a node or relationship variable",
+                                ));
+                            }
+                        };
+                        if !self.sym(")") {
+                            return Err(CypherError::new(
+                                self.text,
+                                start,
+                                ErrorKind::Syntax,
+                                "elementId() takes a node or relationship variable",
+                            ));
+                        }
+                        return Ok(Expr::Function(
+                            kala_query::RowFn::ElementId,
+                            Box::new(Expr::Var(variable)),
+                        ));
+                    }
                     let row_fn = match name.as_str() {
                         "length" => Some(kala_query::RowFn::Length),
                         "nodes" => Some(kala_query::RowFn::Nodes),
