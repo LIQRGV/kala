@@ -537,7 +537,12 @@ impl World {
         // (it would be gone if its writer's fsync failed meanwhile) and
         // what was committed since is applied.
         let first = look(&file);
-        let (mut world, tip, rest, cause) = match file.settle_lock(log::READ_SETTLE_WAIT)? {
+        #[cfg(feature = "test-hooks")]
+        log::fire_hook(log::LogHook::OpenReplayed);
+        let wait = log::READ_SETTLE_WAIT;
+        #[cfg(feature = "test-hooks")]
+        let wait = log::read_settle_wait(wait);
+        let (mut world, tip, rest, cause) = match file.settle_lock(wait)? {
             Some(shared) => match first {
                 Ok((mut world, Some(tip), ..)) => {
                     match file.read_tail(&shared, &tip, world.journal.next_entry().0) {
