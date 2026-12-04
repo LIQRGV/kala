@@ -1,0 +1,25 @@
+[Unit]
+Description=Kala temporal graph database
+After=network.target
+AssertPathExists=/var/lib/kala/system.kala
+
+[Service]
+Type=exec
+User=kala
+Group=kala
+StateDirectory=kala
+StateDirectoryMode=0700
+RuntimeDirectory=kala
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/kala serve /var/lib/kala --auth accounts --listen 127.0.0.1:7687 --listen unix:///run/kala/bolt.sock --unix.mode 0600
+ExecReload=/bin/kill -USR1 $MAINPID
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

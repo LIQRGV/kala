@@ -101,6 +101,8 @@ to manage per-database grants. Password accounts use Argon2id. Use a
 Non-loopback plaintext listeners require `--insecure-allow-plaintext`.
 `--auth none` remains a loopback-only development option. Use `--read-only` to refuse writes; `--auth none` grants read access only.
 Changes committed by `kala transact` become visible on the next query.
+For boot-time startup, a private Unix socket, and remote clients over TLS, see the [Linux systemd installation guide](packaging/systemd/README.md).
+
 Ctrl-C (SIGINT) or SIGTERM stops the server cleanly. Cypher and Datalog share the native transaction path for writes over Bolt. See the
 [Bolt support and limits](crates/kala-bolt/README.md) and the opt-in
 [driver E2E tests](e2e/README.md).

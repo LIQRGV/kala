@@ -69,3 +69,15 @@ It offers manifest negotiation, then Bolt 5.8 through 5.0, 4.4 through 4.2, and
 which the driver accepts without manifest negotiation. `fields`, `t_first`,
 `t_last`, `type: "r"`, and `db` support successful result consumption; no bookmark
 is needed for these read-only auto-commit queries.
+
+## Linux systemd service
+
+On a **disposable Linux VM** with systemd as PID 1, Bash, iproute2, OpenSSL, Python 3, and the build tools installed, run the following from the repository. The harness needs root to install the service and create an isolated client network namespace. It leaves the service, test accounts, and network configuration on the VM.
+
+```sh
+cargo build --release --locked -p kala-cli
+(cd e2e/go && go test -c -o ../../target/kala-driver.test)
+sudo ./e2e/systemd.sh --disposable-vm target/release/kala target/kala-driver.test
+```
+
+The suite exercises first-time credential setup, the loopback listener and Unix socket, clean stops, crash recovery with an open transaction, remote TLS, campaign grants, certificate rotation, and reinstall. It also checks that the service is enabled for boot.
