@@ -1,0 +1,57 @@
+#!/usr/bin/python3 -I
+"""Publish one frozen World App campaign journal through the local service."""
+import hashlib
+import json
+import os
+import socket
+import stat
+import struct
+import sys
+import uuid
+
+SOCKET = "/run/worldapp-kala-publish.sock"
+
+
+def publish(campaign, path, endpoint=SOCKET):
+    ident = uuid.UUID(campaign)
+    if campaign.lower() not in (ident.hex, str(ident)):
+        raise ValueError("expected a campaign UUID")
+    world = "wa_" + ident.hex
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+        before = os.fstat(src.fileno())
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= 1 << 30:
+            raise ValueError("candidate must be a regular file of 1 byte to 1 GiB")
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(600)
+            conn.connect(endpoint)
+            conn.sendall(struct.pack("!4s16sQ", b"WKP1", ident.bytes, before.st_size))
+            digest = hashlib.sha256()
+            remaining = before.st_size
+            while remaining:
+                chunk = src.read(min(remaining, 1 << 20))
+                if not chunk:
+                    raise ValueError("candidate was truncated during transfer")
+                digest.update(chunk)
+                conn.sendall(chunk)
+                remaining -= len(chunk)
+            after = os.fstat(src.fileno())
+            if (after.st_size, after.st_ctime_ns) != (before.st_size, before.st_ctime_ns):
+                raise ValueError("candidate changed during transfer")
+            conn.sendall(digest.digest())
+            conn.shutdown(socket.SHUT_WR)
+            with conn.makefile("rb") as stream:
+                line = stream.readline(512)
+            if line != ("OK " + world + "\n").encode():
+                message = line.decode("ascii", "replace").strip()
+                raise ValueError(message if message.startswith("ERROR ") else "incomplete reply")
+    return {"world": world, "journal": "/var/lib/worldapp-journals/" + world + ".kala",
+            "sha256": digest.hexdigest()}
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit("usage: worldapp-kala-publish <campaign-uuid> <staged-file>")
+    try:
+        print(json.dumps(publish(*sys.argv[1:])))
+    except (ValueError, OSError) as exc:
+        sys.exit(f"worldapp-kala-publish: {exc}")
