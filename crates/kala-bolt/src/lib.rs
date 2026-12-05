@@ -1,6 +1,7 @@
 //! Read-only Bolt access to Kala worlds.
 #![forbid(unsafe_code)]
 pub mod auth;
+mod checkpoints;
 mod chunk;
 mod error;
 mod handshake;
@@ -12,6 +13,7 @@ mod query;
 mod registry;
 mod server;
 mod session;
+mod standby;
 pub mod transport;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]

@@ -20,13 +20,33 @@ pub(crate) const MAX_FORMS: usize = 256;
 pub(crate) use kala_lang::params::MAX_STAGED_BYTES;
 
 /// Charge retained statement data across the entire explicit transaction.
-pub(crate) fn charge(total: &mut usize, bytes: usize) -> Result<(), Failure> {
+pub(crate) fn charge(total: &mut usize, bytes: usize, limit: usize) -> Result<(), Failure> {
     *total = total
         .checked_add(bytes)
-        .filter(|n| *n <= MAX_STAGED_BYTES)
-        .ok_or_else(|| Failure::new(INVALID, "transaction exceeds the 16 MiB staged byte limit"))?;
+        .filter(|&n| n <= limit)
+        .ok_or_else(|| byte_limit(limit))?;
     Ok(())
 }
+
+/// Deduct expanded form costs from the same budget as bound parameters.
+pub(crate) fn consume(available: &mut usize, bytes: usize, limit: usize) -> Result<(), Failure> {
+    *available = available
+        .checked_sub(bytes)
+        .ok_or_else(|| byte_limit(limit))?;
+    Ok(())
+}
+
+fn byte_limit(limit: usize) -> Failure {
+    if limit == MAX_STAGED_BYTES {
+        Failure::new(INVALID, "transaction exceeds the 16 MiB staged byte limit")
+    } else {
+        Failure::new(
+            INVALID,
+            format!("transaction exceeds the staged byte limit of {limit} bytes"),
+        )
+    }
+}
+
 const REDUCED: &str = "write failed; details require read privilege";
 /// A write refused by a store rule: something about the data it met (a
 /// handle that exists or doesn't, a value that is held, a declared type, a
@@ -202,12 +222,19 @@ pub(crate) struct Privileges {
 /// existing data or the world's rules mean for every other writer, so a
 /// remote identity needs `admin` for them. The owner may relax it; the CLI
 /// is not affected (its boundary is the file's permissions).
-pub(crate) fn admit(form: &WriteTxn, prior: usize, held: Privileges) -> Result<(), Failure> {
+pub(crate) fn admit(
+    form: &WriteTxn,
+    prior: usize,
+    max_forms: usize,
+    mode_set: bool,
+    held: Privileges,
+) -> Result<(), Failure> {
     admit_needs(
         write::requires_read(form),
         write::requires_admin(form),
-        form.concurrency.is_some(),
+        form.concurrency.is_some() && (prior > 0 || mode_set),
         prior,
+        max_forms,
         held,
     )
 }
@@ -217,6 +244,7 @@ pub(crate) fn admit_needs(
     admin: bool,
     mode: bool,
     prior: usize,
+    max_forms: usize,
     held: Privileges,
 ) -> Result<(), Failure> {
     if admin && !held.admin {
@@ -231,16 +259,16 @@ pub(crate) fn admit_needs(
             "this write form requires read privilege",
         ));
     }
-    if prior > 0 && mode {
+    if mode {
         return Err(Failure::new(
             INVALID,
             "concurrency is allowed only in the first write form of a transaction",
         ));
     }
-    if prior >= MAX_FORMS {
+    if prior >= max_forms {
         return Err(Failure::new(
             INVALID,
-            "transaction exceeds the 256-form limit",
+            format!("transaction exceeds the {max_forms}-form limit"),
         ));
     }
     Ok(())
@@ -250,14 +278,17 @@ pub(crate) fn stage(
     tx: &mut kala_core::Txn<'_>,
     form: &WriteTxn,
     read: bool,
-) -> Result<StagedWrite, Failure> {
-    let mut staged = write::stage(tx, form, None).map_err(|e| write_error(e, read))?;
+    max_primitives: usize,
+) -> Result<(StagedWrite, usize), Failure> {
+    let (mut staged, retained) =
+        write::stage_with_primitive_limit(tx, form, None, Default::default(), max_primitives)
+            .map_err(|e| write_error(e, read))?;
     for op in &mut staged.ops {
         if op.kind == "create" && op.created.is_none() {
             op.created = Some(true);
         }
     }
-    Ok(staged)
+    Ok((staged, retained))
 }
 /// Whether an op of this kind writes data (an op that only edits the schema
 /// does not): what tells a `w` summary from an `s` one.

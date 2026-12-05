@@ -817,7 +817,18 @@ pub fn stage(
     input: WriteInput<'_>,
     params: &dyn ParameterInput,
 ) -> Result<WriteResult> {
-    let result = apply(tx, stmt, input, params);
+    stage_with_primitive_limit(tx, stmt, input, params, MAX_WRITE_PRIMITIVES)
+}
+
+/// Stage a write under the server's configured primitive limit.
+pub fn stage_with_primitive_limit(
+    tx: &mut Txn<'_>,
+    stmt: &WriteStatement,
+    input: WriteInput<'_>,
+    params: &dyn ParameterInput,
+    max_primitives: usize,
+) -> Result<WriteResult> {
+    let result = apply(tx, stmt, input, params, max_primitives);
     if result.is_err() {
         tx.abort();
     }
@@ -829,6 +840,7 @@ fn apply(
     stmt: &WriteStatement,
     input: WriteInput<'_>,
     params: &dyn ParameterInput,
+    max_primitives: usize,
 ) -> Result<WriteResult> {
     let deadline = input
         .options
@@ -838,7 +850,12 @@ fn apply(
         .min();
     input.note_reads(tx)?;
     let tick = tx.report_tick(input.row_ticks.first().copied().flatten());
-    let stager = Stager::new(tx, None, Default::default(), MAX_WRITE_PRIMITIVES)?;
+    let stager = Stager::new(
+        tx,
+        None,
+        Default::default(),
+        max_primitives.min(MAX_WRITE_PRIMITIVES),
+    )?;
     let mut writer = Writer {
         tx,
         stager,

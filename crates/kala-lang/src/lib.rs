@@ -423,14 +423,15 @@ pub mod write {
     pub use kala_core::Concurrency;
     pub use kala_core::write::{StagedWrite, WriteOperation, WriteReport};
     pub use kala_cypher::write::{
-        CompiledWrite, MAX_WRITE_ROWS, WriteError as StatementError, WriteInput,
-        compile as compile_statement, execute_in as execute_statement,
+        CompiledWrite, MAX_WRITE_PRIMITIVES, MAX_WRITE_ROWS, WriteError as StatementError,
+        WriteInput, compile as compile_statement, execute_in as execute_statement,
         prepare as prepare_statement, run as run_statement, stage as stage_statement,
+        stage_with_primitive_limit as stage_statement_with_limit,
     };
     pub use kala_cypher::{ast::WriteStatement, statements};
     pub use kala_datalog::apply::{
         Failure, Occupant, OccupiedBy, SameTick, WriteError, WritePolicy, commit, execute,
-        execute_in, execute_with, stage, stage_with,
+        execute_in, execute_with, stage, stage_with, stage_with_primitive_limit,
     };
     pub use kala_datalog::ast::WriteTxn;
     pub use kala_datalog::{

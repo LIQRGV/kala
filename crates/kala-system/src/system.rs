@@ -1,4 +1,5 @@
 //! The reserved, append-only system world. Only these helpers write account facts.
+pub mod settings;
 use crate::auth::{AccountName, Credentials, HostPattern, Identity, Plugin, hash_password};
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use kala_core::{AttrDef, Cardinality, EntityId, Kind, Schema, Tick, Txn, Value, ValueType, World};
@@ -18,6 +19,8 @@ pub enum SystemError {
     InvalidHost,
     /// Privilege or database is invalid.
     InvalidGrant,
+    /// Unrecognized server setting or invalid setting value.
+    InvalidSetting,
     /// A password must not be empty.
     EmptyPassword,
     /// Trust requires one of the explicit loopback selectors.
@@ -66,6 +69,7 @@ impl fmt::Display for SystemError {
             Self::InvalidGrant => {
                 "invalid grant; use read, write, backup, or admin and a database name or *"
             }
+            Self::InvalidSetting => "unknown server setting or invalid value",
             Self::EmptyPassword => "empty passwords are refused",
             Self::TrustRequiresLoopback => "trust requires localhost, 127.0.0.1, or ::1",
             Self::AccountExists => "account already exists",
@@ -412,7 +416,8 @@ pub(crate) fn read_accounts(world: &World) -> Result<Vec<Account>, SystemError> 
 /// Validate a restored accounts database, including all active accounts and
 /// grants, without returning any password hashes to the caller.
 pub fn validate_restore(world: &World) -> Result<(), SystemError> {
-    read_accounts(world).map(|_| ())
+    read_accounts(world)?;
+    settings::from_world(world).map(|_| ())
 }
 
 /// List accounts, excluding all current and historical hashes.

@@ -3,7 +3,7 @@
 use super::*;
 
 /// One declared node type and its sequence counter.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub(super) struct NodeType {
     pub(super) name: String,
     /// The tx that defined each entity of this type: entry `i` is the

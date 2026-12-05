@@ -18,6 +18,7 @@ use std::{
 pub(crate) struct Options {
     pub read_only: bool,
     pub concurrency: Concurrency,
+    pub pessimistic: bool,
     pub timeout: Duration,
     pub bookmark: u64,
 }
@@ -29,6 +30,7 @@ impl Options {
             Some(Value::String(m)) if m == "w" => false,
             _ => return Err(Failure::invalid()),
         };
+        let mut pessimistic = false;
         let mut concurrency = Concurrency::default();
         if let Some(metadata) = extra.get("tx_metadata") {
             let Value::Map(metadata) = metadata else {
@@ -44,10 +46,14 @@ impl Options {
                 concurrency = match mode {
                     Value::String(s) if s == "weak" => Concurrency::Weak,
                     Value::String(s) if s == "optimistic" => Concurrency::Optimistic,
+                    Value::String(s) if s == "pessimistic" => {
+                        pessimistic = true;
+                        Concurrency::Optimistic
+                    }
                     _ => {
                         return Err(Failure::new(
                             INVALID,
-                            "concurrency_mode must be weak or optimistic",
+                            "concurrency_mode must be weak, optimistic or pessimistic",
                         ));
                     }
                 };
@@ -89,6 +95,7 @@ impl Options {
         Ok(Self {
             read_only,
             concurrency,
+            pessimistic,
             timeout,
             bookmark,
         })
@@ -117,7 +124,7 @@ fn bookmark_tx(bookmark: &str, db: &str) -> Result<Option<u64>, Failure> {
 /// What an explicit transaction reads and, once it writes, stages into.
 pub(crate) enum Snapshot {
     /// The registry's shared read snapshot, pinned when the transaction
-    /// began. Every transaction starts here, whatever its mode, and one
+    /// began. An ordinary transaction starts here, and one
     /// that never writes stays here: it costs no replay and no slot.
     Read(Arc<World>),
     /// A private writable handle and the transaction staged on it, opened

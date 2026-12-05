@@ -122,18 +122,27 @@ pub fn replay(args: &TransactArgs) -> Result<String, CliError> {
     let (path, source, as_json) = (args.world.as_path(), args.input.as_path(), args.json);
     transfer::absent(path)?;
     let text = transfer::input(source)?;
-    let mut forms = kala_datalog::restore_forms(&text);
+    let (transactions, entries, system) = replay_text(path, &text, args.busy_timeout)?;
+    restored_report(path, transactions, entries, system, as_json)
+}
+
+pub(super) fn replay_text(
+    path: &Path,
+    text: &str,
+    wait: Option<std::time::Duration>,
+) -> Result<(u64, usize, bool), CliError> {
+    let mut forms = kala_datalog::restore_forms(text);
     let (stage, mut world, system) = restore_genesis(path, forms.next())?;
     // The staged file is private until it is placed, so nothing else can
     // hold its lock; the flag is honored all the same.
-    if let Some(wait) = args.busy_timeout {
+    if let Some(wait) = wait {
         world.set_busy_timeout(wait);
     }
     restore_transactions(&mut world, forms, system)?;
     let transactions = world.latest_tx().0;
     let entries = world.entries().count();
     place_restore(path, stage, world, system)?;
-    restored_report(path, transactions, entries, system, as_json)
+    Ok((transactions, entries, system))
 }
 
 fn restore_genesis(

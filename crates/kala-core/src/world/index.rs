@@ -391,7 +391,7 @@ pub(super) fn seek_entry<'i, M: OrderedKv<Value = Mark>>(
 /// alongside them (the value table, tick counts and planner statistics).
 /// All of it is a copy of the log: written only by [`World::index_entry`],
 /// on commit and replay, and rebuilt from the log on open.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub(super) struct Indexes {
     /// Forward index `E|entity|attr|value|^tick|^tx -> mark` (layout in
     /// [`crate::key`]): every stored fact and `DELETED` marker. With
@@ -444,6 +444,7 @@ pub(super) struct Indexes {
     pub(super) values: ValueTable,
     /// The content hash of the value references ([`fnv1a64`]; a test hook
     /// may replace it, see `World::set_content_hash`).
+    #[borsh(serialize_with = "skip_hash", deserialize_with = "restore_hash")]
     pub(super) content_hash: ContentHash,
     /// How many keys hold a fact (assert or retract) at the latest canon,
     /// per tick: a key whose current entry is a `DELETED` marker isn't
@@ -454,6 +455,15 @@ pub(super) struct Indexes {
     /// Derived from the log like the indexes (never written to it):
     /// maintained by [`World::index_entry`] on commit and replay.
     pub(super) attr_counts: HashMap<AttrId, AttrCounts>,
+}
+
+// Checkpoints always use the production content hash.
+fn skip_hash<W: std::io::Write>(_: &ContentHash, _: &mut W) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn restore_hash<R: std::io::Read>(_: &mut R) -> std::io::Result<ContentHash> {
+    Ok(fnv1a64)
 }
 
 impl Indexes {

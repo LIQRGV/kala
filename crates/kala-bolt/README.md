@@ -852,6 +852,10 @@ request can't make every writer replay the log.
 | Serve flag | Default | Meaning |
 | --- | --- | --- |
 | `--read-only` | false | Refuse write forms (transactions may still read) |
+| `--max-write-rows` | 10000 | Rows reaching a Cypher statement's write clauses |
+| `--max-write-primitives` | 10000 | Primitive effects inside one Cypher write or Datalog form, including replacements |
+| `--max-transaction-forms` | 256 | Write forms staged in one explicit transaction |
+| `--max-transaction-bytes` | 16777216 | Byte budget for transaction input and staging |
 | `--max-write-transactions` | 8 | Explicit transactions that have written and not ended; one account may hold at most half of them (at least 1) |
 | `--tx-timeout` | 60s | Maximum transaction lifetime; bounds all server-side work in it (queries, staging, COMMIT, sending responses) |
 | `--tx-idle-timeout` | 30s | How long the client may stay silent between a response and its next request |
@@ -859,15 +863,19 @@ request can't make every writer replay the log.
 | `--acknowledge-recovery` | false | Cut a world's damaged last transaction without an operator (see "Damaged tails") |
 
 Durations accept `ms`, `s`, `m` or bare seconds. Native defaults live in
-`ServerConfig`. Each transaction accepts at most 256 forms. The 16 MiB transaction budget
-includes write text and encoded RUN parameters for both languages.
+`ServerConfig`. The four row, primitive, form and byte settings accept positive
+integers up to their listed defaults. For accounts-mode servers, persist a lower
+limit with e.g. `kala config set worlds max-write-rows 2000`. The next
+`kala serve worlds` loads it. An explicit serve flag overrides the persisted
+value for that process. The transaction byte budget includes write text and
+encoded RUN parameters for both languages.
 Every parameter supplied to a Datalog write RUN must appear in its forms: one
 that does not is refused by name (`unknown parameter ?extra for write
 forms`) before anything is staged. `kala transact --param` and the REPL's
 `.param` deliberately differ: their names are shared by every form of a file
 or session, so a name a form does not use is ignored there. Datalog also charges
-expanded parameter occurrences. Cypher charges estimated memory for expanded
-primitives and their reports.
+expanded parameter occurrences and staged effects beyond the cost of the input.
+Cypher charges estimated memory for expanded primitives and their reports.
 Materialized write records are capped at 16 MiB per RUN. Socket messages remain
 bounded by `max_message_bytes` and `max_depth`. RUN decoding checks the
 10,000-row limit and charges what the parameters expand to, before

@@ -245,22 +245,38 @@ pub fn stage_with(
     default: Option<Tick>,
     policy: WritePolicy,
 ) -> Result<StagedWrite, WriteError> {
+    stage_with_primitive_limit(tx, form, default, policy, usize::MAX).map(|(staged, _)| staged)
+}
+
+/// Stage with an additional cap on primitive effects, including expansion of
+/// replacement operations. Returns a conservative estimate of the expanded
+/// form's retained size. The text language's own limits still apply.
+pub fn stage_with_primitive_limit(
+    tx: &mut Txn<'_>,
+    form: &WriteTxn,
+    default: Option<Tick>,
+    policy: WritePolicy,
+    max_primitives: usize,
+) -> Result<(StagedWrite, usize), WriteError> {
     let has_set = form.ops.iter().any(|op| matches!(op, WriteOp::Set { .. }));
     let limit = if has_set {
         crate::MAX_WRITE_OPS
     } else {
         usize::MAX
     };
+    let limit = limit.min(max_primitives);
     let mut stager = Stager::for_form(tx, form.at.or(default), policy, limit)?;
     if let Some(mode) = form.concurrency {
         tx.set_concurrency(mode);
     }
     let result = (|| {
-        if form.genesis || (has_set && form.ops.len() > limit) {
+        if form.genesis || form.ops.len() > limit {
             return Err(WriteError {
                 operation: None,
                 cause: if form.genesis {
                     Failure::Genesis
+                } else if limit < crate::MAX_WRITE_OPS {
+                    Failure::OperationLimit(limit)
                 } else {
                     Failure::Limit
                 },
@@ -324,7 +340,8 @@ pub fn stage_with(
                 op => stager.other(tx, kind(op), |tx, fallback| stage_other(tx, op, fallback))?,
             }
         }
-        Ok(stager.finish())
+        let retained = stager.retained_bytes();
+        Ok((stager.finish(), retained))
     })();
     if result.is_err() {
         tx.abort();

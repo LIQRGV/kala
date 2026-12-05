@@ -33,6 +33,8 @@ use crate::names;
 pub fn run(args: &LoadArgs) -> Result<String, CliError> {
     let (fixture, world, force) = (args.fixture.as_path(), args.world.as_path(), args.force);
     let file_name = world_file_name(world)?;
+    kala_core::log::archive::require_writable_path(world)
+        .map_err(|e| CliError::at_path(world, &e))?;
     if file_name == "system.kala" {
         return Err(CliError::User("system is reserved; use `kala user`".into()));
     }

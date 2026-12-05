@@ -372,7 +372,7 @@ fn later_begin(bytes: &[u8], tx: u64) -> Option<usize> {
 pub(super) struct Begin {
     tag: u8,
     pub(super) tx: u64,
-    body_len: u64,
+    pub(super) body_len: u64,
     body_crc: u32,
     /// Whether the record's own checksum matches its first 21 bytes.
     crc_ok: bool,

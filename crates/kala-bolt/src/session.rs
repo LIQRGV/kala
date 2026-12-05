@@ -614,12 +614,12 @@ impl Session<'_> {
             _ => Err(Failure::invalid()),
         }
     }
-    /// BEGIN, in any mode: pins the shared read snapshot (after any
+    /// By default BEGIN pins the shared read snapshot (after any
     /// bookmark wait) and nothing else. Whether the transaction may write
     /// is decided when a write form arrives (`write_allowed`), and the
     /// writable handle and its slot are taken then (`Transaction::writer`):
     /// drivers begin in write mode by default, also for reads, on `system`
-    /// and against a read-only server.
+    /// and against a read-only server. Pessimistic BEGIN takes the writer lock eagerly.
     fn begin(&mut self, extra: &Map) -> Result<Value, Failure> {
         let name = self.registry.name(self.requested(extra)?)?.to_owned();
         let options = Options::parse(extra, &name, self.config)?;
@@ -631,13 +631,47 @@ impl Session<'_> {
                 "read or write privilege is required",
             ));
         }
+        if options.pessimistic {
+            self.write_allowed(&name, options.read_only)?;
+        }
         self.registry.require(&name)?;
         let now = Instant::now();
-        let snapshot = Snapshot::Read(self.registry.at_least(
+        let begun = self.registry.at_least(
             &name,
             options.bookmark,
             self.config.busy_timeout.min(options.timeout),
-        )?);
+        )?;
+        let deadline = now + options.timeout;
+        let snapshot = if options.pessimistic {
+            let account = format!("{}@{}", identity.principal, identity.host);
+            let slot = self
+                .registry
+                .write_slot(self.config.max_write_transactions, &account)?;
+            let remaining = || {
+                self.config
+                    .busy_timeout
+                    .min(deadline.saturating_duration_since(Instant::now()))
+            };
+            let mut writer = self.registry.open_writer(&name, remaining())?;
+            writer.set_busy_timeout(remaining());
+            let mut tx = writer
+                .into_locked_transaction()
+                .map_err(|e| write::store_error(e, true))?;
+            if tx.snapshot_tx() < begun.latest_tx() {
+                return Err(Failure::new(
+                    write::CONFLICT,
+                    "the world changed; run the transaction again",
+                ));
+            }
+            tx.with(|t| {
+                t.set_concurrency(options.concurrency);
+                t.set_deadline(deadline);
+                t.set_schema_additions_only(!identity.permits_admin(&name));
+            });
+            Snapshot::Write(Box::new(tx), slot)
+        } else {
+            Snapshot::Read(begun)
+        };
         self.transaction = Some(Transaction {
             snapshot,
             db: name,
@@ -647,11 +681,11 @@ impl Session<'_> {
             bytes: 0,
             queried: false,
             summary_reads: false,
-            mode_set: false,
+            mode_set: options.pessimistic,
             cypher_forms: Vec::new(),
             server_statement: false,
             pending: crate::reads::Reads::default(),
-            deadline: now + options.timeout,
+            deadline,
             idle_deadline: Instant::now() + self.config.tx_idle_timeout,
         });
         if self
@@ -753,6 +787,12 @@ impl Session<'_> {
             self.registry.name(requested)?.to_owned()
         };
         let options = Options::parse(extra, &name, self.config)?;
+        if options.pessimistic {
+            return Err(Failure::new(
+                INVALID,
+                "pessimistic concurrency requires BEGIN metadata",
+            ));
+        }
         let identity = self.identity.as_ref().ok_or_else(Failure::invalid)?;
         let read = identity.permits_read(&name);
         let write_grant = identity.permits_write(&name);
@@ -993,11 +1033,18 @@ impl Session<'_> {
         held: write::Privileges,
         flag: &AtomicBool,
     ) -> Result<query::Output, Failure> {
-        use kala_lang::write::{compile_statement, run_statement, stage_statement};
+        use kala_lang::write::{compile_statement, run_statement, stage_statement_with_limit};
         let fields = statement.fields();
         let rw = statement.has_reading_part() || !fields.is_empty();
         let prior = self.transaction.as_ref().map_or(0, |tx| tx.forms.len());
-        write::admit_needs(statement.requires_read(), false, false, prior, held)?;
+        write::admit_needs(
+            statement.requires_read(),
+            false,
+            false,
+            prior,
+            self.config.max_transaction_forms,
+            held,
+        )?;
         let deadline = self
             .transaction
             .as_ref()
@@ -1025,6 +1072,7 @@ impl Session<'_> {
                 .map_err(|e| write::statement_error(e, held.read))?;
             let params = query::parameters(world, compiled.parameter_kinds(), given, policy)?;
             let run = kala_query::RunOptions::new(limits)
+                .with_result_rows(self.config.max_write_rows)
                 .with_cancel(flag)
                 .with_deadline(deadline);
             let input = query::until(deadline, |_| {
@@ -1033,7 +1081,7 @@ impl Session<'_> {
             })?;
             Ok::<_, Failure>((params, input))
         };
-        let input_bytes = write_input_bytes(text_len, given)?;
+        let input_bytes = write_input_bytes(text_len, given, self.config.max_transaction_bytes)?;
         let full = kala_query::Limits::default();
         if let Some(tx) = &mut self.transaction {
             let account = self
@@ -1041,15 +1089,25 @@ impl Session<'_> {
                 .as_ref()
                 .map(|id| format!("{}@{}", id.principal, id.host))
                 .ok_or_else(Failure::invalid)?;
-            write::charge(&mut tx.bytes, input_bytes)?;
+            write::charge(
+                &mut tx.bytes,
+                input_bytes,
+                self.config.max_transaction_bytes,
+            )?;
             let (params, input) = prepare(tx.read_view()?, full)?;
             // Pin BEGIN even for the one empty input row of a blind CREATE.
             // A later MATCH reads that same snapshot.
             tx.record(input.reads(), rw);
             let owned = tx.writer(self.registry, self.config, &account, held.admin)?;
             let (output, staged, retained_bytes) = owned.with(|t| {
-                let result = stage_statement(t, statement, input, &params)
-                    .map_err(|e| write::statement_error(e, held.read))?;
+                let result = stage_statement_with_limit(
+                    t,
+                    statement,
+                    input,
+                    &params,
+                    self.config.max_write_primitives,
+                )
+                .map_err(|e| write::statement_error(e, held.read))?;
                 let output = query::render(
                     query::RenderWorld::Staged(t),
                     fields,
@@ -1061,7 +1119,11 @@ impl Session<'_> {
                 )?;
                 Ok::<_, Failure>((output, result.staged, result.retained_bytes))
             })?;
-            write::charge(&mut tx.bytes, retained_bytes)?;
+            write::charge(
+                &mut tx.bytes,
+                retained_bytes,
+                self.config.max_transaction_bytes,
+            )?;
             self.run_type = if rw {
                 "rw"
             } else if statement.schema_only() {
@@ -1144,7 +1206,7 @@ impl Session<'_> {
                             (params, input.with_stage_limits(full))
                         }
                     };
-                    let mut staged = stage_statement(&mut tx, statement, input, &params)
+                    let mut staged = stage_statement_with_limit(&mut tx, statement, input, &params, self.config.max_write_primitives)
                         .map_err(|e| write::statement_error(e, held.read))?;
                     // Render RETURN from the staged transaction before the
                     // durable append, under the limits the real rendering
@@ -1153,7 +1215,7 @@ impl Session<'_> {
                     // only be a few digits wider (a commit renumbering over
                     // another process's writes), hence the margin.
                     let mut total = input_bytes;
-                    write::charge(&mut total, staged.retained_bytes)?;
+                    write::charge(&mut total, staged.retained_bytes, self.config.max_transaction_bytes)?;
                     if !fields.is_empty() {
                         query::render(
                             query::RenderWorld::Staged(&tx),
@@ -1229,7 +1291,7 @@ impl Session<'_> {
         options: &Options,
         read: bool,
     ) -> Result<query::Output, Failure> {
-        let input_bytes = write_input_bytes(text.len(), given)?;
+        let input_bytes = write_input_bytes(text.len(), given, self.config.max_transaction_bytes)?;
         let templates = kala_lang::write::prepare_write_forms(text)
             .map_err(write::parse_error)?
             .collect::<Result<Vec<_>, _>>()
@@ -1293,24 +1355,39 @@ impl Session<'_> {
         let max_message = self.config.max_message_bytes;
         let max_depth = self.config.max_depth;
         if let Some(tx) = &mut self.transaction {
-            write::charge(&mut tx.bytes, input_bytes)?;
+            write::charge(
+                &mut tx.bytes,
+                input_bytes,
+                self.config.max_transaction_bytes,
+            )?;
             for (index, template) in templates.iter().enumerate() {
                 write::admit(
                     template.prototype(),
-                    tx.forms.len() + index + usize::from(tx.mode_set),
+                    tx.forms.len() + index,
+                    self.config.max_transaction_forms,
+                    tx.mode_set,
                     held,
                 )?;
             }
-            let mut remaining = write::MAX_STAGED_BYTES - tx.bytes;
+            let mut remaining = self.config.max_transaction_bytes - tx.bytes;
+            // Source text already covers the ordinary literal effects. Charge
+            // the extra retained state when a small request expands at staging.
+            let mut covered = input_bytes;
             let mut data = false;
             for (index, template) in templates.iter().enumerate() {
                 let expires = tx.deadline;
                 let owned = tx.writer(self.registry, self.config, &account, held.admin)?;
-                let staged = owned.with(|t| {
+                let (staged, retained) = owned.with(|t| {
                     t.set_deadline(expires);
                     let form = bind(t.base_world(), template, &mut remaining)?;
-                    write::stage(t, &form, read)
+                    write::stage(t, &form, read, self.config.max_write_primitives)
                 })?;
+                write::consume(
+                    &mut remaining,
+                    retained.saturating_sub(covered),
+                    self.config.max_transaction_bytes,
+                )?;
+                covered = covered.saturating_sub(retained);
                 data |= staged.ops.iter().any(|op| write::writes_data(op.kind));
                 // Label using the transaction so provisional node types resolve.
                 owned.with(|t| {
@@ -1326,7 +1403,7 @@ impl Session<'_> {
                 })?;
                 tx.forms.push(staged);
             }
-            tx.bytes = write::MAX_STAGED_BYTES - remaining;
+            tx.bytes = self.config.max_transaction_bytes - remaining;
             self.run_type = if tx.summary_reads {
                 "rw"
             } else if data {
@@ -1337,7 +1414,13 @@ impl Session<'_> {
         } else {
             // Each form is its own transaction, the first of it.
             for template in &templates {
-                write::admit(template.prototype(), 0, held)?;
+                write::admit(
+                    template.prototype(),
+                    0,
+                    self.config.max_transaction_forms,
+                    false,
+                    held,
+                )?;
             }
             let deadline = self.started + options.timeout;
             let mut summary = write::Summary::new(self.config.max_message_bytes);
@@ -1348,7 +1431,7 @@ impl Session<'_> {
                     .min(deadline.saturating_duration_since(Instant::now())),
                 options.bookmark,
                 |world| {
-                    let mut remaining = write::MAX_STAGED_BYTES - input_bytes;
+                    let mut remaining = self.config.max_transaction_bytes - input_bytes;
                     let mut committed = 0;
                     for (index, template) in templates.iter().enumerate() {
                         let prior = committed;
@@ -1361,7 +1444,19 @@ impl Session<'_> {
                             tx.set_deadline(deadline);
                             tx.set_schema_additions_only(!held.admin);
                             let form = bind(tx.base_world(), template, &mut remaining)?;
-                            let staged = write::stage(&mut tx, &form, read)?;
+                            let (staged, retained) = write::stage(
+                                &mut tx,
+                                &form,
+                                read,
+                                self.config.max_write_primitives,
+                            )?;
+                            // Each auto-commit form releases its expanded staged state at commit.
+                            let mut available = remaining;
+                            write::consume(
+                                &mut available,
+                                retained.saturating_sub(input_bytes),
+                                self.config.max_transaction_bytes,
+                            )?;
                             // Check record size before durable append; final IDs have fixed encoding bounds.
                             let mut preview = write::output();
                             let mut preview_ops = staged.ops.clone();
@@ -1517,11 +1612,15 @@ impl Session<'_> {
 /// it as everywhere else.
 const UNDER_WRITER_STEPS: u64 = 1_000_000;
 
-fn write_input_bytes(text: usize, params: &Map) -> Result<usize, Failure> {
+fn write_input_bytes(text: usize, params: &Map, limit: usize) -> Result<usize, Failure> {
     let mut total = text;
-    let bytes = crate::packstream::map_size(params, write::MAX_STAGED_BYTES)
-        .map_err(|_| Failure::new(INVALID, "parameters exceed the 16 MiB transaction limit"))?;
-    write::charge(&mut total, bytes)?;
+    let bytes = crate::packstream::map_size(params, limit).map_err(|_| {
+        Failure::new(
+            INVALID,
+            format!("parameters exceed the {limit}-byte transaction limit"),
+        )
+    })?;
+    write::charge(&mut total, bytes, limit)?;
     Ok(total)
 }
 

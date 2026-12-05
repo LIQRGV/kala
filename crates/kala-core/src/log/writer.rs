@@ -447,6 +447,8 @@ pub(crate) struct Scanned {
 /// by the recovery rules: fails as [`read_log`](super::read_log) does.
 /// Takes no lock and modifies nothing.
 pub(crate) fn scan_file(mut file: &File) -> Result<Scanned, Error> {
+    #[cfg(feature = "test-hooks")]
+    super::fire_hook(super::LogHook::FullJournalScan);
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = read_to_len(file)?;
     let Scan {
@@ -462,6 +464,94 @@ pub(crate) fn scan_file(mut file: &File) -> Result<Scanned, Error> {
         cause: cause.filter(|_| !rest.is_empty()),
         rest,
     })
+}
+
+/// Authenticate the same source bytes that are matched to the kept history.
+/// A long-lived handle may predate on-disk damage far behind its chain tip.
+pub(crate) fn checkpoint_digest(
+    mut file: &File,
+    tip: ChainTip,
+    history: &[crate::world::EntryInfo],
+) -> Result<[u8; 32], Error> {
+    if file.metadata()?.len() < tip.end {
+        return Err(Error::LogDiverged);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    // Keep at most one transaction's encoded and decoded records at a time.
+    let mut input = std::io::BufReader::new(file.take(tip.end));
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut header = [0; HEADER_LEN];
+    input.read_exact(&mut header)?;
+    check_header(&header)?;
+    digest.update(&header);
+    let mut from = ScanFrom {
+        offset: HEADER_LEN as u64,
+        next_entry: 1,
+        next_tx: 0,
+        link: super::header_checksum(),
+    };
+    let mut known = history.iter();
+    let mut last = None;
+    let mut bytes = Vec::new();
+    while from.offset < tip.end {
+        let mut begin = [0; BEGIN_LEN];
+        input.read_exact(&mut begin)?;
+        let super::scan::BeginStep::Begin(record, _) = super::scan::begin_step(&begin) else {
+            return Err(Error::LogDiverged);
+        };
+        let len = record
+            .body_len
+            .checked_add(BEGIN_LEN as u64)
+            .filter(|len| *len <= tip.end - from.offset)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(Error::LogDiverged)?;
+        bytes.clear();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(std::io::Error::other)?;
+        bytes.extend_from_slice(&begin);
+        bytes.resize(len, 0);
+        input.read_exact(&mut bytes[BEGIN_LEN..])?;
+        let txn = scan_txns(&bytes, from)?;
+        let validated = txn.tip.ok_or(Error::LogDiverged)?;
+        if txn.valid_len != len
+            || !txn.entries.iter().all(|entry| {
+                known.next().is_some_and(|expected| {
+                    entry.id == expected.id
+                        && entry.body == expected.body
+                        && expected.tx == validated.tx
+                })
+            })
+        {
+            return Err(Error::LogDiverged);
+        }
+        digest.update(&bytes);
+        from = ScanFrom {
+            offset: validated.end,
+            next_tx: validated.tx.0 + 1,
+            next_entry: from.next_entry + txn.entries.len() as u64,
+            link: validated.checksum,
+        };
+        last = Some(validated);
+    }
+    if last != Some(tip) || known.next().is_some() {
+        return Err(Error::LogDiverged);
+    }
+    Ok(digest
+        .finish()
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 is 32 bytes"))
+}
+
+/// Tentative lock-free tail read during open, or one under the caller's settle
+/// lock. A tentative result goes through the same settling path as a full scan.
+pub(crate) fn scan_after_checkpoint(
+    file: &File,
+    tip: &ChainTip,
+    next_entry: u64,
+) -> Result<Tail, Error> {
+    read_tail(file, tip, next_entry, true, Duration::ZERO)
 }
 
 /// How long an explicit catch-up (`World::catch_up`) waits for the shared
@@ -485,9 +575,26 @@ pub(crate) struct LogFile(File);
 pub(crate) struct SettleLock<'f>(#[allow(dead_code)] ReadLock<'f>);
 
 impl LogFile {
+    pub(crate) fn names_path(&self, path: &Path) -> Result<bool, Error> {
+        names_file(path, &self.0)
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.0
+    }
+
     /// Opens the log file at `path` for reading, as a regular file only.
     pub(crate) fn open(path: &Path) -> Result<LogFile, Error> {
         Ok(LogFile(open_regular(path, OpenOptions::new().read(true))?))
+    }
+
+    /// Copy one settled image from this descriptor, excluding writes that may
+    /// still roll back. Release the shared lock before decoding or output I/O.
+    pub(super) fn settled_bytes(&self) -> Result<Vec<u8>, Error> {
+        let _held = self
+            .settle_lock(DEFAULT_BUSY_TIMEOUT)?
+            .ok_or(Error::WorldLocked)?;
+        read_to_len(&self.0)
     }
 
     /// [`scan_file`] of this file.
@@ -544,11 +651,16 @@ pub(crate) struct LogWriter {
 }
 
 impl LogWriter {
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
     /// Creates a new log file at `path` (failing if anything exists there)
     /// holding the header and `genesis`, the encoded genesis transaction
     /// tx#0 (see [`encode_txn`](super::encode_txn)), and makes it durable: the file's data and
     /// the directory entry are fsynced.
     pub(crate) fn create(path: &Path, genesis: &EncodedTxn) -> Result<LogWriter, Error> {
+        super::archive::require_writable_path(path)?;
         let mut buf = Vec::with_capacity(HEADER_LEN + genesis.bytes.len());
         buf.extend_from_slice(&LOG_MAGIC);
         buf.extend_from_slice(&LOG_FORMAT_VERSION.to_le_bytes());
@@ -591,6 +703,7 @@ impl LogWriter {
     /// are the bytes appended after. `append` without `create` never
     /// creates the file.
     pub(crate) fn open_file(path: &Path, busy_timeout: Duration) -> Result<LogWriter, Error> {
+        super::archive::require_writable_path(path)?;
         let file = Arc::new(open_regular(
             path,
             OpenOptions::new().read(true).append(true),
@@ -604,14 +717,6 @@ impl LogWriter {
             busy_timeout,
             faults: ArmedFaults::default(),
         })
-    }
-
-    /// Reads the whole file as it is now and judges it by the recovery
-    /// rules (see [`scan_file`]). Without the writer lock the result is a
-    /// first look that the caller settles under it; with it, it is the
-    /// file's state.
-    pub(crate) fn scan(&self) -> Result<Scanned, Error> {
-        scan_file(&self.file)
     }
 
     /// Puts the writer at the end of the committed log a scan found: `tip`

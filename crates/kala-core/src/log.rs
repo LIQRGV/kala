@@ -259,6 +259,7 @@ use crate::world::{Op, TxId};
 
 // One submodule per responsibility; everything other modules use is
 // re-exported here, so paths stay `crate::log::…`.
+pub mod archive;
 mod decode; // payload bytes -> `LogEntry`
 mod encode; // `NewEntry`s -> one transaction's bytes
 mod fault; // injected append failures (test hooks)
@@ -276,7 +277,8 @@ pub(crate) use fault::{fire as fire_hook, read_settle_wait};
 pub(crate) use file::read_log_file;
 pub(crate) use survey::{SurveyedTxn, TaggedFinding, survey};
 pub(crate) use writer::{
-    CATCH_UP_WAIT, LogFile, LogWriter, READ_SETTLE_WAIT, Tail, WriterLock, file_len, read_tail_at,
+    CATCH_UP_WAIT, LogFile, LogWriter, READ_SETTLE_WAIT, Tail, WriterLock, checkpoint_digest,
+    file_len, read_tail_at, scan_after_checkpoint, scan_file,
 };
 pub use writer::{DEFAULT_BUSY_TIMEOUT, with_file_lock};
 
@@ -297,11 +299,22 @@ pub const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 
 /// A log entry's position in the whole log: 1, 2, 3, ... in log order,
 /// never reused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+)]
 pub struct EntryId(pub u64);
 
 /// What one log entry says.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub enum EntryBody {
     /// A schema revision or world setting, in operation order.
     Schema(SchemaEdit),

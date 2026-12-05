@@ -766,6 +766,14 @@ impl Registry {
             .or(self.default.as_deref())
             .ok_or_else(|| Failure::new(DATABASE, "no default database; specify a database name"))
     }
+    pub(crate) fn serves_system(&self) -> bool {
+        matches!(self.system, SystemDb::Serve)
+    }
+
+    pub(crate) fn checkpoint_paths(&self) -> Vec<PathBuf> {
+        self.snapshot().values().map(|db| db.path.clone()).collect()
+    }
+
     /// Registry names only: does not open any world. Inside the listing
     /// window, or if the directory can't be listed, these are the worlds
     /// registered so far; it never waits.

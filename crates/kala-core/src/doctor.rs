@@ -635,7 +635,7 @@ fn resolved_pair<'i, V: Clone>(
 
 /// [`compare`] for a main index (or its precisions): every key ends in its
 /// `^tx`, which tags its findings for `since`.
-fn compare_main<V: PartialEq + Debug>(
+fn compare_main<V: Clone + PartialEq + Debug>(
     index: IndexName,
     (stored, rebuilt): Pair<'_, V>,
     describe: fn(&[u8]) -> Option<String>,
@@ -653,7 +653,7 @@ fn compare_main<V: PartialEq + Debug>(
 /// lacks holds the entry its own world's main index has there. Only the
 /// `since` tag reads the stored main index; rows are never compared
 /// across indexes.
-fn compare_latest<V: PartialEq + Debug>(
+fn compare_latest<V: Clone + PartialEq + Debug>(
     index: IndexName,
     (stored, rebuilt): Pair<'_, V>,
     describe: fn(&[u8]) -> Option<String>,
@@ -685,7 +685,7 @@ fn resolved<'i, V: Clone>(
 /// decode (`describe` gives `None`) is [`Finding::IndexDecode`] and left out
 /// of the comparison; every extra, different or missing row is
 /// [`Finding::IndexMismatch`], tagged with `tx_of` its key.
-fn compare<V: PartialEq + Debug>(
+fn compare<V: Clone + PartialEq + Debug>(
     index: IndexName,
     stored: &OrderedMap<V>,
     rebuilt: &OrderedMap<V>,

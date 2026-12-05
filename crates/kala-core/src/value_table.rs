@@ -52,6 +52,30 @@ pub(crate) struct ValueTable {
     next_ordinal: HashMap<u64, u64>,
 }
 
+// Store each long string once. Loading restores the shared allocation and
+// the ordinal counters used when a later transaction interns a new value.
+impl borsh::BorshSerialize for ValueTable {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        self.by_ref.serialize(writer)
+    }
+}
+
+impl borsh::BorshDeserialize for ValueTable {
+    fn deserialize_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let by_ref = HashMap::<ValueRef, Arc<[u8]>>::deserialize_reader(reader)?;
+        let mut table = ValueTable {
+            by_ref,
+            ..Self::default()
+        };
+        for (&reference, encoding) in &table.by_ref {
+            table.by_encoding.insert(Arc::clone(encoding), reference);
+            let next = table.next_ordinal.entry(reference.hash).or_default();
+            *next = (*next).max(u64::from(reference.ordinal) + 1);
+        }
+        Ok(table)
+    }
+}
+
 impl ValueTable {
     /// Whether the table holds no value.
     pub(crate) fn is_empty(&self) -> bool {

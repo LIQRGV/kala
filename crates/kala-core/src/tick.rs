@@ -10,7 +10,18 @@
 /// A point on the story timeline.
 ///
 /// Ordering is numeric, matching the byte order of [`Tick::encode`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+)]
 pub struct Tick(pub i64);
 
 /// Flipping the sign bit maps `i64::MIN..=i64::MAX` onto `0..=u64::MAX`
@@ -52,7 +63,9 @@ impl Tick {
 /// display layers ("sometime in -208"). It is never part of an index key:
 /// queries treat the tick as exact, and the no-op and same-tick rules ignore
 /// it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Default, borsh::BorshSerialize, borsh::BorshDeserialize,
+)]
 pub enum Precision {
     /// The tick is exact (the default).
     #[default]

@@ -116,6 +116,21 @@ fn parse_param(s: &str) -> Result<(String, String), String> {
 pub enum Command {
     /// Write a replayable world script.
     Dump(DumpArgs),
+    /// Capture all discoverable worlds into a new private backup directory.
+    Backup(DirectoryTransferArgs),
+    /// Verify and replay a backup into a new server directory.
+    Restore(DirectoryTransferArgs),
+    /// Archive journal transactions following a verified base or previous segment.
+    Archive(ArchiveArgs),
+    /// Rebuild a copy of a server directory using the current log format.
+    Upgrade(DirectoryTransferArgs),
+    /// Save derived indexes for a world.
+    Checkpoint { world: PathBuf },
+    /// Manage persistent settings for an accounts-enabled server.
+    #[command(subcommand)]
+    Config(ConfigAction),
+    /// Recover a world up to an inclusive transaction using an archived chain.
+    Recover(RecoverArgs),
     /// Create an empty world, optionally declaring its genesis schema.
     Create(CreateArgs),
     /// Export a JSON snapshot at a tick and canon.
@@ -123,7 +138,7 @@ pub enum Command {
     /// Show schema definitions and settings at a canon.
     Schema(SchemaArgs),
     /// Serve read-only Cypher and Datalog queries over Bolt 5.
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Manage the server directory's accounts and database privileges.
     User(UserArgs),
     /// Build a world file from a YAML fixture.
@@ -166,6 +181,54 @@ pub struct DumpArgs {
     pub all: bool,
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigAction {
+    List {
+        dir: PathBuf,
+    },
+    Set {
+        dir: PathBuf,
+        key: String,
+        value: String,
+    },
+    Reset {
+        dir: PathBuf,
+        key: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct DirectoryTransferArgs {
+    pub source: PathBuf,
+    #[arg(short = 'o', long, value_name = "NEW_DIRECTORY")]
+    pub output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ArchiveArgs {
+    pub world: PathBuf,
+    #[arg(long, requires = "output", required_unless_present = "directory")]
+    pub after: Option<PathBuf>,
+    #[arg(short = 'o', long, requires = "after")]
+    pub output: Option<PathBuf>,
+    /// Maintain an automatically named base and segments in this directory.
+    #[arg(long, conflicts_with_all = ["after", "output"])]
+    pub directory: Option<PathBuf>,
+    /// Keep archiving new commits until the process stops.
+    #[arg(long, requires = "directory")]
+    pub follow: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverArgs {
+    pub base: PathBuf,
+    pub segments: Vec<PathBuf>,
+    #[arg(long)]
+    pub through: u64,
+    #[arg(short = 'o', long)]
+    pub output: PathBuf,
 }
 
 // `kala create`.
@@ -231,6 +294,26 @@ pub struct ServeArgs {
     pub insecure_allow_plaintext: bool,
     #[arg(long)]
     pub default_db: Option<String>,
+    /// Mounted primary server directory for asynchronous standby replication.
+    #[arg(long, requires = "read_only", requires = "default_db")]
+    pub standby_from: Option<PathBuf>,
+    /// Journal growth in bytes to trigger a checkpoint.
+    #[arg(long)]
+    pub checkpoint_log_size: Option<u64>,
+    /// Checkpoint interval in seconds for dirty worlds.
+    #[arg(long)]
+    pub checkpoint_interval: Option<u64>,
+    /// Flush dirty world indexes on shutdown.
+    #[arg(long, action = clap::ArgAction::Set)]
+    pub checkpoint_on_shutdown: Option<bool>,
+    #[arg(long)]
+    pub max_write_rows: Option<usize>,
+    #[arg(long)]
+    pub max_write_primitives: Option<usize>,
+    #[arg(long)]
+    pub max_transaction_forms: Option<usize>,
+    #[arg(long)]
+    pub max_transaction_bytes: Option<usize>,
     /// Maximum simultaneous client connections.
     #[arg(long, default_value_t = 64)]
     pub max_connections: usize,

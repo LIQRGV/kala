@@ -87,9 +87,10 @@ impl Staging {
                 // Some file systems (FAT, exFAT, some network mounts) have no
                 // hard links: publish with an exclusive create and a copy,
                 // still never clobbering, and remove a partial copy on error.
-                Err(_) if atomic_only => {
-                    return Err(CliError::User(
-                        "restoring an accounts database needs a file system with hard links".into(),
+                Err(e) if atomic_only => {
+                    return Err(CliError::io(
+                        e.kind(),
+                        format!("cannot publish a hard link atomically: {e}"),
                     ));
                 }
                 Err(_) => copy_new(&self.path, target)?,

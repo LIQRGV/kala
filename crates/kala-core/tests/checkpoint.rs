@@ -1,0 +1,297 @@
+//! Checkpoint snapshots must preserve the entire author timeline, and a
+//! disposable sidecar must never conceal damage to, or change, the journal.
+use kala_core::{Correction, DoctorOptions, Tick, TxId, Value, World, doctor};
+use kala_fixture::load_fixture_to;
+use std::fs;
+
+const SEED: &str = r#"
+schema:
+  node_types: [PERSON]
+  attributes:
+    - {name: name, type: string}
+    - {name: note, type: string, indexed: false}
+    - {name: knows, type: ref, direction: bidirectional, cardinality: many}
+entities:
+  PERSON: [a, b]
+transactions:
+  - tick: -45
+    ops:
+      - {assert: [a, name, First], label: first, precision: year}
+      - assert: [a, knows, b]
+      - assert: [a, note, This note lives in the value table]
+  - ops:
+      - correct: first
+        replace: {value: Second}
+"#;
+
+#[test]
+fn historical_state_tail_and_further_writes_match_full_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let mut writer = load_fixture_to(SEED, &path).unwrap();
+    let a = writer.entity_by_handle("a").unwrap();
+    let note = writer
+        .assert(a, "name", Value::Str("Tail".into()), Some(Tick(60)))
+        .unwrap()
+        .entries[0];
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(writer.checkpoint().unwrap(), bytes.len() as u64);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(World::checkpoint_offset(&path), Some(bytes.len() as u64));
+    assert_eq!(World::open(&path).unwrap().replayed_commits(), 0);
+    writer.correct(note, Correction::Delete).unwrap();
+    let reader = World::open_read_only(&path).unwrap();
+    let mut resumed = World::open(&path).unwrap();
+    for world in [&reader, &resumed] {
+        assert_eq!(world.replayed_commits(), 1);
+        assert_eq!(
+            world.entries().collect::<Vec<_>>(),
+            writer.entries().collect::<Vec<_>>()
+        );
+        assert_eq!(world.index_dump(), writer.index_dump());
+        assert!(doctor(world, &DoctorOptions::default()).errors().is_empty());
+        for (canon, name) in [(2, "First"), (3, "Second")] {
+            assert_eq!(
+                world
+                    .at_canon(TxId(canon))
+                    .as_of(a, "name", Tick(-40))
+                    .unwrap(),
+                [Value::Str(name.into())]
+            );
+        }
+    }
+    let c = resumed.create_entity("PERSON", Some("c")).unwrap();
+    resumed
+        .assert(a, "knows", Value::Ref(c), Some(Tick(1)))
+        .unwrap();
+    let reference = dir.path().join("full.kala");
+    fs::copy(&path, &reference).unwrap();
+    let full = World::open_read_only(&reference).unwrap();
+    assert_eq!(resumed.index_dump(), full.index_dump());
+    assert_eq!(
+        resumed.entries().collect::<Vec<_>>(),
+        full.entries().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn invalid_generation_falls_back_to_previous_then_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let mut writer = load_fixture_to(SEED, &path).unwrap();
+    writer.checkpoint().unwrap();
+    writer.create_entity("PERSON", Some("later")).unwrap();
+    let reader = World::open_read_only(&path).unwrap();
+    reader.checkpoint().unwrap();
+    let newer = dir.path().join("world.kala.checkpoint.1");
+    let older = dir.path().join("world.kala.checkpoint.0");
+    let mut damaged = fs::read(&newer).unwrap();
+    *damaged.last_mut().unwrap() ^= 4;
+    fs::write(newer, damaged).unwrap();
+    assert_eq!(World::open_read_only(&path).unwrap().replayed_commits(), 1);
+    fs::write(older, b"truncated").unwrap();
+    let full = World::open(&path).unwrap();
+    assert_eq!(full.replayed_commits(), writer.latest_tx().0);
+    assert_eq!(full.index_dump(), writer.index_dump());
+}
+
+#[test]
+fn checkpoint_does_not_conceal_changed_journal_or_follow_foreign_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let w = load_fixture_to(SEED, &path).unwrap();
+    w.checkpoint().unwrap();
+    let other = dir.path().join("other.kala");
+    let fresh = load_fixture_to(&SEED.replace("First", "Other"), &other).unwrap();
+    fs::copy(
+        dir.path().join("world.kala.checkpoint.0"),
+        dir.path().join("other.kala.checkpoint.0"),
+    )
+    .unwrap();
+    let open = World::open_read_only(&other).unwrap();
+    assert_eq!(open.replayed_commits(), fresh.latest_tx().0);
+    assert_eq!(open.index_dump(), fresh.index_dump());
+    // Corrupt the body of the genesis, well before the checkpointed commit.
+    let mut journal = fs::read(&path).unwrap();
+    journal[40] ^= 1;
+    fs::write(&path, journal).unwrap();
+    assert!(World::open_read_only(&path).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn nonprivate_sidecar_is_ignored() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let w = load_fixture_to(SEED, &path).unwrap();
+    w.checkpoint().unwrap();
+    let slot = dir.path().join("world.kala.checkpoint.0");
+    assert_eq!(
+        fs::metadata(&slot).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::set_permissions(slot, fs::Permissions::from_mode(0o666)).unwrap();
+    assert_eq!(
+        World::open(&path).unwrap().replayed_commits(),
+        w.latest_tx().0
+    );
+}
+
+#[test]
+fn private_reads_overlay_the_sorted_base_and_rollback_discards_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let w = load_fixture_to(SEED, &path).unwrap();
+    w.checkpoint().unwrap();
+    let mut txn = World::open(&path).unwrap().into_transaction();
+    let a = w.entity_by_handle("a").unwrap();
+    let at = Tick(7);
+    txn.with(|t| {
+        t.retract(a, "name", Value::Str("Second".into()), Some(at))?;
+        t.assert(a, "name", Value::Str("Private".into()), Some(at))
+    })
+    .unwrap();
+    assert_eq!(
+        txn.read_view().unwrap().as_of(a, "name", at).unwrap(),
+        [Value::Str("Private".into())]
+    );
+    assert_eq!(
+        txn.world().as_of(a, "name", at).unwrap(),
+        [Value::Str("Second".into())]
+    );
+    assert_eq!(
+        World::open_read_only(&path)
+            .unwrap()
+            .as_of(a, "name", at)
+            .unwrap(),
+        [Value::Str("Second".into())]
+    );
+    drop(txn);
+    assert_eq!(World::open(&path).unwrap().index_dump(), w.index_dump());
+}
+
+#[test]
+fn publication_process_exit_leaves_a_complete_generation() {
+    use kala_core::log::{LogHook, on_log_hook};
+    const PATH_VAR: &str = "KALA_TEST_CHECKPOINT_CRASH_WORLD";
+    const STAGE_VAR: &str = "KALA_TEST_CHECKPOINT_CRASH_STAGE";
+    if let Some(path) = std::env::var_os(PATH_VAR) {
+        let stage = std::env::var(STAGE_VAR).unwrap();
+        let hook = match stage.as_str() {
+            "synced" => LogHook::CheckpointSynced,
+            "published" => LogHook::CheckpointPublished,
+            _ => panic!("unknown stage"),
+        };
+        on_log_hook(hook, || std::process::exit(72));
+        World::open_read_only(path.as_ref())
+            .unwrap()
+            .checkpoint()
+            .unwrap();
+        panic!("checkpoint publication did not reach the fault");
+    }
+    for stage in ["synced", "published"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.kala");
+        let mut writer = load_fixture_to(SEED, &path).unwrap();
+        writer.checkpoint().unwrap();
+        writer.create_entity("PERSON", Some("later")).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "publication_process_exit_leaves_a_complete_generation",
+            ])
+            .env(PATH_VAR, &path)
+            .env(STAGE_VAR, stage)
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(72),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        let recovered = World::open_read_only(&path).unwrap();
+        assert_eq!(recovered.replayed_commits(), u64::from(stage == "synced"));
+        assert_eq!(recovered.index_dump(), writer.index_dump());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(World::invalid_checkpoints(&path).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn damage_before_the_tip_refuses_publication_from_an_existing_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let writer = load_fixture_to(SEED, &path).unwrap();
+    let mut journal = fs::read(&path).unwrap();
+    journal[40] ^= 1;
+    fs::write(&path, &journal).unwrap();
+    assert!(writer.checkpoint().is_err());
+    assert!(World::checkpoint_offset(&path).is_none());
+    assert!(World::open_read_only(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), journal);
+}
+
+#[test]
+fn repeating_a_checkpoint_repairs_its_slot_and_preserves_the_older_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let old = dir.path().join("world.kala.checkpoint.0");
+    let new = dir.path().join("world.kala.checkpoint.1");
+    let mut writer = load_fixture_to(SEED, &path).unwrap();
+    writer.checkpoint().unwrap();
+    let old_bytes = fs::read(&old).unwrap();
+    writer.create_entity("PERSON", Some("later")).unwrap();
+    writer.checkpoint().unwrap();
+    let new_bytes = fs::read(&new).unwrap();
+    let mut bad = new_bytes.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    fs::write(&new, bad).unwrap();
+    writer.checkpoint().unwrap();
+    assert_eq!(fs::read(old).unwrap(), old_bytes);
+    assert_eq!(fs::read(new).unwrap(), new_bytes);
+    assert!(World::invalid_checkpoints(&path).unwrap().is_empty());
+}
+
+#[test]
+fn checkpoint_opens_decode_only_the_tail() {
+    use kala_core::log::{LogHook, on_log_hook};
+    use std::{cell::Cell, rc::Rc};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let mut world = load_fixture_to(SEED, &path).unwrap();
+    world.checkpoint().unwrap();
+    world.create_entity("PERSON", Some("later")).unwrap();
+    let seen = Rc::new(Cell::new(false));
+    let observed = Rc::clone(&seen);
+    on_log_hook(LogHook::FullJournalScan, move || observed.set(true));
+    assert_eq!(World::open_read_only(&path).unwrap().replayed_commits(), 1);
+    assert!(!seen.get());
+    assert_eq!(World::open(&path).unwrap().replayed_commits(), 1);
+    assert!(!seen.get());
+    fs::remove_file(dir.path().join("world.kala.checkpoint.0")).unwrap();
+    assert_eq!(
+        World::open(&path).unwrap().replayed_commits(),
+        world.latest_tx().0
+    );
+    assert!(seen.get());
+}
+
+#[test]
+fn doctor_compares_even_an_intact_payload_to_the_authoritative_prefix() {
+    use kala_core::{IndexName, Tamper};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let mut writer = load_fixture_to(SEED, &path).unwrap();
+    writer.tamper_index(Tamper::RemoveRow {
+        index: IndexName::E,
+        nth: 0,
+    });
+    writer.checkpoint().unwrap();
+    assert_eq!(
+        World::invalid_checkpoints(&path).unwrap(),
+        [dir.path().join("world.kala.checkpoint.0")]
+    );
+}

@@ -43,6 +43,16 @@ pub struct ServerConfig {
     pub write_timeout: Duration,
     /// Largest incoming or outgoing message.
     pub max_message_bytes: usize,
+    /// Maximum input rows reaching a Cypher write statement.
+    pub max_write_rows: usize,
+    /// Maximum primitive changes expanded by one write statement or form.
+    pub max_write_primitives: usize,
+    /// Maximum staged forms in an explicit transaction.
+    pub max_transaction_forms: usize,
+    /// Maximum retained write input and staging budget per transaction.
+    pub max_transaction_bytes: usize,
+    /// Local or mounted primary directory for an asynchronous read-only standby.
+    pub standby_from: Option<std::path::PathBuf>,
     /// Refuse writes before opening a world.
     pub read_only: bool,
     /// Let the server's writable handles acknowledge and cut a world's
@@ -53,6 +63,12 @@ pub struct ServerConfig {
     /// from it could `correct` the wrong fact. Never applies to `system`;
     /// ignored (with a startup note) when `read_only` is set.
     pub acknowledge_recovery: bool,
+    /// Journal growth that schedules a persisted index checkpoint, in bytes.
+    pub checkpoint_log_size: u64,
+    /// Maximum interval between checkpoints when the journal grows.
+    pub checkpoint_interval: Duration,
+    /// Flush dirty world indexes after client sessions close.
+    pub checkpoint_on_shutdown: bool,
     /// Maximum open explicit write snapshots.
     pub max_write_transactions: usize,
     /// Maximum total lifetime of an explicit transaction.
@@ -102,8 +118,16 @@ impl Default for ServerConfig {
             write_timeout: Duration::from_secs(10),
             max_message_bytes: 1 << 20,
             max_depth: 32,
+            max_write_rows: kala_lang::write::MAX_WRITE_ROWS,
+            max_write_primitives: kala_lang::write::MAX_WRITE_PRIMITIVES,
+            max_transaction_forms: crate::write::MAX_FORMS,
+            max_transaction_bytes: crate::write::MAX_STAGED_BYTES,
+            standby_from: None,
             read_only: false,
             acknowledge_recovery: false,
+            checkpoint_log_size: 64 << 20,
+            checkpoint_interval: Duration::from_secs(15 * 60),
+            checkpoint_on_shutdown: true,
             max_write_transactions: 8,
             tx_timeout: Duration::from_secs(60),
             tx_idle_timeout: Duration::from_secs(30),
@@ -115,6 +139,7 @@ impl Default for ServerConfig {
 }
 /// A bound server; account authentication bootstraps the system world if absent.
 pub struct Server {
+    standby: Option<crate::standby::Standby>,
     listeners: Vec<Listener>,
     tls: Option<TlsReloader>,
     wrapper: Option<Arc<TransportWrapper>>,
@@ -151,7 +176,8 @@ struct Client {
 impl Server {
     /// Bind a loopback-only, no-auth server and discover its databases.
     /// Never creates, opens or reads `system.kala`, and never serves the
-    /// `system` database; writes no database files.
+    /// `system` database. An explicitly configured standby publishes the
+    /// selected local replica before it accepts connections.
     pub fn bind(directory: impl AsRef<Path>, config: ServerConfig) -> io::Result<Self> {
         let tls = Self::validate_listeners(&config)?;
         Self::require_loopback(&config)?;
@@ -182,6 +208,7 @@ impl Server {
             );
         }
         let directory = directory.as_ref();
+        crate::standby::check_directories(directory, &config)?;
         if crate::system::ensure(directory).map_err(io::Error::other)? {
             logln!("kala serve: created system.kala with root@localhost");
         }
@@ -271,8 +298,14 @@ impl Server {
         if std::time::Instant::now()
             .checked_add(config.busy_timeout)
             .is_none()
+            || config.checkpoint_log_size == 0
+            || config.checkpoint_interval.is_zero()
             || config.max_connections == 0
             || config.max_message_bytes == 0
+            || !(1..=kala_lang::write::MAX_WRITE_ROWS).contains(&config.max_write_rows)
+            || !(1..=kala_lang::write::MAX_WRITE_PRIMITIVES).contains(&config.max_write_primitives)
+            || !(1..=crate::write::MAX_FORMS).contains(&config.max_transaction_forms)
+            || !(1..=crate::write::MAX_STAGED_BYTES).contains(&config.max_transaction_bytes)
             || config.max_depth == 0
             || config.max_depth > 32
             || [
@@ -303,6 +336,7 @@ impl Server {
                 "kala serve: WARNING: --acknowledge-recovery is on: a world's damaged last transaction is cut to a quarantine file without asking, and its entry IDs are issued again"
             );
         }
+        let standby = crate::standby::Standby::prepare(directory, &config)?;
         let registry = Arc::new(
             Registry::open(directory, config.default_db.clone(), system)?
                 .acknowledging_recovery(config.acknowledge_recovery && !config.read_only),
@@ -316,6 +350,7 @@ impl Server {
             );
         }
         Ok(Self {
+            standby,
             listeners,
             tls,
             wrapper: None,
@@ -354,7 +389,15 @@ impl Server {
     }
     /// Accept until `shutdown` is set, then close sockets, cancel queries and
     /// join the bounded client threads. No detached connections survive return.
-    pub fn run(self, shutdown: Arc<AtomicBool>) -> io::Result<()> {
+    pub fn run(mut self, shutdown: Arc<AtomicBool>) -> io::Result<()> {
+        let checkpoints = (!self.config.read_only && self.registry.serves_system())
+            .then(|| crate::checkpoints::Worker::start(self.registry.clone(), &self.config))
+            .transpose()?;
+        let standby = self
+            .standby
+            .take()
+            .map(|s| s.start(shutdown.clone()))
+            .transpose()?;
         let mut clients = Clients::new();
         let mut accept_failed = LogLimit::new();
         let mut expiry_checked = std::time::Instant::now();
@@ -397,6 +440,14 @@ impl Server {
         };
         shutdown.store(true, Ordering::Relaxed);
         clients.close();
+        if let Some(worker) = standby {
+            worker
+                .join()
+                .map_err(|_| io::Error::other("standby worker panicked"))?;
+        }
+        if let Some(worker) = checkpoints {
+            worker.finish()?;
+        }
         result
     }
     /// Gives an accepted connection its session thread, or closes it: over

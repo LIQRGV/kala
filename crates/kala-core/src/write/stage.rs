@@ -695,7 +695,7 @@ impl FormState {
     }
 
     fn operation_limit(&self) -> Failure {
-        if !self.bounded_statement {
+        if !self.bounded_statement && self.limit == MAX_SET_VALUES {
             Failure::Limit
         } else {
             Failure::OperationLimit(self.limit)

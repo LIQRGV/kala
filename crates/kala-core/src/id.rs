@@ -41,12 +41,34 @@ pub const MAX_EDGE_SEQ: u64 = EDGE_SEQ_MASK;
 /// A node type ID (`CHARACTER`, `PLACE`, ...), assigned by the schema.
 ///
 /// Only values `<=` [`MAX_NODE_TYPE`] fit in an [`EntityId`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+)]
 pub struct NodeTypeId(pub u16);
 
 /// An attribute ID, assigned by the schema in declaration order. Stored as
 /// 4 big-endian bytes in keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+)]
 pub struct AttrId(pub u32);
 
 /// Why an [`EntityId`] can't be built from its parts.
@@ -82,7 +104,18 @@ impl std::error::Error for IdError {}
 ///
 /// See the module docs for the bit layout. Ordering (and byte order) is by
 /// node type first, then by sequence number.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+)]
 pub struct EntityId(u64);
 
 impl EntityId {
@@ -158,7 +191,18 @@ impl EntityId {
 ///
 /// Ordering (and byte order) follows the sequence. Every edge ID sorts after
 /// every entity ID.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+)]
 pub struct EdgeId(u64);
 
 impl EdgeId {

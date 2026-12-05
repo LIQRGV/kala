@@ -28,8 +28,8 @@ pub fn success(stream: &mut impl Read) {
     assert_eq!(message[..2], [0xb1, 0x70], "expected SUCCESS: {message:?}");
 }
 
-/// Handshake (Bolt 5.4), HELLO and LOGON with scheme "none".
-pub fn log_on(stream: &mut (impl Read + Write)) {
+/// Handshake (Bolt 5.4) and HELLO.
+pub fn hello(stream: &mut (impl Read + Write)) {
     stream
         .write_all(&[
             0x60, 0x60, 0xb0, 0x17, 0, 0, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -47,6 +47,10 @@ pub fn log_on(stream: &mut (impl Read + Write)) {
         ],
     );
     success(stream);
+}
+
+pub fn log_on(stream: &mut (impl Read + Write)) {
+    hello(stream);
     // LOGON {scheme: "none"}
     send(
         stream,

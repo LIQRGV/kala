@@ -173,10 +173,10 @@ fn retained_cost_of_compact_unwind_statements_counts_across_a_transaction() {
     }
     // Start near the real cap to exercise its boundary with three small RUNs.
     let mut total = MAX_STAGED_BYTES - costs[0] - costs[1];
-    charge(&mut total, costs[0]).unwrap();
-    charge(&mut total, costs[1]).unwrap();
+    charge(&mut total, costs[0], MAX_STAGED_BYTES).unwrap();
+    charge(&mut total, costs[1], MAX_STAGED_BYTES).unwrap();
     assert_eq!(total, MAX_STAGED_BYTES);
-    assert!(charge(&mut total, costs[2]).is_err());
+    assert!(charge(&mut total, costs[2], MAX_STAGED_BYTES).is_err());
     assert_eq!(total, MAX_STAGED_BYTES);
 }
 

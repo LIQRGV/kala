@@ -116,6 +116,15 @@ impl Drop for Process {
 }
 
 fn exchange(stream: &mut TcpStream, tag: u8, fields: Vec<Value>) -> Value {
+    let response = response(stream, tag, fields);
+    assert!(
+        matches!(response, Value::Structure(0x70, _)),
+        "{response:?}"
+    );
+    response
+}
+
+fn response(stream: &mut TcpStream, tag: u8, fields: Vec<Value>) -> Value {
     let bytes = encode(&Value::Structure(tag, fields)).unwrap();
     stream
         .write_all(&(bytes.len() as u16).to_be_bytes())
@@ -134,12 +143,7 @@ fn exchange(stream: &mut TcpStream, tag: u8, fields: Vec<Value>) -> Value {
         response.resize(start + n, 0);
         stream.read_exact(&mut response[start..]).unwrap();
     }
-    let response = decode(&response).unwrap();
-    assert!(
-        matches!(response, Value::Structure(0x70, _)),
-        "{response:?}"
-    );
-    response
+    decode(&response).unwrap()
 }
 
 #[test]
@@ -344,4 +348,64 @@ fn serve_accepts_transaction_limit_flags_and_durations() {
     );
     let (stdout, _) = server.stop();
     assert!(stdout.starts_with("kala serve: listening on "));
+}
+
+#[test]
+fn persisted_write_row_limit_and_explicit_serve_override_reach_client_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path().join("varrow.kala");
+    drop(
+        kala_fixture::load_fixture_to(
+            include_str!("../../kala-core/tests/fixtures/varrow.yaml"),
+            &world,
+        )
+        .unwrap(),
+    );
+    let cmd = Command::new(env!("CARGO_BIN_EXE_kala"))
+        .args(["config", "set"])
+        .arg(dir.path())
+        .args(["max-write-rows", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        cmd.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cmd.stderr)
+    );
+    let before = kala_core::World::open_read_only(&world)
+        .unwrap()
+        .latest_tx()
+        .0;
+    for (override_rows, expected) in [(false, 0x7f), (true, 0x70)] {
+        let mut options = vec!["--auth", "accounts"];
+        if override_rows {
+            options.extend(["--max-write-rows", "2"]);
+        }
+        let server = serving::Serving::start(dir.path(), &["127.0.0.1:0"], &options);
+        let mut stream = TcpStream::connect(&server.addresses[0]).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        bolt::log_on(&mut stream);
+        let out = response(
+            &mut stream,
+            0x10,
+            vec![
+                Value::String("UNWIND [1,2] AS i CREATE (:CHARACTER {age:i})".into()),
+                Value::Map(Default::default()),
+                Value::Map([("db".into(), Value::String("varrow".into()))].into()),
+            ],
+        );
+        assert!(
+            matches!(out,Value::Structure(tag,_) if tag==expected),
+            "{out:?}"
+        );
+        assert_eq!(
+            kala_core::World::open_read_only(&world)
+                .unwrap()
+                .latest_tx()
+                .0,
+            before + u64::from(override_rows)
+        );
+    }
 }
