@@ -52,3 +52,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+
+  systemd:
+    name: Linux service lifecycle and remote TLS
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p kala-cli
+      - run: cd e2e/go && go test -c -o "$RUNNER_TEMP/kala-driver.test"
+      - run: sudo ./e2e/systemd.sh --disposable-vm target/release/kala "$RUNNER_TEMP/kala-driver.test"
+      - name: Show service diagnostics on failure
+        if: failure()
+        run: sudo journalctl -b -u kala.service --no-pager -n 100
