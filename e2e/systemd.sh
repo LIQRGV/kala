@@ -49,10 +49,6 @@ with socket.socket(socket.AF_UNIX) as sock:
     assert sock.recv(4, socket.MSG_WAITALL) == bytes.fromhex("00000405")
 PY
 KALA_SYSTEMD_TEST_ROOT="$root_pw" "$driver" -test.run '^TestSystemdLifecycle$' -test.v
-systemctl stop kala.service
-sleep 3
-[[ $(systemctl show kala.service -p ActiveState --value) == inactive && ! -e /run/kala/bolt.sock ]]
-systemctl start kala.service
 
 # Give the client its own IP and network stack.
 ip netns add kala-client
@@ -69,6 +65,10 @@ with socket.socket() as sock:
     sock.settimeout(3)
     assert sock.connect_ex(("192.0.2.1", 7687)) == errno.ECONNREFUSED
 PY
+systemctl stop kala.service
+sleep 3
+[[ $(systemctl show kala.service -p ActiveState --value) == inactive && ! -e /run/kala/bolt.sock ]]
+
 printf '%s\n' "$reader_pw" | as_kala user add "$state" narrator@192.0.2.2 --password-stdin
 as_kala user grant "$state" narrator@192.0.2.2 read campaign
 install -d -m 0755 /etc/kala "$tls" "$dropin"
@@ -85,7 +85,7 @@ issue_certificate
 sed -e 's/192\.0\.2\.10/192.0.2.1/g' -e 's/db\.example\.com/192.0.2.1/g' \
     "$repo/packaging/systemd/remote-tls.conf" > "$dropin/remote-tls.conf"
 systemctl daemon-reload
-systemctl restart kala.service
+systemctl start kala.service
 
 remote_test() {
     ip netns exec kala-client env SSL_CERT_FILE="$work/ca.pem" KALA_SYSTEMD_TEST_READER="$reader_pw" \
