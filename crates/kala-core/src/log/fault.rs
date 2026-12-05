@@ -101,6 +101,12 @@ pub enum LogHook {
     /// An open has finished its lock-free replay and is about to try
     /// the shared (read-only) or exclusive (writable) lock.
     OpenReplayed,
+    /// A handle is about to decode the complete journal from its genesis.
+    FullJournalScan,
+    /// The temporary checkpoint has been flushed, immediately before rename.
+    CheckpointSynced,
+    /// The final checkpoint name is visible, before directory fsync.
+    CheckpointPublished,
     /// A commit holds the writer lock and has caught up; its transaction
     /// is encoded and about to be written.
     BeforeAppend,

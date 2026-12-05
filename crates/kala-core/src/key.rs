@@ -110,7 +110,18 @@ pub(crate) const VALUE_REF_LEN: usize = 1 + 8 + 4;
 
 /// The `E`-key part standing for an unindexed string value: its content
 /// hash and its collision ordinal among the values sharing that hash.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+)]
 pub(crate) struct ValueRef {
     pub(crate) hash: u64,
     pub(crate) ordinal: u32,

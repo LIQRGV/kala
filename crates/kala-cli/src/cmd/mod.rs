@@ -1,7 +1,11 @@
 //! One module per subcommand. Each returns the text for stdout, or a
 //! [`CliError`]; `main` prints and picks the exit code.
 
+mod archive;
 pub mod asof;
+mod backup;
+mod checkpoint;
+mod config;
 pub mod create;
 pub mod doctor;
 pub mod dump;
@@ -24,6 +28,7 @@ pub mod schema;
 pub mod serve;
 pub mod transact;
 mod transfer;
+mod upgrade;
 pub mod user;
 
 use crate::cli::Command;
@@ -48,6 +53,15 @@ impl From<String> for Done {
 /// Runs a parsed command.
 pub fn dispatch(cmd: &Command) -> Result<Done, CliError> {
     let text = match cmd {
+        Command::Config(args) => config::run(args),
+        Command::Upgrade(args) => upgrade::run(args),
+        Command::Checkpoint { world } => {
+            checkpoint::run(world).map(|()| "checkpoint saved\n".into())
+        }
+        Command::Archive(args) => archive::archive(args),
+        Command::Recover(args) => archive::recover(args),
+        Command::Backup(args) => backup::capture(args),
+        Command::Restore(args) => backup::restore(args),
         Command::Dump(args) => dump::run(args),
         Command::Create(args) => create::run(args),
         Command::Export(args) => export::run(args),

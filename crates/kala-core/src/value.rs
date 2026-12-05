@@ -30,7 +30,18 @@ use crate::id::EntityId;
 pub const MAX_INDEXED_STRING_BYTES: usize = 256;
 
 /// The declared type of an attribute's values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+)]
 pub enum ValueType {
     /// `true` / `false`.
     Bool,
@@ -76,7 +87,7 @@ impl ValueType {
 /// panicking: every NaN (whatever its sign or payload bits) is equal to every
 /// other NaN and sorts after `F64(+inf)` and before every `Str`, so `Eq`
 /// stays reflexive and the order stays total.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub enum Value {
     /// A boolean.
     Bool(bool),

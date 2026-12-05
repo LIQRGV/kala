@@ -17,9 +17,42 @@ pub fn run(args: &ServeArgs) -> Result<String, CliError> {
         .iter()
         .map(|s| s.parse::<ListenAddr>().map_err(server_error))
         .collect::<Result<Vec<_>, _>>()?;
+    super::user::require_directory(dir)?;
+    let settings = if args.auth == "accounts" {
+        kala_system::system::settings::load(dir).map_err(|e| CliError::Store(e.to_string()))?
+    } else {
+        Default::default()
+    };
+    if (settings.replication_mode == "async-standby") != args.standby_from.is_some() {
+        return Err(CliError::Usage(
+            "asynchronous standby requires both replication=async-standby and --standby-from"
+                .into(),
+        ));
+    }
     let defaults = ServerConfig::default();
     let config = ServerConfig {
         listen: addresses.clone(),
+        standby_from: args.standby_from.clone(),
+        max_write_rows: args.max_write_rows.unwrap_or(settings.max_write_rows),
+        max_write_primitives: args
+            .max_write_primitives
+            .unwrap_or(settings.max_write_primitives),
+        max_transaction_forms: args
+            .max_transaction_forms
+            .unwrap_or(settings.max_transaction_forms),
+        max_transaction_bytes: args
+            .max_transaction_bytes
+            .unwrap_or(settings.max_transaction_bytes),
+        checkpoint_log_size: args
+            .checkpoint_log_size
+            .unwrap_or(settings.checkpoint_log_size),
+        checkpoint_interval: args
+            .checkpoint_interval
+            .map(Duration::from_secs)
+            .unwrap_or(settings.checkpoint_interval),
+        checkpoint_on_shutdown: args
+            .checkpoint_on_shutdown
+            .unwrap_or(settings.checkpoint_on_shutdown),
         unix_mode: args.unix_mode,
         tls_cert: args.tls_cert.clone(),
         tls_key: args.tls_key.clone(),
@@ -38,8 +71,6 @@ pub fn run(args: &ServeArgs) -> Result<String, CliError> {
         busy_timeout: args.busy_timeout.unwrap_or(defaults.busy_timeout),
         ..defaults
     };
-    // Never create the directory, in either auth mode.
-    super::user::require_directory(dir)?;
     let stop = Arc::new(AtomicBool::new(false));
     // Block before binding so every thread inherits the mask.
     #[cfg(unix)]

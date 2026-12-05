@@ -228,6 +228,39 @@ fn genesis_schema(entries: &[LogEntry]) -> Result<Schema, Error> {
     Ok(schema.accepting_unknown_settings())
 }
 
+struct OpenedPrefix {
+    world: World,
+    tip: Option<log::ChainTip>,
+    rest: Vec<u8>,
+    cause: Option<CutCause>,
+}
+
+impl OpenedPrefix {
+    fn read(path: &Path, file: &std::fs::File) -> Result<Self, Error> {
+        if let Some((mut world, base)) = World::verified_checkpoint(path, file) {
+            // The cache can race a truncation or failed fsync. If its tip no
+            // longer fits the file, let the regular scan rediscover its state.
+            if let Ok(tail) = log::scan_after_checkpoint(file, &base, world.journal.next_entry().0)
+            {
+                world.replay_entries(&tail.entries)?;
+                return Ok(Self {
+                    world,
+                    tip: tail.tip.or(Some(base)),
+                    rest: tail.rest,
+                    cause: tail.cause,
+                });
+            }
+        }
+        let scanned = log::scan_file(file)?;
+        Ok(Self {
+            world: World::replay(&scanned.entries)?,
+            tip: scanned.tip,
+            rest: scanned.rest,
+            cause: scanned.cause,
+        })
+    }
+}
+
 impl World {
     /// Creates a new world backed by a new log file at `path`.
     ///
@@ -403,10 +436,7 @@ impl World {
     ) -> Result<Option<World>, Error> {
         let mut writer = LogWriter::open_file(path, busy_timeout)?;
         // Errors of the lock-free look are not final: see below.
-        let first = writer.scan().and_then(|scanned| {
-            let world = World::replay(&scanned.entries)?;
-            Ok((world, scanned.tip))
-        });
+        let first = OpenedPrefix::read(path, writer.file()).map(|state| (state.world, state.tip));
         #[cfg(feature = "test-hooks")]
         log::fire_hook(log::LogHook::OpenReplayed);
         let held = writer.lock()?;
@@ -463,15 +493,14 @@ impl World {
     fn scan_and_replay(
         writer: &mut LogWriter,
     ) -> Result<(World, Vec<u8>, Option<CutCause>), Error> {
-        let scanned = writer.scan()?;
-        let world = World::replay(&scanned.entries)?;
-        writer.stand_at(scanned.tip);
-        Ok((world, scanned.rest, scanned.cause))
+        let state = OpenedPrefix::read(writer.path(), writer.file())?;
+        writer.stand_at(state.tip);
+        Ok((state.world, state.rest, state.cause))
     }
 
     /// Applies `entries`, the committed transactions that follow the ones
     /// this world has replayed, as the replay of a longer log would.
-    fn replay_entries(&mut self, entries: &[LogEntry]) -> Result<(), Error> {
+    pub(super) fn replay_entries(&mut self, entries: &[LogEntry]) -> Result<(), Error> {
         let mut txn = ReplayTxn::default();
         entries
             .iter()
@@ -524,11 +553,20 @@ impl World {
     /// [`Error::UnsupportedVersion`] for a foreign header, or
     /// [`Error::Corrupt`] for any damage other than a torn or damaged tail.
     pub fn open_read_only(path: &Path) -> Result<World, Error> {
+        Self::open_reader(path, None)
+    }
+
+    /// Open a read-only snapshot confirmed against the journal under its shared
+    /// lock. Backup callers must never export a writer's unflushed transaction.
+    pub fn open_snapshot(path: &Path, timeout: std::time::Duration) -> Result<World, Error> {
+        Self::open_reader(path, Some(timeout))
+    }
+
+    fn open_reader(path: &Path, timeout: Option<std::time::Duration>) -> Result<World, Error> {
         let file = log::LogFile::open(path)?;
         let look = |file: &log::LogFile| {
-            let scanned = file.scan()?;
-            let world = World::replay(&scanned.entries)?;
-            Ok::<_, Error>((world, scanned.tip, scanned.rest.len(), scanned.cause))
+            let state = OpenedPrefix::read(path, file.file())?;
+            Ok::<_, Error>((state.world, state.tip, state.rest.len(), state.cause))
         };
         // First a look with no lock at all (the scan and the replay cost
         // the length of the log, and a reader must not keep writers out for
@@ -539,7 +577,7 @@ impl World {
         let first = look(&file);
         #[cfg(feature = "test-hooks")]
         log::fire_hook(log::LogHook::OpenReplayed);
-        let wait = log::READ_SETTLE_WAIT;
+        let wait = timeout.unwrap_or(log::READ_SETTLE_WAIT);
         #[cfg(feature = "test-hooks")]
         let wait = log::read_settle_wait(wait);
         let (mut world, tip, rest, cause) = match file.settle_lock(wait)? {
@@ -560,6 +598,7 @@ impl World {
             },
             // A writer has held its lock all this time, which no commit
             // does: the look stands as it is.
+            None if timeout.is_some() => return Err(Error::WorldLocked),
             None => first?,
         };
         let recovery = RecoveryReport {
@@ -585,7 +624,7 @@ impl World {
     }
 
     /// Rebuilds a world from the entries of a log's committed transactions.
-    fn replay(entries: &[LogEntry]) -> Result<World, Error> {
+    pub(super) fn replay(entries: &[LogEntry]) -> Result<World, Error> {
         World::replay_with_hash(entries, fnv1a64)
     }
 
@@ -1119,6 +1158,10 @@ impl World {
             )));
         }
         *txn = ReplayTxn::default();
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.journal.replayed_commits += 1;
+        }
         self.journal.set_latest_tx(tx);
         Ok(())
     }

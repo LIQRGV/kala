@@ -10,7 +10,7 @@ use super::*;
 /// history per canon), settings, entity handles and interned edges. Rebuilt
 /// from the log's `DEFINE` and schema entries on open; it holds no facts
 /// (those are in [`Indexes`]).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub(super) struct Catalog {
     /// Indexed by `NodeTypeId.0`.
     pub(super) node_types: Vec<NodeType>,

@@ -194,6 +194,19 @@ pub fn run(o: &DoctorArgs) -> Result<Done, CliError> {
             Severity::Warning => out.warnings.push(j),
         }
     }
+    // The journal survey above always runs independently of the cache.
+    if out.errors.is_empty() {
+        for path in World::invalid_checkpoints(world).map_err(|e| CliError::at_path(world, &e))? {
+            out.warnings.push(JFinding {
+                kind: "checkpoint_mismatch",
+                message: format!(
+                    "{} does not verify against the journal",
+                    escape::path(&path)
+                ),
+            });
+            out.clean = false;
+        }
+    }
     if let Some(checks) = checks {
         if out.errors.is_empty() {
             out.hints = run_checks(world, &checks, o.canon, o.json)?;

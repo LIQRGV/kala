@@ -8,7 +8,7 @@ use std::time::Duration;
 /// The correction state of one revision chain (keyed by its base entry in
 /// [`Journal::chains`]). A chain no correction has touched has none: see
 /// [`Chain::untouched`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub(super) struct Chain {
     /// The chain's last revision (0 = only the base entry).
     pub(super) rev: u32,
@@ -38,12 +38,12 @@ pub(super) struct Journal {
     pub(super) transaction_context: Option<(TxId, Tick)>,
     /// The correction state of every revision chain a correction touched,
     /// by base entry. Derived from the log; maintained on commit and replay.
-    chains: HashMap<EntryId, Chain>,
+    pub(super) chains: HashMap<EntryId, Chain>,
     /// Every committed log entry, in log order: entry `i` has ID `i + 1`.
     /// Both kinds of world keep them (milestone 0), and an in-memory world
     /// numbers them exactly as a file-backed one, genesis included. Doctor
     /// replays these for an in-memory world.
-    entries: Vec<EntryInfo>,
+    pub(super) entries: Vec<EntryInfo>,
     /// The log file, for a file-backed world; `None` in memory. Visible to
     /// the module for the `test_hooks` (fault injection, rebuilds).
     pub(super) log: Option<LogWriter>,
@@ -53,6 +53,9 @@ pub(super) struct Journal {
     /// Bytes of the log file read since the handle was opened (catch-ups
     /// and commit checks): what a test measures a catch-up's cost by.
     pub(super) bytes_read: u64,
+    /// Successfully replayed commits after genesis, for storage benchmarks.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(super) replayed_commits: u64,
 }
 
 /// Where a read-only world's log is and how far the handle has read it.
@@ -75,6 +78,8 @@ impl Journal {
             log: None,
             reader: None,
             bytes_read: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            replayed_commits: 0,
         }
     }
 

@@ -1931,3 +1931,105 @@ fn client_timeout_also_covers_metadata_pipeline_execution() {
         vec![vec![string("Kala")]]
     );
 }
+
+#[test]
+fn pessimistic_begin_excludes_other_writers_and_preserves_readers() {
+    use std::time::Duration;
+    let server = writable_server_with(ServerConfig {
+        busy_timeout: Duration::from_millis(25),
+        ..Default::default()
+    });
+    let meta = || {
+        map(&[(
+            "tx_metadata",
+            map(&[("concurrency_mode", string("pessimistic"))]),
+        )])
+    };
+    let mut owner = Client::ready(&server);
+    let mut other = Client::ready(&server);
+    let path = server.dir.path().join("varrow.kala");
+    let before = world(&server).latest_tx();
+    owner.send(0x11, vec![meta()]);
+    owner.success();
+    other.send(0x11, vec![meta()]);
+    other.failure("Neo.TransientError.Transaction.LockAcquisitionTimeout");
+    assert!(matches!(
+        World::open_waiting(&path, Duration::from_millis(25)),
+        Err(kala_core::Error::WorldLocked)
+    ));
+    owner.run_empty(WRITE);
+    owner.pull(-1);
+    assert_eq!(world(&server).latest_tx(), before);
+    commit(&mut owner);
+    assert_eq!(world(&server).latest_tx().0, before.0 + 1);
+    owner.send(0x11, vec![meta()]);
+    owner.success();
+    owner.send(0x13, vec![]);
+    owner.success();
+    World::open_waiting(&path, Duration::from_millis(25)).unwrap();
+    owner.send(0x11, vec![meta()]);
+    owner.success();
+    drop(owner);
+    World::open_waiting(&path, Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn configured_write_limits_refuse_whole_statements_and_rollback_staged_forms() {
+    let server = writable_server_with(ServerConfig {
+        max_write_rows: 1,
+        max_write_primitives: 2,
+        max_transaction_forms: 1,
+        max_transaction_bytes: 4096,
+        ..Default::default()
+    });
+    let mut c = Client::ready(&server);
+    let before = world(&server).latest_tx();
+    let refused = |client: &mut Client, text: &str| {
+        client.send(0x10, vec![string(text), map(&[]), map(&[])]);
+        let meta = client::metadata(client.recv(), 0x7f);
+        client.reset();
+        failure_text(&meta).to_owned()
+    };
+    assert!(refused(&mut c, "UNWIND [1,2] AS i CREATE (:CHARACTER {age:i})").contains("row limit"));
+    assert!(
+        refused(&mut c, "CREATE (:CHARACTER {age:12, name:'Temporary'})").contains("2-primitive")
+    );
+    let one_form = "// kala:datalog\n[[:assert :greg :age 41 :at 1] [:assert :greg :age 42 :at 2] [:assert :greg :age 43 :at 3]]";
+    assert!(refused(&mut c, one_form).contains("2-primitive"));
+    let large = format!(
+        "// kala:datalog\n[:assert :greg :memo \"{}\" :at 0]",
+        "a".repeat(4100)
+    );
+    assert!(refused(&mut c, &large).contains("byte limit"));
+    begin(&mut c);
+    c.run_empty(WRITE);
+    c.pull(-1);
+    assert!(refused(&mut c, "CREATE (:CHARACTER)").contains("1-form"));
+    assert_eq!(world(&server).latest_tx(), before);
+    c.run_empty(WRITE);
+    c.pull(-1);
+    assert_eq!(world(&server).latest_tx().0, before.0 + 1);
+}
+
+#[test]
+fn pessimistic_begin_obeys_read_mode_and_releases_lock_on_idle_expiry() {
+    use std::time::Duration;
+    let server = writable_server_with(ServerConfig {
+        tx_idle_timeout: Duration::from_millis(500),
+        ..Default::default()
+    });
+    let meta = || map(&[("concurrency_mode", string("pessimistic"))]);
+    let mut owner = Client::ready(&server);
+    owner.send(
+        0x11,
+        vec![map(&[("tx_metadata", meta()), ("mode", string("r"))])],
+    );
+    owner.failure(ACCESS_MODE);
+    owner.reset();
+    owner.send(0x11, vec![map(&[("tx_metadata", meta())])]);
+    owner.success();
+    let path = server.dir.path().join("varrow.kala");
+    World::open_waiting(&path, Duration::from_secs(5)).unwrap();
+    owner.send(0x12, vec![]);
+    owner.failure("Neo.ClientError.Transaction.TransactionTimedOut");
+}

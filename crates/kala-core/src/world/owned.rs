@@ -49,9 +49,7 @@ use super::*;
 /// [`OwnedTxn::commit`] and [`OwnedTxn::rollback`] give the world handle
 /// back, also when the commit fails. Dropping an `OwnedTxn` discards the
 /// transaction (and drops the handle) exactly as dropping a `Txn` does:
-/// nothing is written, and nothing is left locked, because an open
-/// transaction holds no lock at all (the writer lock is taken by the commit,
-/// for its own length).
+/// nothing is written and any writer lock is released.
 #[derive(Debug)]
 pub struct OwnedTxn {
     world: World,
@@ -82,6 +80,17 @@ impl World {
     pub fn into_transaction(mut self) -> OwnedTxn {
         self.catch_up_if_grown();
         self.own_transaction()
+    }
+
+    /// Catch up under the journal writer lock and retain it until commit,
+    /// rollback or drop. Other handles can still read the committed history.
+    pub fn into_locked_transaction(mut self) -> Result<OwnedTxn, Error> {
+        self.writable()?;
+        let held = self.lock_and_catch_up()?;
+        let mut owned = self.own_transaction();
+        owned.state.track &= held.is_none();
+        owned.state.held = held;
+        Ok(owned)
     }
 
     /// Start a writer at a previously observed file snapshot. A commit

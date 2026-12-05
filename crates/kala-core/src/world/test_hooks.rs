@@ -6,6 +6,13 @@ use super::*;
 use crate::doctor::{IndexName, Tamper};
 
 impl World {
+    /// Successfully replayed post-genesis transactions on this handle. A newly
+    /// created world starts at zero. Ordinary live commits do not increment it.
+    #[doc(hidden)]
+    pub fn replayed_commits(&self) -> u64 {
+        self.journal.replayed_commits
+    }
+
     /// What a world-scope commit (a rename, cardinality change or migration)
     /// keeps in ONE of its two warning snapshots of this world, as
     /// `(sides, values)`. A side with fewer than two values can form no
@@ -107,7 +114,7 @@ impl Journal {
 impl Indexes {
     /// Damages one stored index (see [`World::tamper_index`]).
     fn tamper(&mut self, t: Tamper) {
-        fn remove_nth<V>(index: &mut OrderedMap<V>, nth: usize) {
+        fn remove_nth<V: Clone>(index: &mut OrderedMap<V>, nth: usize) {
             let key = index.keys().nth(nth).map(<[u8]>::to_vec);
             if let Some(k) = key {
                 index.remove(&k);

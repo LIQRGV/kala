@@ -1001,3 +1001,80 @@ wrong fact. It never applies to `system`, and a `--read-only` server ignores it
 (and says so).
 See [Bolt transactions, reports and limits](../kala-bolt/README.md#writing-and-transactions)
 for driver examples and error codes.
+
+## Backing up a running server
+
+```sh
+kala backup ./worlds -o ./backups/nightly-01
+kala restore ./backups/nightly-01 -o ./restore-drill
+kala doctor ./restore-drill/varrow.kala
+kala serve ./restore-drill --listen 127.0.0.1:0 --read-only
+```
+
+Create the backup parent directory first. Both commands require a new destination.
+Capture settles each world against its writer lock and records its committed
+transaction and dump SHA-256 in `manifest.json`. Different worlds can advance
+between captures. Pause related writers when a recovery point must span worlds.
+A torn tail is reported and omitted. A damaged transaction, an invalid accounts
+world, or a nonregular database file fails capture. Restore verifies every listed
+dump, replays the recorded transactions into a private directory, checks each
+journal with the doctor, and publishes the directory only after those checks pass.
+
+Schedule capture with an operator-owned timer. Protect the bundle like the
+server directory because the system dump includes password hashes. Keep a copy
+on independent storage for host-loss recovery. A checksum detects accidental
+damage; restrict who can replace the bundle or its manifest. A restored world has
+a fresh inode. Before switching a service, verify the application's historical
+queries, credentials and grants, then recreate any deployment-specific ACLs or
+hard links for the new inode.
+
+For Casvann, keep writers frozen while an operator installs the restored file.
+Keep the private server directory at 0700. Set the journal owner to `kala`,
+owner permissions to `rw-`, named user `liqrgv` to `r--`, and group and other
+permissions to `---`. Recreate the hard link in `/var/lib/worldapp-journals`
+with the agreed directory ACL. Compare device and inode using
+`stat -c '%d:%i' /var/lib/{kala,worldapp-journals}/casvann.kala`; both lines
+must match. Verify access as each service identity and retain the existing
+shared campaign writer lock before resuming traffic.
+
+## Server settings and checkpoints
+
+```sh
+kala config list ./worlds
+kala config set ./worlds checkpoint-log-size 33554432
+kala config reset ./worlds checkpoint-log-size
+kala checkpoint ./worlds/varrow.kala
+```
+
+These are local administrative commands using the filesystem permissions of the
+server directory. Changes are stored as audited facts in `system.kala`.
+Accounts-enabled servers read them at startup. A `kala serve` flag takes
+precedence over the saved value. The no-auth server uses built-in defaults
+and explicit flags.
+
+| Setting | Default | Unit or accepted values |
+| --- | --- | --- |
+| `checkpoint-log-size` | 67108864 | Positive byte count of journal growth |
+| `checkpoint-interval` | 900 | Positive number of seconds while a world has new data |
+| `checkpoint-on-shutdown` | true | true or false |
+| `max-write-rows` | 10000 | Rows per write statement |
+| `max-write-primitives` | 10000 | Expanded write operations per statement |
+| `max-transaction-forms` | 256 | Forms in one transaction |
+| `max-transaction-bytes` | 16777216 | Bytes in one transaction |
+| `replication` | none | none or async-standby |
+
+Write limits can be lowered to any positive value up to the default.
+A writable accounts server checks for journal growth in the background. It also
+checks dirty worlds after closing client sessions on graceful shutdown. The two
+checkpoint files beside each journal are disposable. Keep the journal for
+history and recovery. A cold open still validates the journal bytes.
+
+## Holding a writer lock from Bolt BEGIN
+
+Set `tx_metadata.concurrency_mode` to `"pessimistic"` on an explicit write
+transaction. A successful BEGIN holds that world's native writer lock. Other
+Bolt and local CLI writers wait up to their busy timeout. Readers can continue
+using committed data, and other worlds have independent locks. Commit, rollback,
+disconnect and transaction expiry release the lock. Keep this mode for short
+transactions where acquiring the write slot before running the first query
+matters. Ordinary transactions keep their existing optimistic behavior.

@@ -558,7 +558,9 @@ dependencies = [
  "nix 0.32.0",
  "proptest",
  "rcgen",
+ "ring",
  "rpassword",
+ "rustix",
  "rustls",
  "rustyline",
  "serde",
@@ -570,11 +572,14 @@ dependencies = [
 name = "kala-core"
 version = "0.1.0"
 dependencies = [
+ "borsh",
  "caseless",
  "crc32fast",
  "kala-core",
  "kala-fixture",
  "proptest",
+ "ring",
+ "rustix",
  "tempfile",
  "unicode-normalization",
 ]

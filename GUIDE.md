@@ -496,6 +496,26 @@ Its `system.dump.edn` contains password hashes: keep the private permissions and
 protect it like the original server directory. Restore each file with
 `kala transact --create`, including `system.kala`, into a new server directory.
 
+For a format-compatible server upgrade, freeze application and administrative
+writes, keep the old binary, and build a verified copy in a separate directory.
+
+```sh
+kala upgrade worlds -o worlds-upgraded
+kala doctor worlds-upgraded/varrow.kala
+kala user list worlds-upgraded
+```
+
+The command exports the committed history and accounts into a private temporary
+backup, replays each world, and checks its checksum, final transaction and
+integrity before publishing the new server directory. Run your application's
+historical reads and account checks on the copy before changing the service
+directory. To roll back before accepting new writes, point the service at the
+original directory with the previous binary. Once the new server accepts writes,
+those transactions belong to the new directory and need a separate recovery
+plan. For a source format the new binary cannot open, use the binary that wrote
+it to run `kala dump --all`, then replay its scripts into a fresh directory with
+`kala transact --create`.
+
 Write counts separate facts from schema actions: inferring an attribute while
 asserting one fact reports `1 changed, 1 declared`. A pure schema declaration
 reports `0 changed, 1 declared`; fact-only writes retain `N changed`. JSON

@@ -217,6 +217,10 @@ The native Rust API (`kala-core`) can also write directly. See
 - [ ] Web clients (WebSocket and remaining Browser stubs), then Gremlin when requested
 - [x] Accounts, host matching, Argon2id passwords and database privileges
 - [x] TLS for encrypted Bolt connections, with certificate reload on SIGUSR1 (slice 17)
-- [ ] On-disk indexes with checkpoints
+- [x] Persisted index checkpoints, verified backup and restore, and copy-only upgrades
+- [x] Transaction-range archival, recovery and asynchronous read-only standby
+
+See the [operator commands](crates/kala-cli/README.md#backing-up-a-running-server),
+[checkpoint format and measurements](CHECKPOINTS.md), and [journal archive guide](ARCHIVING.md).
 
 After slices 11–17, Kala is a complete database for its purpose.

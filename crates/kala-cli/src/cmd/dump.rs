@@ -333,9 +333,19 @@ fn op_name(op: Op) -> &'static str {
     }
 }
 pub(super) fn open(path: &Path) -> Result<World, CliError> {
-    World::open_read_only(path).map_err(|e| match e {
+    world_result(path, World::open_read_only(path))
+}
+
+fn world_result(path: &Path, result: Result<World, kala_core::Error>) -> Result<World, CliError> {
+    result.map_err(|e| match e {
         // The message holds only the version number, and it is the one a
         // reader needs here: "dump it" means with the older binary.
+        kala_core::Error::UnsupportedVersion(version)
+            if version < kala_core::log::LOG_FORMAT_VERSION
+                && path.file_name().is_some_and(|n| n == "system.kala") =>
+        {
+            CliError::Store(kala_system::SystemError::OldFormat { version }.to_string())
+        }
         kala_core::Error::UnsupportedVersion(_) => CliError::at_path(path, &e),
         _ => CliError::core(
             &e,
@@ -362,7 +372,7 @@ pub fn run(args: &DumpArgs) -> Result<String, CliError> {
                 "--force is not supported with --all".into(),
             ));
         }
-        return dump_all(path, output);
+        return dump_all(path, output, false, |_, _, _| {});
     }
     if force && output.is_none() {
         return Err(CliError::Usage("--force needs -o FILE".into()));
@@ -407,7 +417,12 @@ fn refuse_same_file(path: &Path, output: &Path) -> Result<(), CliError> {
     }
     Ok(())
 }
-fn dump_all(directory: &Path, output: &Path) -> Result<String, CliError> {
+pub(super) fn dump_all(
+    directory: &Path,
+    output: &Path,
+    strict: bool,
+    mut captured: impl FnMut(&str, u64, &[u8]),
+) -> Result<String, CliError> {
     // A terminal slash or `/.` would make a symlink an intermediate
     // component, bypassing O_NOFOLLOW. Components removes those spellings
     // without following symlinks or changing the meaning of `..`.
@@ -423,16 +438,42 @@ fn dump_all(directory: &Path, output: &Path) -> Result<String, CliError> {
         let Some(db) = file_name.strip_suffix(".kala") else {
             continue;
         };
-        if kala_system::valid_database_name(db)
-            && entry.file_type().map_err(transfer::io)?.is_file()
-        {
+        if !kala_system::valid_database_name(db) {
+            continue;
+        }
+        if entry.file_type().map_err(transfer::io)?.is_file() {
             worlds.insert(db.to_owned(), entry.path());
+        } else if strict {
+            return Err(CliError::User(format!("{db}.kala must be a regular file")));
         }
     }
     let out_dir = OutDir::prepare(output)?;
     let mut summary = String::new();
     for (name, path) in worlds {
-        let world = open(&path)?;
+        let world = if strict {
+            world_result(
+                &path,
+                World::open_snapshot(&path, kala_core::log::DEFAULT_BUSY_TIMEOUT),
+            )?
+        } else {
+            open(&path)?
+        };
+        if strict {
+            if world.recovery().cause == Some(kala_core::CutCause::Damaged) {
+                return Err(CliError::Store(format!(
+                    "{name}.kala has a damaged transaction"
+                )));
+            }
+            if (name == "system") != kala_system::is_system(&world) {
+                return Err(CliError::User(
+                    "system database filename and contents disagree".into(),
+                ));
+            }
+            if name == "system" {
+                kala_system::validate_restore(&world)
+                    .map_err(|e| CliError::Store(e.to_string()))?;
+            }
+        }
         recovery(&world);
         let text = script(&world)?;
         let mut file = transfer::private_file(&out_dir.stable.join(format!("{name}.dump.edn")))?;
@@ -445,6 +486,7 @@ fn dump_all(directory: &Path, output: &Path) -> Result<String, CliError> {
             world.entries().count(),
             kala_system::is_system(&world)
         );
+        captured(&name, world.latest_tx().0, text.as_bytes());
         let _ = writeln!(
             summary,
             "dumped {name} into {}",

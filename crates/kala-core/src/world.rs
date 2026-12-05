@@ -57,6 +57,7 @@
 //! `test_hooks` submodule.
 
 mod catalog;
+mod checkpoint;
 mod concurrency;
 mod delete;
 mod ids;
@@ -111,7 +112,18 @@ use {catalog::*, ids::*, index::*, journal::*, meter::*, open::*, txn::*, write_
 
 /// A position on the author timeline: the number of the transaction that
 /// wrote a fact. Each committed transaction advances it by one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    borsh::BorshSerialize,
+    borsh::BorshDeserialize,
+)]
 pub struct TxId(pub u64);
 
 /// What a write did: how many entries it stored (0 for a no-op), the tick
@@ -146,7 +158,7 @@ pub struct WriteResult {
 
 /// The op of a stored fact: whether it starts (`Assert`) or ends
 /// (`Retract`) its value from its tick on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub enum Op {
     /// The value holds from the fact's tick on.
     Assert,
@@ -159,7 +171,7 @@ pub enum Op {
 /// `E` and `R` index row, as [`World::index_dump`] shows it.
 ///
 /// The discriminants match [`Op`]'s (`Assert` 0, `Retract` 1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub enum Mark {
     /// A stored assert.
     Assert,
@@ -344,7 +356,7 @@ pub struct RecoveryReport {
 
 /// One committed log entry, from [`World::entry`]: its ID, the transaction
 /// it belongs to and what it says.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub struct EntryInfo {
     /// The entry's position in the log.
     pub id: EntryId,
@@ -386,7 +398,7 @@ pub struct AttrStats {
 /// value part, which is one-to-one with the value: a value reference for an
 /// unindexed string, so long strings aren't copied), and pairs hold the
 /// number, not the bytes.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, borsh::BorshSerialize, borsh::BorshDeserialize)]
 struct AttrCounts {
     entities: HashSet<EntityId>,
     values: HashMap<Box<[u8]>, usize>,

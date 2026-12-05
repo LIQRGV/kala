@@ -3,7 +3,9 @@
 use crate::value::ValueType;
 
 /// Whether an attribute holds over time or happens once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, borsh::BorshSerialize, borsh::BorshDeserialize,
+)]
 pub enum Kind {
     /// Holds from its assert until an explicit retract ("Greg is in Varrow").
     State,
@@ -15,7 +17,9 @@ pub enum Kind {
 /// The author's intended number of simultaneous values.
 ///
 /// A label, not a rule: writes are never rejected for breaking it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, borsh::BorshSerialize, borsh::BorshDeserialize,
+)]
 pub enum Cardinality {
     /// At most one value at a time is intended.
     One,
@@ -24,7 +28,9 @@ pub enum Cardinality {
 }
 
 /// Which way a `ref` attribute reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, borsh::BorshSerialize, borsh::BorshDeserialize,
+)]
 pub enum RefDirection {
     /// One-sided: `Mara trusts Edwin` says nothing about `Edwin trusts Mara`.
     Directed,
@@ -34,7 +40,7 @@ pub enum RefDirection {
 }
 
 /// One attribute declaration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub struct AttrDef {
     /// Whether this definition originated from schema-on-write.
     pub inferred: bool,
@@ -376,7 +382,7 @@ pub struct MigrationReport {
 
 /// The payload of a schema log entry. IDs are assigned consecutively; an
 /// existing attribute ID revises its definition, never its stored facts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub enum SchemaEdit {
     Attribute {
         id: crate::AttrId,

@@ -4,11 +4,9 @@
 //! The temporal layer ([`crate::world`]) and doctor read and write the
 //! indexes only through the [`OrderedKv`] contract: point reads and writes
 //! by full key, and forward scans in byte order from a lower bound.
-//! [`OrderedMap`] names the engine the indexes are built on (today
-//! [`MemoryMap`], an in-memory B-tree). Nothing outside this module names
-//! the container behind it, so replacing the in-memory map with on-disk
-//! sorted files (or an embedded store) is a change to this module, not to
-//! the layers above.
+//! [`OrderedMap`] uses an in-memory B-tree for newly built indexes. When
+//! a checkpoint is loaded, its sorted table stays immutable and new writes
+//! go to an overlay; callers continue to read the merged key order.
 //!
 //! The contract is deliberately small:
 //!
@@ -80,32 +78,18 @@ pub(crate) trait OrderedKv {
     }
 }
 
-/// The engine the indexes are built on: the one place that chooses it.
-pub(crate) type OrderedMap<V> = MemoryMap<V>;
+mod snapshot;
 
-/// The in-memory engine: an ordered map from byte-string keys to `V`,
-/// sorted by key bytes, held in a B-tree. Read and written through
-/// [`OrderedKv`]; its inherent methods are only construction and the test
-/// hooks.
+/// The engine used by native temporal indexes.
+pub(crate) use snapshot::SnapshotMap as OrderedMap;
+
+/// The in-memory engine used by fresh worlds, a byte-ordered B-tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemoryMap<V>(BTreeMap<Vec<u8>, V>);
 
 impl<V> Default for MemoryMap<V> {
     fn default() -> Self {
         MemoryMap(BTreeMap::new())
-    }
-}
-
-impl<V> MemoryMap<V> {
-    /// An empty map.
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    /// Every key, in order: for the index tamper hooks and tests.
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &[u8]> {
-        self.0.keys().map(Vec::as_slice)
     }
 }
 
@@ -159,18 +143,6 @@ impl<V> OrderedKv for MemoryMap<V> {
     }
 }
 
-/// Damage for the unit tests that check doctor notices a tampered index.
-#[cfg(test)]
-impl<V> MemoryMap<V> {
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
-        self.0.values_mut()
-    }
-}
-
 impl<V> FromIterator<(Vec<u8>, V)> for MemoryMap<V> {
     fn from_iter<I: IntoIterator<Item = (Vec<u8>, V)>>(iter: I) -> Self {
         MemoryMap(iter.into_iter().collect())
@@ -178,44 +150,114 @@ impl<V> FromIterator<(Vec<u8>, V)> for MemoryMap<V> {
 }
 
 #[cfg(test)]
-mod tests {
+mod conformance {
     use super::*;
+    use proptest::prelude::*;
 
-    fn map(keys: &[&[u8]]) -> OrderedMap<usize> {
-        keys.iter()
-            .enumerate()
-            .map(|(i, k)| (k.to_vec(), i))
-            .collect()
-    }
-
-    #[test]
-    fn scans_walk_forward_in_byte_order_from_the_bound() {
-        let m = map(&[b"b", b"a", b"ab", b"\xff", b""]);
-        let all: Vec<&[u8]> = m.keys().collect();
-        assert_eq!(all, [&b""[..], b"a", b"ab", b"b", b"\xff"]);
-        let from: Vec<&[u8]> = m.scan_from(b"ab").map(|(k, _)| k).collect();
-        assert_eq!(from, [&b"ab"[..], b"b", b"\xff"]);
-        let after: Vec<&[u8]> = m.scan(Bound::Excluded(b"ab")).map(|(k, _)| k).collect();
-        assert_eq!(after, [&b"b"[..], b"\xff"]);
-        // A bound between keys starts at the next key.
-        assert_eq!(m.scan_from(b"aa").next().map(|(k, _)| k), Some(&b"ab"[..]));
-        assert_eq!(m.scan(Bound::Excluded(b"\xff")).next(), None);
-    }
-
-    #[test]
-    fn point_writes_replace_and_remove() {
-        let mut m = OrderedMap::new();
-        assert!(m.is_empty());
-        assert_eq!(m.insert(b"k".to_vec(), 1), None);
-        assert_eq!(m.insert(b"k".to_vec(), 2), Some(1));
-        assert_eq!(
-            (m.len(), m.get(b"k"), m.contains_key(b"x")),
-            (1, Some(&2), false)
+    // Every backend runs the same operations against a sorted reference model.
+    // The small key alphabet exercises overwrites, adjacent prefixes, the
+    // empty key, NUL and the highest possible byte.
+    fn check<M: OrderedKv<Value = u16>>(
+        mut map: M,
+        initial: &[(Vec<u8>, u16)],
+        ops: &[(u8, Vec<u8>, u16)],
+    ) -> M {
+        let mut expected = initial.to_vec();
+        assert!(
+            map.iter()
+                .eq(expected.iter().map(|(k, v)| (k.as_slice(), v)))
         );
-        m.set(b"k", 3);
-        m.set(b"new", 4);
-        assert_eq!((m.get(b"k"), m.get(b"new")), (Some(&3), Some(&4)));
-        assert_eq!(m.remove(b"k"), Some(3));
-        assert_eq!(m.get(b"k"), None);
+        for (op, key, value) in ops {
+            let existing = expected.binary_search_by(|(k, _)| k.cmp(key));
+            let previous = existing.ok().map(|i| expected[i].1);
+            match op {
+                0 | 1 => {
+                    if *op == 0 {
+                        assert_eq!(map.insert(key.clone(), *value), previous);
+                    } else {
+                        map.set(key, *value);
+                    }
+                    match existing {
+                        Ok(i) => expected[i].1 = *value,
+                        Err(i) => expected.insert(i, (key.clone(), *value)),
+                    }
+                }
+                2 => {
+                    assert_eq!(map.remove(key), previous);
+                    if let Ok(i) = existing {
+                        expected.remove(i);
+                    }
+                }
+                _ => (),
+            }
+            let entries: Vec<_> = expected.iter().map(|(k, v)| (k.as_slice(), v)).collect();
+            let present = entries.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+            assert_eq!(map.get(key), present);
+            assert_eq!(map.contains_key(key), present.is_some());
+            assert_eq!(map.len(), entries.len());
+            assert_eq!(map.is_empty(), entries.is_empty());
+            assert!(map.iter().eq(entries.iter().copied()));
+            assert!(map.scan(Bound::Unbounded).eq(entries.iter().copied()));
+            let from = entries.partition_point(|(k, _)| *k < key);
+            let after = entries.partition_point(|(k, _)| *k <= key);
+            assert!(map.scan_from(key).eq(entries[from..].iter().copied()));
+            assert!(
+                map.scan(Bound::Excluded(key))
+                    .eq(entries[after..].iter().copied())
+            );
+        }
+        map
+    }
+
+    fn operations() -> impl Strategy<Value = Vec<(u8, Vec<u8>, u16)>> {
+        let key = prop::collection::vec(prop::sample::select(vec![0, 1, 127, 128, 255]), 0..5);
+        prop::collection::vec((0u8..4, key, any::<u16>()), 1..80)
+    }
+
+    proptest! {
+        #[test]
+        fn memory_matches_ordered_kv_contract(ops in operations()) {
+            check(MemoryMap::default(), &[], &ops);
+        }
+
+        #[test]
+        fn checkpoint_overlay_matches_ordered_kv_contract(before in operations(), after in operations()) {
+            let initial = check(OrderedMap::new(), &[], &before);
+            let rows: Vec<_> = initial.iter().map(|(k, v)| (k.to_vec(), *v)).collect();
+            let bytes = borsh::to_vec(&initial).unwrap();
+            let layered = borsh::from_slice::<OrderedMap<u16>>(&bytes).unwrap();
+            let changed = check(layered, &rows, &after);
+            let reopened = borsh::from_slice::<OrderedMap<u16>>(&borsh::to_vec(&changed).unwrap()).unwrap();
+            assert_eq!(reopened, changed);
+        }
+    }
+
+    #[test]
+    fn table_decoder_rejects_duplicates_and_reversed_keys() {
+        for keys in [[b"a", b"a"], [b"b", b"a"]] {
+            let rows = keys.map(|k| (k.to_vec(), 1u16)).to_vec();
+            let bytes = borsh::to_vec(&rows).unwrap();
+            assert!(borsh::from_slice::<OrderedMap<u16>>(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn neighboring_keys_and_overwrites() {
+        let ops = [
+            (0, vec![255], 1),
+            (0, vec![1], 2),
+            (1, vec![], 3),
+            (0, vec![1, 0], 4),
+            (0, vec![1], 5),
+            (1, vec![1], 6),
+            (3, vec![0, 255], 0),
+            (2, vec![1], 0),
+            (2, vec![1], 0),
+            (3, vec![255, 0], 0),
+            (2, vec![1, 0], 0),
+            (2, vec![255], 0),
+            (2, vec![], 0),
+        ];
+        check(MemoryMap::default(), &[], &ops);
     }
 }
