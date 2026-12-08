@@ -344,7 +344,13 @@ impl Exec<'_, '_> {
                         self.read_view();
                         let view = *self.view;
                         let schema = self.world.at_canon(view.canon());
+                        let required_type = labels
+                            .iter()
+                            .find(|label| schema.entities_of_type(label).is_ok());
                         for (name, _, _) in schema.node_type_definitions() {
+                            if required_type.is_some_and(|label| label != name) {
+                                continue;
+                            }
                             self.budget.step(1)?;
                             for e in view.entities_of_type(name)? {
                                 let e = e?;

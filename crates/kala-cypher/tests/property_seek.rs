@@ -226,3 +226,33 @@ transactions:
     assert_eq!(rows(&w, q, 100).unwrap(), expected);
     assert_eq!(rows(&w, scan, 100).unwrap(), expected);
 }
+
+#[test]
+fn declared_type_scan_skips_unrelated_nodes_under_budget() {
+    let mut w = World::in_memory(
+        kala_core::Schema::new()
+            .node_type("Person")
+            .node_type("Place"),
+    )
+    .unwrap();
+    w.create_entity("Person", None).unwrap();
+    for _ in 0..512 {
+        w.create_entity("Place", None).unwrap();
+    }
+    let q = kala_cypher::prepare(&w, "MATCH (p:Person) RETURN p").unwrap();
+    assert_eq!(
+        run(
+            &w,
+            &q.plan,
+            &Params::new(),
+            &Limits {
+                max_steps: 100,
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .rows
+        .len(),
+        1
+    );
+}
