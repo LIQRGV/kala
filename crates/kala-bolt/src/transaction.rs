@@ -1,4 +1,8 @@
 //! Bounded transaction options and session-owned snapshot state.
+mod concurrency;
+
+pub(crate) use concurrency::ConcurrencyMode;
+
 use crate::{
     error::{Failure, INVALID},
     message::Map,
@@ -8,7 +12,7 @@ use crate::{
     server::ServerConfig,
     write,
 };
-use kala_core::{Concurrency, OwnedTxn, World};
+use kala_core::{OwnedTxn, World};
 use kala_lang::write::StagedWrite;
 use std::{
     sync::Arc,
@@ -17,8 +21,7 @@ use std::{
 
 pub(crate) struct Options {
     pub read_only: bool,
-    pub concurrency: Concurrency,
-    pub pessimistic: bool,
+    pub concurrency: ConcurrencyMode,
     pub timeout: Duration,
     pub bookmark: u64,
 }
@@ -30,8 +33,7 @@ impl Options {
             Some(Value::String(m)) if m == "w" => false,
             _ => return Err(Failure::invalid()),
         };
-        let mut pessimistic = false;
-        let mut concurrency = Concurrency::default();
+        let mut concurrency = ConcurrencyMode::default();
         if let Some(metadata) = extra.get("tx_metadata") {
             let Value::Map(metadata) = metadata else {
                 return Err(Failure::invalid());
@@ -43,20 +45,7 @@ impl Options {
             )
             .map_err(|_| Failure::new(INVALID, "tx_metadata exceeds the 16 KiB limit"))?;
             if let Some(mode) = metadata.get("concurrency_mode") {
-                concurrency = match mode {
-                    Value::String(s) if s == "weak" => Concurrency::Weak,
-                    Value::String(s) if s == "optimistic" => Concurrency::Optimistic,
-                    Value::String(s) if s == "pessimistic" => {
-                        pessimistic = true;
-                        Concurrency::Optimistic
-                    }
-                    _ => {
-                        return Err(Failure::new(
-                            INVALID,
-                            "concurrency_mode must be weak, optimistic or pessimistic",
-                        ));
-                    }
-                };
+                concurrency = ConcurrencyMode::parse(mode)?;
             }
         }
         let timeout = match extra.get("tx_timeout") {
@@ -95,7 +84,6 @@ impl Options {
         Ok(Self {
             read_only,
             concurrency,
-            pessimistic,
             timeout,
             bookmark,
         })
@@ -127,17 +115,16 @@ pub(crate) enum Snapshot {
     /// began. An ordinary transaction starts here, and one
     /// that never writes stays here: it costs no replay and no slot.
     Read(Arc<World>),
-    /// A private writable handle and the transaction staged on it, opened
-    /// at the transaction's first write form, with its slot under the
-    /// write-transaction cap.
+    /// A private writable handle and its slot under the write-transaction
+    /// cap, opened at the first write or by the mode at BEGIN.
     Write(Box<OwnedTxn>, WriteSlot),
 }
 pub(crate) struct Transaction {
     pub snapshot: Snapshot,
     pub db: String,
     pub read_only: bool,
-    /// The mode BEGIN asked for; set on the writable handle when it opens.
-    pub concurrency: Concurrency,
+    /// The selected mode; applied to a writer when it opens.
+    pub concurrency: ConcurrencyMode,
     pub forms: Vec<StagedWrite>,
     pub bytes: usize,
     pub queried: bool,
@@ -188,7 +175,7 @@ impl Transaction {
             _ => {}
         }
     }
-    /// The transaction's writable handle, if it has written.
+    /// The transaction's writable handle, if it is already open.
     pub fn written(&mut self) -> Option<&mut OwnedTxn> {
         match &mut self.snapshot {
             Snapshot::Write(tx, _) => Some(tx),
@@ -198,9 +185,9 @@ impl Transaction {
     /// The writable transaction, opened now if this is the first write.
     ///
     /// Opening takes a slot under the write-transaction cap (for `account`)
-    /// and replays the world into a private handle, so it happens here, at
-    /// the first write form, and never at BEGIN: drivers begin every
-    /// transaction in write mode, and most of them only read.
+    /// and replays the world into a private handle. Modes that start with a
+    /// read snapshot defer that cost until the first write form. Drivers
+    /// begin in write mode by default even for transactions that only read.
     ///
     /// A reader pins its snapshot when it first queries. Open the writer
     /// against that same history so staging, reads and commit validation
@@ -236,7 +223,7 @@ impl Transaction {
                 writer.into_transaction()
             };
             owned.with(|tx| {
-                tx.set_concurrency(self.concurrency);
+                tx.set_concurrency(self.concurrency.core_mode());
                 tx.set_deadline(self.deadline);
                 tx.set_schema_additions_only(!admin);
                 tx.set_start_tick(begun.latest_tick());
@@ -250,5 +237,77 @@ impl Transaction {
     /// When to give up waiting for the client's next request.
     pub fn idle_expires(&self) -> Instant {
         self.deadline.min(self.idle_deadline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kala_core::Concurrency;
+
+    fn concurrency_metadata(mode: Value) -> Map {
+        let metadata = Map::from([("concurrency_mode".into(), mode)]);
+        Map::from([("tx_metadata".into(), Value::Map(metadata))])
+    }
+
+    #[test]
+    fn begin_metadata_selects_concurrency_policy() {
+        let config = ServerConfig::default();
+        for (name, expected, core, writer_at_begin, early_read) in [
+            (
+                None,
+                ConcurrencyMode::Optimistic,
+                Concurrency::Optimistic,
+                false,
+                true,
+            ),
+            (
+                Some("optimistic"),
+                ConcurrencyMode::Optimistic,
+                Concurrency::Optimistic,
+                false,
+                true,
+            ),
+            (
+                Some("weak"),
+                ConcurrencyMode::Weak,
+                Concurrency::Weak,
+                false,
+                false,
+            ),
+            (
+                Some("pessimistic"),
+                ConcurrencyMode::Pessimistic,
+                Concurrency::Optimistic,
+                true,
+                false,
+            ),
+        ] {
+            let extra =
+                name.map_or_else(Map::new, |s| concurrency_metadata(Value::String(s.into())));
+            let mode = Options::parse(&extra, "varrow", &config)
+                .unwrap()
+                .concurrency;
+            assert_eq!(mode, expected);
+            assert_eq!(mode.core_mode(), core);
+            assert_eq!(mode.requires_writer_at_begin(), writer_at_begin);
+            assert_eq!(mode.can_read_before_writer(), early_read);
+        }
+    }
+
+    #[test]
+    fn concurrency_metadata_rejects_unknown_modes_and_non_strings() {
+        let config = ServerConfig::default();
+        for value in [Value::String("serializable".into()), Value::Integer(1)] {
+            let Err(failure) = Options::parse(&concurrency_metadata(value), "varrow", &config)
+            else {
+                panic!("invalid concurrency mode accepted");
+            };
+            assert_eq!(failure.code, INVALID);
+            assert_eq!(
+                failure.message,
+                "concurrency_mode must be weak, optimistic or pessimistic"
+            );
+        }
     }
 }

@@ -631,7 +631,8 @@ impl Session<'_> {
                 "read or write privilege is required",
             ));
         }
-        if options.pessimistic {
+        let writer_at_begin = options.concurrency.requires_writer_at_begin();
+        if writer_at_begin {
             self.write_allowed(&name, options.read_only)?;
         }
         self.registry.require(&name)?;
@@ -642,36 +643,14 @@ impl Session<'_> {
             self.config.busy_timeout.min(options.timeout),
         )?;
         let deadline = now + options.timeout;
-        let snapshot = if options.pessimistic {
-            let account = format!("{}@{}", identity.principal, identity.host);
-            let slot = self
-                .registry
-                .write_slot(self.config.max_write_transactions, &account)?;
-            let remaining = || {
-                self.config
-                    .busy_timeout
-                    .min(deadline.saturating_duration_since(Instant::now()))
-            };
-            let mut writer = self.registry.open_writer(&name, remaining())?;
-            writer.set_busy_timeout(remaining());
-            let mut tx = writer
-                .into_locked_transaction()
-                .map_err(|e| write::store_error(e, true))?;
-            if tx.snapshot_tx() < begun.latest_tx() {
-                return Err(Failure::new(
-                    write::CONFLICT,
-                    "the world changed; run the transaction again",
-                ));
-            }
-            tx.with(|t| {
-                t.set_concurrency(options.concurrency);
-                t.set_deadline(deadline);
-                t.set_schema_additions_only(!identity.permits_admin(&name));
-            });
-            Snapshot::Write(Box::new(tx), slot)
-        } else {
-            Snapshot::Read(begun)
-        };
+        let snapshot = options.concurrency.start_snapshot(
+            self.registry,
+            self.config,
+            &name,
+            identity,
+            begun,
+            deadline,
+        )?;
         self.transaction = Some(Transaction {
             snapshot,
             db: name,
@@ -681,7 +660,7 @@ impl Session<'_> {
             bytes: 0,
             queried: false,
             summary_reads: false,
-            mode_set: options.pessimistic,
+            mode_set: writer_at_begin,
             cypher_forms: Vec::new(),
             server_statement: false,
             pending: crate::reads::Reads::default(),
@@ -787,7 +766,7 @@ impl Session<'_> {
             self.registry.name(requested)?.to_owned()
         };
         let options = Options::parse(extra, &name, self.config)?;
-        if options.pessimistic {
+        if options.concurrency.requires_writer_at_begin() {
             return Err(Failure::new(
                 INVALID,
                 "pessimistic concurrency requires BEGIN metadata",
@@ -835,7 +814,7 @@ impl Session<'_> {
                         "concurrency is allowed only in the first statement of a transaction",
                     ));
                 }
-                tx.concurrency = mode;
+                tx.concurrency = mode.into();
                 tx.mode_set = true;
                 query::Output::empty()
             }
@@ -1156,7 +1135,7 @@ impl Session<'_> {
             //   state a commit may have overtaken) the reading part runs on
             //   the writer, under the mutex, within `UNDER_WRITER_STEPS`.
             let reads = statement.requires_read();
-            let snapshot = if reads && options.concurrency != kala_core::Concurrency::Weak {
+            let snapshot = if reads && options.concurrency.can_read_before_writer() {
                 self.registry.cached_at_least(db, options.bookmark)?
             } else {
                 None
@@ -1185,7 +1164,7 @@ impl Session<'_> {
                 options.bookmark.max(pinned),
                 |world| {
                     let mut tx = world.begin();
-                    tx.set_concurrency(options.concurrency);
+                    tx.set_concurrency(options.concurrency.core_mode());
                     tx.set_schema_additions_only(!held.admin);
                     tx.set_deadline(deadline);
                     let (params, input) = match early {
@@ -1440,7 +1419,7 @@ impl Session<'_> {
                                 return Err(write::timeout());
                             }
                             let mut tx = world.begin();
-                            tx.set_concurrency(options.concurrency);
+                            tx.set_concurrency(options.concurrency.core_mode());
                             tx.set_deadline(deadline);
                             tx.set_schema_additions_only(!held.admin);
                             let form = bind(tx.base_world(), template, &mut remaining)?;
