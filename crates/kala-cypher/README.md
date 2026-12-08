@@ -153,6 +153,17 @@ actual property value at the pinned canon, including overlaps. Keys such
 as lists or mixed numeric types that require Cypher comparison take a scan
 path. OPTIONAL MATCH retains its existing evaluation order.
 
+A declared node type in a pattern such as `MATCH (p:Person)` limits node
+enumeration to that type at the requested canon. A label stored as a property
+still uses the label predicate. Mandatory matches can use the scalar value
+index for `<`, `<=`, `>` and `>=` with a literal or parameter on an indexed
+cardinality-one property. For example, `WHERE p.coronation_date <= 45` seeks
+historical values through 45 and checks whether they hold at the query tick
+and canon. With a declared type the planner prefers this seek when the
+attribute has fewer historical entity/value pairs than the estimated type
+population. A common attribute with a narrow bound can still use a type scan.
+See the [comparison against the previous engine](PROPERTY_SCANS.md).
+
 ## Results and NULL
 
 | Behavior | Cypher | Datalog |
