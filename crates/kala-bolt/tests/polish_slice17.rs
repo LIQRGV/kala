@@ -24,8 +24,11 @@ impl Transport for Counting {
         self.inner.read_until(bytes, deadline)
     }
     fn write_until(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<usize> {
+        // A client can receive the bytes before write_until returns. Keep its
+        // snapshot of the log synchronized with the write it just observed.
+        let mut writes = self.writes.lock().unwrap();
         let n = self.inner.write_until(bytes, deadline)?;
-        self.writes.lock().unwrap().push(n);
+        writes.push(n);
         Ok(n)
     }
     fn finish(&mut self, deadline: Instant) -> io::Result<()> {
