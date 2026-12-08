@@ -655,6 +655,23 @@ impl World {
         self.journal.latest_tx()
     }
 
+    /// Publish one completed transaction after applying all its entries. The
+    /// final maximum can fall on a correction or stay equal across a multi-op
+    /// replacement. Intermediate maxima never represent a readable canon.
+    fn finish_committed_tx(&mut self, tx: TxId) {
+        let tick = self.indexes.latest_tick();
+        if self
+            .indexes
+            .tick_history
+            .last()
+            .map_or(Tick(0), |&(_, t)| t)
+            != tick
+        {
+            self.indexes.tick_history.push((tx, tick));
+        }
+        self.journal.set_latest_tx(tx);
+    }
+
     /// Last durable canon visible here. A transaction-private read view puts
     /// staged entries one canon beyond this boundary.
     pub fn committed_canon(&self) -> TxId {
@@ -1074,6 +1091,45 @@ mod tests {
         let mara = w.create_entity("CHARACTER", Some("mara")).unwrap();
         let varrow = w.create_entity("PLACE", Some("varrow")).unwrap();
         (w, greg, mara, varrow)
+    }
+
+    #[test]
+    fn tick_history_records_only_committed_changes_of_the_maximum() {
+        let (mut w, greg, mara, place) = world();
+        assert!(w.indexes.tick_history.is_empty());
+        let negative = w
+            .assert(greg, "located_in", Value::Ref(place), Some(Tick(-5)))
+            .unwrap()
+            .entries[0];
+        let first = w.latest_tx();
+        let peak = w
+            .assert(mara, "located_in", Value::Ref(place), Some(Tick(10)))
+            .unwrap()
+            .entries[0];
+        let second = w.latest_tx();
+        let mut tx = w.begin();
+        tx.correct(peak, Correction::Delete).unwrap();
+        tx.assert(greg, "ally_of", Value::Ref(mara), Some(Tick(10)))
+            .unwrap();
+        let replacement = tx.commit().unwrap().entries[1];
+        {
+            let mut dropped = w.begin();
+            dropped
+                .assert(mara, "located_in", Value::Ref(place), Some(Tick(99)))
+                .unwrap();
+        }
+        w.correct(replacement, Correction::Delete).unwrap();
+        let third = w.latest_tx();
+        w.correct(negative, Correction::Delete).unwrap();
+        assert_eq!(
+            w.indexes.tick_history,
+            [
+                (first, Tick(-5)),
+                (second, Tick(10)),
+                (third, Tick(-5)),
+                (w.latest_tx(), Tick(0))
+            ]
+        );
     }
 
     /// `E_latest` / `R_latest` rebuilt from the main indexes: each key's

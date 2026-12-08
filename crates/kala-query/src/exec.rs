@@ -349,7 +349,7 @@ impl Request<'_> {
         let width = slots.len();
         budget.row_bytes = row_bytes(width);
         let mut ex = Exec::new(self.world, view, meter, width, budget, interner, &prog.rels);
-        // The default tick's read (a walk of the E index at an older canon).
+        // Charge the historical lookup used to resolve the default tick.
         ex.charge_index_work()?;
         let rows = ex.eval(&prog.steps)?;
         if let Some(limit) = self.result_rows

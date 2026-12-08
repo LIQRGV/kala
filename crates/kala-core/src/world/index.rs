@@ -389,8 +389,9 @@ pub(super) fn seek_entry<'i, M: OrderedKv<Value = Mark>>(
 
 /// Every index over a world's stored facts, with the tables derived
 /// alongside them (the value table, tick counts and planner statistics).
-/// All of it is a copy of the log: written only by [`World::index_entry`],
-/// on commit and replay, and rebuilt from the log on open.
+/// Commit and replay derive the indexes from the log. [`World::index_entry`]
+/// applies fact entries and [`World::finish_committed_tx`] records the final
+/// latest tick at the transaction boundary.
 #[derive(Debug, Clone, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub(super) struct Indexes {
     /// Forward index `E|entity|attr|value|^tick|^tx -> mark` (layout in
@@ -454,6 +455,9 @@ pub(super) struct Indexes {
     /// counted. The last tick is the world's latest tick. Derived from the
     /// indexes; maintained by [`World::index_entry`] on commit and replay.
     pub(super) tick_counts: BTreeMap<Tick, u64>,
+    /// Final maximum at each committed transaction that changed it. With
+    /// no preceding change the answer is Tick(0), including at genesis.
+    pub(super) tick_history: Vec<(TxId, Tick)>,
     /// The planner's per-attribute estimates behind [`World::attr_stats`].
     /// Derived from the log like the indexes (never written to it):
     /// maintained by [`World::index_entry`] on commit and replay.
@@ -487,6 +491,7 @@ impl Indexes {
             values: ValueTable::default(),
             content_hash,
             tick_counts: BTreeMap::new(),
+            tick_history: Vec::new(),
             attr_counts: HashMap::new(),
         }
     }

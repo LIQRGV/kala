@@ -169,47 +169,27 @@ impl View<'_> {
     /// [`World::latest_tick`].
     ///
     /// Cost: at the latest canon, one lookup in the world's per-tick counts.
-    /// At an older canon, a walk over the whole `E` index (every stored
-    /// entry), so linear in the size of the world: fine for milestone 0's
-    /// in-memory worlds, not for a hot path.
+    /// At an older canon, binary-search the commits that changed the maximum.
     pub fn latest_tick(&self) -> Tick {
         if self.latest {
             return self.world.latest_tick();
         }
-        let canon = self.canon;
-        let mut best: Option<Tick> = None;
-        // The key (history and tick) whose current entry at the canon was
-        // already found: its older entries are skipped.
-        let mut done: Option<&[u8]> = None;
-        // Unbounded meters retain the old bulk-count fast path.
-        let work = if self.work.0.is_some_and(|m| m.limit.is_none()) {
-            self.work.add(self.world.indexes.e_index.len() as u64);
-            Work::NONE
-        } else {
-            self.work
-        };
-        for (k, mark) in self.world.indexes.e_index.iter() {
-            if !work.add(1) {
-                break;
-            }
-            let at_key = key::without_tx(k);
-            if done == Some(at_key) {
-                continue;
-            }
-            // Within one key, entries are newest tx first, so the first
-            // with `tx <= canon` is the key's current entry at the canon.
-            let Some((tick, tx)) = key::e_key_tick_and_tx(k) else {
-                continue;
-            };
-            if tx > canon {
-                continue;
-            }
-            done = Some(at_key);
-            if mark.op().is_some() && best.is_none_or(|b| tick > b) {
-                best = Some(tick);
+        let mut remaining = self.world.indexes.tick_history.as_slice();
+        let mut best = Tick(0);
+        while !remaining.is_empty() && self.work.add(1) {
+            let mid = remaining.len() / 2;
+            let (tx, tick) = remaining[mid];
+            if tx <= self.canon {
+                best = tick;
+                if tx == self.canon {
+                    break;
+                }
+                remaining = &remaining[mid + 1..];
+            } else {
+                remaining = &remaining[..mid];
             }
         }
-        best.unwrap_or(Tick(0))
+        best
     }
 
     /// Whether value `v` of `entity.attr` holds at tick `t` in this canon.

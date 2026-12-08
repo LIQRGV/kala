@@ -291,7 +291,7 @@ fn relationship_reads_cover_forward_reverse_inverse_and_bidirectional_paths() {
 }
 
 #[test]
-fn lazy_entity_walk_stops_once_and_historical_latest_tick_is_bounded() {
+fn lazy_entity_walk_stops_once() {
     let w = world(1_000);
     let view = w.at_canon_main(w.latest_tx());
     let meter = WorkMeter::bounded(100, None);
@@ -307,8 +307,34 @@ fn lazy_entity_walk_stops_once_and_historical_latest_tick_is_bounded() {
         }))
     ));
     assert!(ids.next().is_none());
-    let meter = WorkMeter::bounded(100, None);
-    limited(view.metered(&meter).latest_tick(), &meter);
+}
+
+// 256 distinct maxima followed by 1,000 backdated facts. The budget depends on
+// the number of changes of the maximum, independent of the size of the E index.
+#[test]
+fn historical_latest_tick_fits_a_logarithmic_probe_budget() {
+    let mut w = world(0);
+    let e = w.create_entity("N", None).unwrap();
+    for i in 1..=256 {
+        w.assert(e, "score", Value::I64(i), Some(Tick(i))).unwrap();
+    }
+    let last_change = w.latest_tx();
+    for i in 0..1000 {
+        w.assert(e, "score", Value::I64(-i), Some(Tick(-i)))
+            .unwrap();
+    }
+    for (canon, expected) in [
+        (TxId(last_change.0 - 128), 128),
+        (TxId(last_change.0 + 511), 256),
+    ] {
+        let view = w.at_canon(canon);
+        let meter = WorkMeter::bounded(10, None);
+        assert_eq!(view.metered(&meter).latest_tick().unwrap(), Tick(expected));
+        let probes = meter.keys();
+        assert!((1..=10).contains(&probes));
+        let short = WorkMeter::bounded(probes - 1, None);
+        limited(view.metered(&short).latest_tick(), &short);
+    }
 }
 
 #[test]

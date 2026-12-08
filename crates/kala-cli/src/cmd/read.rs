@@ -90,8 +90,7 @@ impl Ctx {
         self.world.at_canon(self.canon)
     }
 
-    /// The tick given, else the latest tick at the canon. Call it once per
-    /// command: at an older canon the latest tick is a walk over the world.
+    /// The tick given, else the latest tick at the chosen canon.
     pub fn tick(&self, given: Option<Tick>) -> Tick {
         given.unwrap_or_else(|| self.view().latest_tick())
     }

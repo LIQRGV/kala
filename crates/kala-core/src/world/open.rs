@@ -721,8 +721,10 @@ impl World {
                 Err(fault) => refused(entry.id, fault),
             }
         }
-        // Also when its Commit was refused: the transaction is over.
-        self.journal.set_latest_tx(tx);
+        // A refused Commit still ends this transaction in a doctor rebuild.
+        if self.latest_tx() < tx {
+            self.finish_committed_tx(tx);
+        }
     }
 
     /// Every kept entry grouped by transaction, in log order: what doctor
@@ -1162,7 +1164,7 @@ impl World {
         {
             self.journal.replayed_commits += 1;
         }
-        self.journal.set_latest_tx(tx);
+        self.finish_committed_tx(tx);
         Ok(())
     }
 

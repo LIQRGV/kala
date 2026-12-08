@@ -4,13 +4,13 @@ Run `kala checkpoint WORLD.kala` to save a checkpoint at the committed tip. Run 
 
 ## Files and verification
 
-Checkpoint format `KALACK03` accompanies journal format 6. The two generation slots are `WORLD.kala.checkpoint.0` and `WORLD.kala.checkpoint.1` alongside the journal. On Unix the writer creates owner-only files, and a reader accepts regular private files owned by its own effective user. Each generation contains these fields.
+Checkpoint format `KALACK04` accompanies journal format 6. The two generation slots are `WORLD.kala.checkpoint.0` and `WORLD.kala.checkpoint.1` alongside the journal. On Unix the writer creates owner-only files, and a reader accepts regular private files owned by its own effective user. Each generation contains these fields.
 
 | Section | Contents |
 | --- | --- |
 | Header | Checkpoint and journal versions, Unicode folding and normalization versions, device and inode on Unix, covered transaction, entry count, byte range of its commit, chained CRC, SHA-256 digests for the covered bytes and checkpoint payload with metadata |
 | Catalog | Node types and origins, versioned attribute definitions, world settings, entity handles, interned triples and the transactions that defined them |
-| Indexes | Sorted forward, reverse, value, folded-value, latest-revision and active adjacency rows, precision, unindexed string table, tick counts and planner statistics |
+| Indexes | Sorted forward, reverse, value, folded-value, latest-revision and active adjacency rows, precision, unindexed string table, tick counts, committed changes of the latest tick, and planner statistics |
 | History | Original entries in author order and the current revision of each corrected fact |
 
 Saving reads the journal prefix and compares its committed entries with the handle's history. The writer creates a private temporary file in the same directory, writes and syncs the complete snapshot, chooses a generation slot under the journal writer lock, atomically renames the file and syncs the directory on Unix. An interrupted publication can leave an unused temporary file. Opening considers only the two named generations.

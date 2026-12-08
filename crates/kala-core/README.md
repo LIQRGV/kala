@@ -45,6 +45,85 @@ ticks, so it sees one key even at the oldest canon. The last-tick probe starts
 above those changes and walks past them. The same-tick case isolates the cost
 of skipping newer transactions within one tick.
 
+## Latest story tick at a historical canon
+
+Kala records a `(transaction, latest_tick)` pair at the end of a commit only
+when its final maximum differs from the preceding one. A correction can lower
+that maximum. A prequel, a schema-only commit, or moving one of two facts tied
+at the maximum can leave it unchanged. An older-canon read binary-searches
+the transaction IDs for the last change visible at the requested canon. The
+default before the first change is tick zero. Current-canon reads continue
+to use the existing per-tick counts or the transaction-private default.
+
+### Benchmark
+
+```sh
+cargo run --release --locked -p kala-core --example latest_tick_history
+cargo test --locked -p kala-core --test bounded_meter historical_latest_tick
+```
+
+The benchmark writes the same 4,096 ticks in two orders. In the first,
+the maximum arrives first and the remaining facts are backdated. In the
+second, every commit advances it. Each run checks 512 historical canons,
+times their unmetered lookups, and checks that reopening a checkpoint
+reproduces the answers. The table gives medians of 11 paired release runs
+on Linux x86-64, Intel i7-13650HX, Rust 1.100.0. Both binaries ran on the
+same CPU with alternating execution order after one warm-up pair. The
+baseline used this same example with the engine at `3ec3eeb`.
+
+| Per-operation cost | Maximum changes once, before → after | Maximum changes every commit, before → after |
+| --- | ---: | ---: |
+| Historical latest tick | 29.1 µs → 3 ns | 30.9 µs → 52 ns |
+| Mean index probes per historical read | 4,096 → 1 | 4,096 → 11.02 |
+| In-memory write | 2.40 → 2.37 µs | 2.29 → 2.28 µs |
+| Full journal replay | 7.87 → 7.68 ms | 6.74 → 6.70 ms |
+| Checkpoint publication | 2.84 → 2.66 ms | 2.62 → 2.66 ms |
+| Open from checkpoint | 2.15 → 2.09 ms | 1.95 → 1.91 ms |
+| Additional checkpoint bytes | 20 | 65,540 |
+
+The historical read gain justifies retaining the index. Each commit checks
+the existing maximum once. Each change uses 16 bytes of array payload in
+memory and in a checkpoint, plus a single four-byte length in the checkpoint.
+The in-memory vector can reserve spare capacity, and cloning indexes for a
+transaction-private world copies its history. Both journals stayed at
+385,213 bytes. Write and open timings varied between runs. The file tests
+used a warm Linux tmpfs and measure CPU and memory costs more directly than
+storage-device latency. After upgrading from the previous checkpoint format,
+the first open replays the journal until a current checkpoint is published.
+
+## Archived experiment with frozen relationship snapshots
+
+The prototype prepared one entity, relationship direction and canon. It
+sorted visible changes by story tick and froze active partners after at
+least 64 membership changes, increasing the spacing for dense sets. A
+historical read picked the snapshot with the fewest intervening changes
+and applied or undid them through the requested tick. Retcons kept
+earlier canons readable. The prototype and its benchmark were retired
+after measurement.
+
+The table records the original in-memory release run on Linux x86-64 with
+an Intel i7-13650HX and Rust 1.100.0. Each workload had 4,096 visits.
+Both paths returned the same sorted neighbor and edge IDs at 32 story
+ticks. Times are medians of seven batches at the latest canon after moving
+one departure. Array bytes exclude temporary build memory and allocator overhead.
+
+| Workload | Ordinary read | Prepared read | One-time build | Retained arrays | Reads to repay build |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Busy place, about 30 present | 850 µs | 1.78 µs | 433 µs | 161 KiB | 1 |
+| Traveller, one usual location at a time | 898 µs | 0.318 µs | 381 µs | 132 KiB | 1 |
+| Dense place, up to 4,096 present | 1,050 µs | 183 µs | 608 µs | 254 KiB | 1 |
+| Repeated visits to one partner | 0.347 µs | 0.217 µs | 216 µs | 131 KiB | 1,660 |
+
+At the canon just before the retcon, the busy-place read went from 870 µs to
+1.73 µs and the traveller read from 862 µs to 0.250 µs. Break-even divides the
+build time by the per-read saving and rounds up. It applies to this mix of query ticks.
+
+In a separate 1,024-visitor world, moving a departure cost 3.05 µs per commit
+with ordinary indexes, 3.46 µs with the earlier canon still prepared, and
+84.5 µs when explicitly preparing the new canon after every commit. These are
+in-memory corrections on a cardinality-many relationship. File sync time and
+cardinality-one overlap checks are outside this measurement.
+
 ## Edwin's allies, by hand
 
 ```rust

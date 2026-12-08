@@ -34,16 +34,22 @@ fn historical_state_tail_and_further_writes_match_full_replay() {
         .assert(a, "name", Value::Str("Tail".into()), Some(Tick(60)))
         .unwrap()
         .entries[0];
+    let peak = writer.latest_tx();
     let bytes = fs::read(&path).unwrap();
     assert_eq!(writer.checkpoint().unwrap(), bytes.len() as u64);
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(World::checkpoint_offset(&path), Some(bytes.len() as u64));
     assert_eq!(World::open(&path).unwrap().replayed_commits(), 0);
+    let mut follower = World::open(&path).unwrap();
     writer.correct(note, Correction::Delete).unwrap();
+    assert_eq!(follower.catch_up().unwrap(), 1);
     let reader = World::open_read_only(&path).unwrap();
     let mut resumed = World::open(&path).unwrap();
-    for world in [&reader, &resumed] {
+    for world in [&reader, &resumed, &follower] {
         assert_eq!(world.replayed_commits(), 1);
+        assert_eq!(world.at_canon(TxId(peak.0 - 1)).latest_tick(), Tick(-45));
+        assert_eq!(world.at_canon(peak).latest_tick(), Tick(60));
+        assert_eq!(world.latest_tick(), Tick(-45));
         assert_eq!(
             world.entries().collect::<Vec<_>>(),
             writer.entries().collect::<Vec<_>>()
@@ -67,6 +73,12 @@ fn historical_state_tail_and_further_writes_match_full_replay() {
     let reference = dir.path().join("full.kala");
     fs::copy(&path, &reference).unwrap();
     let full = World::open_read_only(&reference).unwrap();
+    for tx in 0..=resumed.latest_tx().0 {
+        assert_eq!(
+            resumed.at_canon(TxId(tx)).latest_tick(),
+            full.at_canon(TxId(tx)).latest_tick()
+        );
+    }
     assert_eq!(resumed.index_dump(), full.index_dump());
     assert_eq!(
         resumed.entries().collect::<Vec<_>>(),
@@ -152,8 +164,11 @@ fn private_reads_overlay_the_sorted_base_and_rollback_discards_them() {
         t.assert(a, "name", Value::Str("Private".into()), Some(at))
     })
     .unwrap();
+    let private = txn.read_view().unwrap();
+    assert_eq!(private.latest_tick(), at);
+    assert_eq!(private.at_canon(w.latest_tx()).latest_tick(), Tick(-45));
     assert_eq!(
-        txn.read_view().unwrap().as_of(a, "name", at).unwrap(),
+        private.as_of(a, "name", at).unwrap(),
         [Value::Str("Private".into())]
     );
     assert_eq!(
@@ -328,11 +343,11 @@ fn active_neighbors_from_checkpoint_follow_journal_tail_and_older_canon() {
     let reopened = World::open_read_only(&path).unwrap();
     assert_eq!(reopened.replayed_commits(), 1);
     verify(&reopened);
-    // A sidecar from before active adjacency was serialized falls back to
+    // A sidecar from before latest-tick history was serialized falls back to
     // full replay. The format-6 journal still reconstructs the same answers.
     let sidecar = dir.path().join("world.kala.checkpoint.0");
     let mut bytes = fs::read(&sidecar).unwrap();
-    bytes[..8].copy_from_slice(b"KALACK02");
+    bytes[..8].copy_from_slice(b"KALACK03");
     fs::write(sidecar, bytes).unwrap();
     let replayed = World::open_read_only(&path).unwrap();
     assert_eq!(replayed.replayed_commits(), writer.latest_tx().0);

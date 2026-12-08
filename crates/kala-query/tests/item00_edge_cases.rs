@@ -71,10 +71,9 @@ fn attr_scan_at_an_older_canon_exhausts_a_small_step_budget() {
 }
 
 #[test]
-fn default_tick_walk_at_an_older_canon_is_metered() {
-    // A one-entity read at the default tick at an older canon needs only the
-    // canon's latest tick (a walk of the E index over 3,000 facts); that
-    // walk alone must exhaust a small step budget.
+fn historical_default_tick_fits_a_small_step_budget() {
+    // Isolate the default-tick lookup with a bound-entity E seek.
+    // An explicit attribute scan has its own independent cost (tested above).
     let mut w = World::in_memory(wide_schema()).unwrap();
     let mut t = w.begin();
     let mut first = None;
@@ -94,15 +93,13 @@ fn default_tick_walk_at_an_older_canon_is_metered() {
             "year",
             tv("v"),
             kala_query::TickSource::Default,
-            Access::Scan,
+            Access::E,
         ),
     );
     p.canon = CanonSource::Const(older);
-    match run(&w, &p, &Params::new(), &limits(500, 1 << 30)) {
-        Err(QueryError::StepBudget { .. }) => {}
-        other => panic!("expected StepBudget, got {:?}", other.map(|r| r.rows)),
-    }
-    run(&w, &p, &Params::new(), &limits(10_000_000, 1 << 30)).expect("fits");
+    let result = run(&w, &p, &Params::new(), &limits(500, 1 << 30)).expect("fits");
+    assert_eq!(result.tick, Tick(2_999));
+    assert_eq!(result.rows, [[kala_query::Datum::Value(Value::I64(0))]]);
 }
 
 /// `n` characters, character `i` with year `i` and a `size`-byte bio.

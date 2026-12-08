@@ -1361,7 +1361,7 @@ impl Txn<'_> {
         // own copy.
         drop(held);
         let entries = self.apply(&encoded);
-        self.world.journal.set_latest_tx(self.s.tx);
+        self.world.finish_committed_tx(self.s.tx);
         self.world.journal.record(encoded.entries, self.s.tx);
         let warnings = before.warnings(self.world);
         Ok(CommitResult {
