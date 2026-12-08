@@ -89,6 +89,27 @@ fn auto_commit_write_commits_before_run_succeeds() {
     );
 }
 
+#[test]
+fn reset_drops_a_partial_auto_commit_result_and_its_summary() {
+    let server = writable_server();
+    let before = world(&server).latest_tx().0;
+    let mut client = Client::ready(&server);
+    client.run_empty("UNWIND [41, 42] AS i CREATE (:CHARACTER {age:i}) RETURN i");
+    let (rows, partial) = client.pull(1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(partial.get("has_more"), Some(&Value::Bool(true)));
+
+    client.reset();
+    assert_eq!(world(&server).latest_tx().0, before + 1);
+    client.run_empty(client::ALLIES);
+    let (rows, summary) = client.pull(-1);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(summary.get("type"), Some(&string("r")));
+    assert_eq!(summary.get("db"), Some(&string("varrow")));
+    assert!(!summary.contains_key("bookmark"));
+    assert!(!summary.contains_key("kala"));
+}
+
 const INVALID: &str = "Neo.ClientError.Request.Invalid";
 const FORBIDDEN: &str = "Neo.ClientError.Security.Forbidden";
 const CONFLICT: &str = "Neo.TransientError.Transaction.DeadlockDetected";

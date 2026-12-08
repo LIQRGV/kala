@@ -11,6 +11,7 @@ mod message;
 pub mod packstream;
 mod query;
 mod registry;
+mod result_stream;
 mod server;
 mod session;
 mod standby;

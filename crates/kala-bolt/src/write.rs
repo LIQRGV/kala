@@ -1,4 +1,6 @@
 //! Shared staging, safe error mapping, and committed write summaries.
+pub(crate) mod execute;
+
 use crate::{
     error::{FORBIDDEN, Failure, INVALID, STORE, SYNTAX, TYPE},
     message::Map,
@@ -18,6 +20,24 @@ const SEMANTIC: &str = "Neo.ClientError.Statement.SemanticError";
 const CONSTRAINT: &str = "Neo.ClientError.Schema.ConstraintValidationFailed";
 pub(crate) const MAX_FORMS: usize = 256;
 pub(crate) use kala_lang::params::MAX_STAGED_BYTES;
+
+pub(crate) fn log_commit(
+    connection_id: u64,
+    principal: Option<&str>,
+    db: &str,
+    result: &CommitResult,
+    forms: usize,
+) {
+    if result.committed {
+        crate::log::logln!(
+            "event=bolt_write_committed connection_id={connection_id} db={} user={:?} tx={} forms={forms} changed={}",
+            crate::error::escape(db),
+            principal.map(crate::error::escape),
+            result.tx.0,
+            result.changed
+        );
+    }
+}
 
 /// Charge retained statement data across the entire explicit transaction.
 pub(crate) fn charge(total: &mut usize, bytes: usize, limit: usize) -> Result<(), Failure> {
