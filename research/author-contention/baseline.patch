@@ -1,0 +1,414 @@
+diff --git a/crates/kala-bolt/src/lib.rs b/crates/kala-bolt/src/lib.rs
+index df0499a..12582eb 100644
+--- a/crates/kala-bolt/src/lib.rs
++++ b/crates/kala-bolt/src/lib.rs
+@@ -30,3 +30,8 @@ mod transaction;
+ mod write;
+
+ use kala_query::reads;
++
++// Observations for the disposable author-contention benchmark.
++pub static CACHE_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++pub static READ_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++pub static READ_OPEN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+diff --git a/crates/kala-bolt/src/registry.rs b/crates/kala-bolt/src/registry.rs
+index 5503154..fbf29de 100644
+--- a/crates/kala-bolt/src/registry.rs
++++ b/crates/kala-bolt/src/registry.rs
+@@ -264,7 +264,9 @@ impl Registry {
+         let db = self.database(name)?;
+         let until = Instant::now() + busy;
+         let mut cached = loop {
++            let started = Instant::now();
+             let mut cached = Self::lock_writer(&db, until)?;
++            kala_core::contention_probe::elapsed(&crate::CACHE_WAIT_NS, started);
+             if cached.is_none() {
+                 *cached = Some(self.open_writer_for(name, &db, busy)?);
+             }
+@@ -353,8 +355,11 @@ impl Registry {
+             self.load(name, db)?;
+         }
+         db.writer_opens.fetch_add(1, Ordering::Relaxed);
++        let started = Instant::now();
+         let mut world =
+             World::open_waiting(path, busy).map_err(|e| crate::write::store_error(e, true))?;
++        kala_core::contention_probe::elapsed(&kala_core::contention_probe::OPEN_NS, started);
++        kala_core::contention_probe::OPENS.fetch_add(1, Ordering::Relaxed);
+         if crate::system::is_system(&world) {
+             return Err(Failure::new(
+                 crate::error::FORBIDDEN,
+@@ -637,7 +642,10 @@ impl Registry {
+             return Err(Self::incomplete(name));
+         }
+         db.reader_opens.fetch_add(1, Ordering::Relaxed);
++        let started = Instant::now();
+         let world = Arc::new(World::open_read_only(&db.path).map_err(Failure::store)?);
++        kala_core::contention_probe::elapsed(&crate::READ_OPEN_NS, started);
++        crate::READ_OPENS.fetch_add(1, Ordering::Relaxed);
+         // Content, not a filename, identifies privileged worlds. A renamed
+         // system file must never become readable using an ordinary read grant.
+         if crate::system::is_system(&world) != (name == "system") {
+diff --git a/crates/kala-bolt/tests/author_contention.rs b/crates/kala-bolt/tests/author_contention.rs
+new file mode 100644
+index 0000000..365f1d3
+--- /dev/null
++++ b/crates/kala-bolt/tests/author_contention.rs
+@@ -0,0 +1,303 @@
++#[path = "common/client.rs"]
++mod client;
++mod common;
++
++use client::{Client, map, string};
++use common::{Running, VARROW};
++use kala_bolt::packstream::Value;
++use kala_bolt::{Server, ServerConfig};
++use kala_core::{Tick, World, contention_probe as probe};
++use std::sync::{Barrier, atomic::Ordering};
++use std::thread;
++use std::time::{Duration, Instant};
++
++const TOTAL: usize = 256;
++const READY: usize = 32;
++
++fn server() -> Running {
++    let dir = tempfile::tempdir().unwrap();
++    drop(kala_fixture::load_fixture_to(VARROW, &dir.path().join("varrow.kala")).unwrap());
++    let config = ServerConfig {
++        listen: vec!["127.0.0.1:0".parse().unwrap()],
++        default_db: Some("varrow".into()),
++        max_write_transactions: 2 * READY,
++        checkpoint_on_shutdown: false,
++        ..Default::default()
++    };
++    let server = Server::bind_accounts(dir.path(), config).unwrap();
++    Running::from_server(dir, server)
++}
++
++fn connect(server: &Running) -> Client {
++    let c = Client::ready(server);
++    c.stream.set_nodelay(true).unwrap();
++    c
++}
++
++fn begin(c: &mut Client, pessimistic: bool) {
++    let mode = if pessimistic {
++        "pessimistic"
++    } else {
++        "optimistic"
++    };
++    c.send(
++        0x11,
++        vec![map(&[(
++            "tx_metadata",
++            map(&[("concurrency_mode", string(mode))]),
++        )])],
++    );
++    c.success();
++}
++
++fn commit(c: &mut Client) {
++    c.send(0x12, vec![]);
++    c.success();
++}
++
++fn form(body: &str) -> String {
++    format!("// kala:datalog\n{body}")
++}
++
++fn world(s: &Running) -> World {
++    World::open_read_only(&s.dir.path().join("varrow.kala")).unwrap()
++}
++
++fn counters() -> [u64; 8] {
++    [
++        &probe::SYNCS,
++        &probe::SYNC_NS,
++        &probe::LOCK_NS,
++        &probe::OPENS,
++        &probe::OPEN_NS,
++        &kala_bolt::CACHE_WAIT_NS,
++        &kala_bolt::READ_OPENS,
++        &kala_bolt::READ_OPEN_NS,
++    ]
++    .map(|c| c.load(Ordering::Relaxed))
++}
++
++fn handles() -> Vec<String> {
++    let mut list: Vec<_> = (1..=24).map(|n| format!("v{n:02}")).collect();
++    list.extend(
++        [
++            "edwin", "greg", "mara", "lisa", "tomas", "hild", "osric", "wren",
++        ]
++        .map(str::to_owned),
++    );
++    list
++}
++
++fn p95(samples: &mut [u64]) -> u64 {
++    samples.sort_unstable();
++    samples[(samples.len() * 95).div_ceil(100) - 1]
++}
++
++fn independent(rep: usize, writers: usize, explicit: bool) {
++    let s = server();
++    let mut clients: Vec<_> = (0..writers).map(|_| connect(&s)).collect();
++    let names = handles();
++    let mut seed = String::from("[");
++    for name in &names {
++        for field in 0..TOTAL / names.len() {
++            seed.push_str(&format!("[:assert :{name} :draft_{field} 0 :at 0]"));
++        }
++    }
++    seed.push(']');
++    clients[0].query(&form(&seed));
++    clients[0].query(&form("[:find ?n :at 45 :where [:v01 :name ?n]]"));
++    let old = world(&s).latest_tx().0;
++    let gate = Barrier::new(writers + 1);
++    let before = counters();
++    let (elapsed, mut end_to_end, mut ack) = thread::scope(|scope| {
++        let mut jobs = Vec::new();
++        for (id, mut c) in clients.into_iter().enumerate() {
++            let gate = &gate;
++            let names = &names;
++            jobs.push(scope.spawn(move || {
++                let mut total = vec![];
++                let mut commit_only = vec![];
++                gate.wait();
++                for edit in (id..TOTAL).step_by(writers) {
++                    let name = &names[edit % names.len()];
++                    let field = edit / names.len();
++                    let op = form(&format!("[:set :{name} :draft_{field} 1 :at 45]"));
++                    let start = Instant::now();
++                    if explicit {
++                        begin(&mut c, false);
++                    }
++                    let write = Instant::now();
++                    c.run_empty(&op);
++                    let run_ack = write.elapsed();
++                    c.pull(-1);
++                    let acknowledged = if explicit {
++                        let committing = Instant::now();
++                        commit(&mut c);
++                        committing.elapsed()
++                    } else {
++                        run_ack
++                    };
++                    total.push(start.elapsed().as_micros() as u64);
++                    commit_only.push(acknowledged.as_micros() as u64);
++                }
++                (Instant::now(), total, commit_only)
++            }));
++        }
++        let started = Instant::now();
++        gate.wait();
++        let mut last = started;
++        let mut end_to_end = vec![];
++        let mut ack = vec![];
++        for j in jobs {
++            let (finished, times, commits) = j.join().unwrap();
++            last = last.max(finished);
++            end_to_end.extend(times);
++            ack.extend(commits);
++        }
++        (last - started, end_to_end, ack)
++    });
++    let after = counters();
++    let d: Vec<_> = after.iter().zip(before).map(|(a, b)| a - b).collect();
++    let reopened = world(&s);
++    assert_eq!(reopened.latest_tx().0 - old, TOTAL as u64);
++    for name in &names {
++        let entity = reopened.entity_by_handle(name).unwrap();
++        for field in 0..TOTAL / names.len() {
++            let values = reopened
++                .as_of(entity, &format!("draft_{field}"), Tick(45))
++                .unwrap();
++            assert_eq!(values, vec![kala_core::Value::I64(1)]);
++        }
++    }
++    assert_eq!(d[0], TOTAL as u64);
++    println!(
++        "sample,{rep},{},{writers},{TOTAL},{:.3},{:.2},{},{},{},{},{},{},{},{},{},{},{},{}",
++        if explicit { "explicit" } else { "auto" },
++        elapsed.as_secs_f64() * 1000.,
++        TOTAL as f64 / elapsed.as_secs_f64(),
++        p95(&mut end_to_end),
++        p95(&mut ack),
++        d[0],
++        d[1],
++        d[2],
++        d[3],
++        d[4],
++        end_to_end.iter().sum::<u64>(),
++        ack.iter().sum::<u64>(),
++        d[5],
++        d[6],
++        d[7],
++    );
++}
++
++fn reservation(rep: usize, same: bool, hold: bool) {
++    let s = server();
++    let mut a = connect(&s);
++    let mut b = connect(&s);
++    if hold {
++        begin(&mut a, true);
++        a.query(&form("[:find ?v :at 45 :where [:greg :located_in ?v]]"));
++    }
++    let subject = if same { "greg" } else { "mara" };
++    let op = form(&format!("[:assert :{subject} :located_in :dunmere :at 45]"));
++    let gate = Barrier::new(2);
++    let elapsed = thread::scope(|scope| {
++        let gate = &gate;
++        let other = scope.spawn(move || {
++            gate.wait();
++            let start = Instant::now();
++            b.query(&op);
++            start.elapsed()
++        });
++        gate.wait();
++        if hold {
++            thread::sleep(Duration::from_millis(500));
++            commit(&mut a);
++        }
++        other.join().unwrap()
++    });
++    let w = world(&s);
++    assert!(
++        w.as_of(w.entity_by_handle(subject).unwrap(), "located_in", Tick(45))
++            .unwrap()
++            .contains(&kala_core::Value::Ref(
++                w.entity_by_handle("dunmere").unwrap()
++            ))
++    );
++    println!(
++        "reservation,{rep},{subject},{hold},{:.3}",
++        elapsed.as_secs_f64() * 1000.
++    );
++}
++
++#[test]
++#[ignore = "release benchmark"]
++fn measure() {
++    for rep in 1..=5 {
++        for n in [1, 2, 8, 32] {
++            for explicit in [rep % 2 == 1, rep % 2 == 0] {
++                independent(rep, n, explicit);
++            }
++        }
++        for same in [false, true] {
++            for hold in [false, true] {
++                reservation(rep, same, hold);
++            }
++        }
++    }
++}
++
++#[test]
++fn greg_correction_in_both_commit_orders() {
++    for correction_first in [true, false] {
++        let s = server();
++        let mut a = connect(&s);
++        let mut b = connect(&s);
++        b.query(&form("[:set :greg :located_in :dunmere :at 0]"));
++        let rows = b.query(&form("[:retract :greg :located_in :dunmere :at 50]"));
++        let Value::List(ids) = &rows[0][5] else {
++            panic!("missing entries")
++        };
++        let [Value::Integer(departure)] = ids.as_slice() else {
++            panic!("expected one departure")
++        };
++        let correct = form(&format!("[:correct {departure} :replace :at 40]"));
++        let location = form("[:find ?p :at 45 :where [:greg :located_in ?p]]");
++        let before = world(&s).latest_tx();
++        begin(&mut a, false);
++        assert_eq!(a.query(&location).len(), 1);
++        a.query(&form("[:assert :greg :alias \"encounter at inn\" :at 45]"));
++        if correction_first {
++            b.query(&correct);
++            a.send(0x12, vec![]);
++            a.failure("Neo.TransientError.Transaction.DeadlockDetected");
++            a.reset();
++            begin(&mut a, false);
++            assert!(a.query(&location).is_empty());
++            commit(&mut a);
++        } else {
++            commit(&mut a);
++            b.query(&correct);
++        }
++        let w = world(&s);
++        let greg = w.entity_by_handle("greg").unwrap();
++        let place = kala_core::Value::Ref(w.entity_by_handle("dunmere").unwrap());
++        let marker = kala_core::Value::Str("encounter at inn".into());
++        let old = kala_core::TxId(w.latest_tx().0 - 1);
++        assert_eq!(
++            w.latest_tx().0 - before.0,
++            if correction_first { 1 } else { 2 }
++        );
++        assert!(
++            w.at_canon(old)
++                .as_of(greg, "located_in", Tick(45))
++                .unwrap()
++                .contains(&place)
++        );
++        assert!(w.as_of(greg, "located_in", Tick(45)).unwrap().is_empty());
++        assert_eq!(
++            w.as_of(greg, "alias", Tick(45)).unwrap().contains(&marker),
++            !correction_first
++        );
++    }
++}
+diff --git a/crates/kala-core/src/lib.rs b/crates/kala-core/src/lib.rs
+index a2a4103..a3693e6 100644
+--- a/crates/kala-core/src/lib.rs
++++ b/crates/kala-core/src/lib.rs
+@@ -48,3 +48,19 @@ pub use world::{
+     OwnedTxn, RecoveryReport, TickMoved, TickOccupant, TxId, Txn, View, WorkMeter, World,
+     WriteResult,
+ };
++
++// Instrumentation for the disposable author-contention benchmark only.
++pub mod contention_probe {
++    use std::sync::atomic::{AtomicU64, Ordering};
++    use std::time::Instant;
++
++    pub static SYNCS: AtomicU64 = AtomicU64::new(0);
++    pub static SYNC_NS: AtomicU64 = AtomicU64::new(0);
++    pub static LOCK_NS: AtomicU64 = AtomicU64::new(0);
++    pub static OPEN_NS: AtomicU64 = AtomicU64::new(0);
++    pub static OPENS: AtomicU64 = AtomicU64::new(0);
++
++    pub fn elapsed(counter: &AtomicU64, start: Instant) {
++        counter.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
++    }
++}
+diff --git a/crates/kala-core/src/log/writer.rs b/crates/kala-core/src/log/writer.rs
+index 87b3be5..f171257 100644
+--- a/crates/kala-core/src/log/writer.rs
++++ b/crates/kala-core/src/log/writer.rs
+@@ -69,6 +69,7 @@ fn lock(
+     loop {
+         match file.try_lock() {
+             Ok(()) => {
++                crate::contention_probe::elapsed(&crate::contention_probe::LOCK_NS, started);
+                 return Ok(WriterLock {
+                     file: file.clone(),
+                     _turn: turn,
+@@ -921,10 +922,14 @@ impl LogWriter {
+         let res = res.and_then(|()| {
+             #[cfg(feature = "test-hooks")]
+             super::fault::fire(super::fault::LogHook::BeforeSync);
+-            let synced = self
+-                .faults
+-                .before_sync()
+-                .and_then(|()| self.file.sync_data());
++            let synced = self.faults.before_sync().and_then(|()| {
++                use crate::contention_probe as probe;
++                let start = Instant::now();
++                let result = self.file.sync_data();
++                probe::elapsed(&probe::SYNC_NS, start);
++                probe::SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                result
++            });
+             if synced.is_err() {
+                 // Best effort: if the cut fails too, the writer is failed
+                 // anyway and reopening judges whatever reached the disk.

@@ -1,0 +1,554 @@
+diff --git a/crates/kala-bolt/src/lib.rs b/crates/kala-bolt/src/lib.rs
+index 12582eb..bd633e5 100644
+--- a/crates/kala-bolt/src/lib.rs
++++ b/crates/kala-bolt/src/lib.rs
+@@ -35,3 +35,5 @@ use kala_query::reads;
+ pub static CACHE_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ pub static READ_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ pub static READ_OPEN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++pub static BENCH_GROUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+diff --git a/crates/kala-bolt/src/registry.rs b/crates/kala-bolt/src/registry.rs
+index fbf29de..c307e02 100644
+--- a/crates/kala-bolt/src/registry.rs
++++ b/crates/kala-bolt/src/registry.rs
+@@ -1,4 +1,5 @@
+ //! Lazily cached world handles, bookmark waits and write-transaction slots.
++mod commit_queue;
+ mod discovery;
+
+ use crate::error::{DATABASE, Failure, escape};
+@@ -14,6 +15,7 @@ use std::sync::{
+ };
+ use std::time::{Duration, Instant};
+ pub(crate) struct Database {
++    group: commit_queue::CommitQueue,
+     pub(crate) path: PathBuf,
+     pub(crate) checkpoint_due: AtomicU64,
+     cached: Mutex<Option<(Stamp, Arc<World>)>>,
+@@ -43,6 +45,7 @@ pub(crate) struct Database {
+ impl Database {
+     fn new(path: PathBuf, verified: bool) -> Self {
+         Self {
++            group: Default::default(),
+             path,
+             checkpoint_due: AtomicU64::new(0),
+             cached: Mutex::new(None),
+@@ -333,6 +336,17 @@ impl Registry {
+             }
+         }
+     }
++    pub(crate) fn group_commit(
++        &self,
++        db: &str,
++        tx: kala_core::OwnedTxn,
++        read: bool,
++    ) -> Result<(World, Result<kala_core::CommitResult, kala_core::Error>), Failure> {
++        self.database(db)?
++            .group
++            .submit(tx)
++            .map_err(|e| crate::write::store_error(e, read))
++    }
+     pub fn open_writer(&self, name: &str, busy: Duration) -> Result<World, Failure> {
+         let db = self.database(name)?;
+         self.open_writer_for(name, &db, busy)
+diff --git a/crates/kala-bolt/src/registry/commit_queue.rs b/crates/kala-bolt/src/registry/commit_queue.rs
+new file mode 100644
+index 0000000..340636d
+--- /dev/null
++++ b/crates/kala-bolt/src/registry/commit_queue.rs
+@@ -0,0 +1,47 @@
++//! Zero-delay grouping of explicit optimistic commits ready in one database.
++use kala_core::{CommitResult, Error, OwnedTxn, World};
++use std::collections::VecDeque;
++use std::sync::{Condvar, Mutex, mpsc};
++
++type Outcome = Result<(World, Result<CommitResult, Error>), Error>;
++type Request = (OwnedTxn, mpsc::SyncSender<Outcome>);
++
++#[derive(Default)]
++pub(super) struct CommitQueue {
++    state: Mutex<State>,
++    ready: Condvar,
++}
++
++#[derive(Default)]
++struct State {
++    active: bool,
++    pending: VecDeque<Request>,
++}
++
++impl CommitQueue {
++    pub(super) fn submit(&self, tx: OwnedTxn) -> Outcome {
++        let (send, receive) = mpsc::sync_channel(1);
++        let mut state = self.state.lock().unwrap();
++        state.pending.push_back((tx, send));
++        loop {
++            if let Ok(result) = receive.try_recv() {
++                return result;
++            }
++            if state.active {
++                state = self.ready.wait(state).unwrap();
++                continue;
++            }
++            state.active = true;
++            let count = state.pending.len().min(8);
++            let (transactions, replies): (Vec<_>, Vec<_>) = state.pending.drain(..count).unzip();
++            drop(state);
++            let outcomes = OwnedTxn::commit_group(transactions);
++            state = self.state.lock().unwrap();
++            for (result, reply) in outcomes.into_iter().zip(replies) {
++                let _ = reply.send(result);
++            }
++            state.active = false;
++            self.ready.notify_all();
++        }
++    }
++}
+diff --git a/crates/kala-bolt/src/session.rs b/crates/kala-bolt/src/session.rs
+index cfea52c..e1a13ab 100644
+--- a/crates/kala-bolt/src/session.rs
++++ b/crates/kala-bolt/src/session.rs
+@@ -675,7 +675,14 @@ impl Session<'_> {
+                 ]));
+             }
+             tx.with(|t| t.set_deadline(deadline));
+-            let (world, result) = tx.commit();
++            let (world, result) = if transaction.concurrency
++                == crate::transaction::ConcurrencyMode::Optimistic
++                && crate::BENCH_GROUP.load(std::sync::atomic::Ordering::Relaxed)
++            {
++                self.registry.group_commit(&db, *tx, read)?
++            } else {
++                tx.commit()
++            };
+             let result = result.map_err(|e| {
+                 self.log_refused(&db, "conflict");
+                 write::commit_error(&world, e, &forms, read)
+diff --git a/crates/kala-bolt/tests/author_contention.rs b/crates/kala-bolt/tests/author_contention.rs
+index 365f1d3..af4b5aa 100644
+--- a/crates/kala-bolt/tests/author_contention.rs
++++ b/crates/kala-bolt/tests/author_contention.rs
+@@ -169,10 +169,20 @@ fn independent(rep: usize, writers: usize, explicit: bool) {
+             assert_eq!(values, vec![kala_core::Value::I64(1)]);
+         }
+     }
+-    assert_eq!(d[0], TOTAL as u64);
++    if kala_bolt::BENCH_GROUP.load(Ordering::Relaxed) {
++        assert!((1..=TOTAL as u64).contains(&d[0]));
++    } else {
++        assert_eq!(d[0], TOTAL as u64);
++    }
+     println!(
+         "sample,{rep},{},{writers},{TOTAL},{:.3},{:.2},{},{},{},{},{},{},{},{},{},{},{},{}",
+-        if explicit { "explicit" } else { "auto" },
++        if kala_bolt::BENCH_GROUP.load(Ordering::Relaxed) {
++            "group"
++        } else if explicit {
++            "explicit"
++        } else {
++            "auto"
++        },
+         elapsed.as_secs_f64() * 1000.,
+         TOTAL as f64 / elapsed.as_secs_f64(),
+         p95(&mut end_to_end),
+@@ -301,3 +311,118 @@ fn greg_correction_in_both_commit_orders() {
+         );
+     }
+ }
++
++#[test]
++#[ignore = "paired release benchmark"]
++fn compare_groups() {
++    let from = std::env::var("KALA_BENCH_FROM").ok().map(|s| {
++        let (rep, n) = s.split_once(',').unwrap();
++        (rep.parse::<usize>().unwrap(), n.parse::<usize>().unwrap())
++    });
++    for rep in 1..=5 {
++        for n in [1, 2, 8, 32] {
++            if from.is_some_and(|start| (rep, n) < start) {
++                continue;
++            }
++            for grouped in [rep % 2 == 0, rep % 2 == 1] {
++                kala_bolt::BENCH_GROUP.store(grouped, Ordering::Relaxed);
++                independent(rep, n, true);
++            }
++        }
++    }
++    kala_bolt::BENCH_GROUP.store(false, Ordering::Relaxed);
++}
++
++#[test]
++#[ignore = "launched in a separate process by the crash test"]
++fn crash_child() {
++    use std::io::Write;
++    let path = std::env::var_os("KALA_TEST_CRASH_WORLD").unwrap();
++    let path = std::path::Path::new(&path);
++    let mut edits = Vec::new();
++    for (n, who) in ["greg", "greg", "mara"].iter().enumerate() {
++        let w = World::open(path).unwrap();
++        let entity = w.entity_by_handle(who).unwrap();
++        let mut tx = w.into_transaction();
++        tx.with(|tx| {
++            tx.values_at(
++                entity,
++                "alias",
++                Tick(45),
++                64,
++                65536,
++                &kala_core::WorkMeter::new(),
++            )
++            .unwrap();
++            tx.assert(
++                entity,
++                "alias",
++                kala_core::Value::Str(format!("group-{n}")),
++                Some(Tick(45)),
++            )
++            .unwrap();
++        });
++        edits.push(tx);
++    }
++    let before = counters();
++    let mut replies = kala_core::OwnedTxn::commit_group(edits).into_iter();
++    let first = replies.next().unwrap().unwrap().1.unwrap();
++    assert!(matches!(
++        replies.next().unwrap().unwrap().1,
++        Err(kala_core::Error::Conflict(_))
++    ));
++    let last = replies.next().unwrap().unwrap().1.unwrap();
++    assert_eq!(last.tx.0, first.tx.0 + 1);
++    assert_eq!(counters()[0] - before[0], 1);
++    println!("ACK {} {}", first.tx.0, last.tx.0);
++    std::io::stdout().flush().unwrap();
++    loop {
++        std::thread::park();
++    }
++}
++
++#[test]
++fn acknowledged_group_survives_process_death() {
++    use std::io::{BufRead, BufReader};
++    use std::process::{Command, Stdio};
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("varrow.kala");
++    let w = kala_fixture::load_fixture_to(VARROW, &path).unwrap();
++    let old = World::open_read_only(&path).unwrap().latest_tx().0;
++    drop(w);
++    let mut child = Command::new(std::env::current_exe().unwrap())
++        .args(["--exact", "crash_child", "--ignored", "--nocapture"])
++        .env("KALA_TEST_CRASH_WORLD", &path)
++        .stdout(Stdio::piped())
++        .spawn()
++        .unwrap();
++    let expected = format!("ACK {} {}", old + 1, old + 2);
++    let ack = BufReader::new(child.stdout.take().unwrap())
++        .lines()
++        .map(Result::unwrap)
++        .any(|line| line.ends_with(&expected));
++    if ack {
++        child.kill().unwrap();
++    }
++    let status = child.wait().unwrap();
++    assert!(ack && !status.success());
++    let w = World::open(&path).unwrap();
++    assert_eq!(w.latest_tx().0, old + 2);
++    for (name, tag, first) in [
++        ("greg", "group-0", Some(old + 1)),
++        ("greg", "group-1", None),
++        ("mara", "group-2", Some(old + 2)),
++    ] {
++        let id = w.entity_by_handle(name).unwrap();
++        for canon in old..=old + 2 {
++            let visible = w
++                .at_canon(kala_core::TxId(canon))
++                .as_of(id, "alias", Tick(45))
++                .unwrap();
++            assert_eq!(
++                visible.contains(&kala_core::Value::Str(tag.into())),
++                first.is_some_and(|at| at <= canon)
++            );
++        }
++    }
++}
+diff --git a/crates/kala-core/src/log.rs b/crates/kala-core/src/log.rs
+index 834f357..0c1285f 100644
+--- a/crates/kala-core/src/log.rs
++++ b/crates/kala-core/src/log.rs
+@@ -278,8 +278,9 @@ pub(crate) use fault::{fire as fire_hook, read_settle_wait};
+ pub(crate) use file::read_log_file;
+ pub(crate) use survey::{SurveyedTxn, TaggedFinding, survey};
+ pub(crate) use writer::{
+-    CATCH_UP_WAIT, LogFile, LogWriter, READ_SETTLE_WAIT, Tail, WriterLock, checkpoint_digests,
+-    file_len, read_tail_at, scan_after_checkpoint, scan_file, with_checkpoint_lock,
++    CATCH_UP_WAIT, LogFile, LogWriter, PreparedGroup, READ_SETTLE_WAIT, Tail, WriterLock,
++    checkpoint_digests, file_len, read_tail_at, scan_after_checkpoint, scan_file,
++    with_checkpoint_lock,
+ };
+ pub use writer::{DEFAULT_BUSY_TIMEOUT, with_file_lock};
+
+diff --git a/crates/kala-core/src/log/writer.rs b/crates/kala-core/src/log/writer.rs
+index f171257..58a8b99 100644
+--- a/crates/kala-core/src/log/writer.rs
++++ b/crates/kala-core/src/log/writer.rs
+@@ -40,7 +40,8 @@ const MAX_LOCK_POLL: Duration = Duration::from_millis(20);
+ #[derive(Debug)]
+ pub(crate) struct WriterLock {
+     file: Arc<File>,
+-    _turn: Turn,
++    _turn: Option<Turn>,
++    _group_owner: Option<Arc<WriterLock>>,
+ }
+
+ impl Drop for WriterLock {
+@@ -48,7 +49,9 @@ impl Drop for WriterLock {
+         // Released explicitly, not by closing: a child process forked
+         // meanwhile shares the open file until it execs, and closing our
+         // copy alone would leave the lock held through that window.
+-        let _ = self.file.unlock();
++        if self._turn.is_some() {
++            let _ = self.file.unlock();
++        }
+     }
+ }
+
+@@ -72,7 +75,8 @@ fn lock(
+                 crate::contention_probe::elapsed(&crate::contention_probe::LOCK_NS, started);
+                 return Ok(WriterLock {
+                     file: file.clone(),
+-                    _turn: turn,
++                    _turn: Some(turn),
++                    _group_owner: None,
+                 });
+             }
+             Err(TryLockError::WouldBlock) => {}
+@@ -677,6 +681,7 @@ pub(crate) struct LogWriter {
+     file: Arc<File>,
+     /// Shared with other handles to this journal in the process.
+     handoff: Arc<Handoff>,
++    group: Option<Arc<PreparedGroup>>,
+     /// Where the log file is: doctor re-reads it from disk.
+     path: PathBuf,
+     /// The file's length: just past the last committed transaction. A
+@@ -730,6 +735,7 @@ impl LogWriter {
+         Ok(LogWriter {
+             file,
+             handoff,
++            group: None,
+             path: path.to_owned(),
+             len,
+             tip: tip_of(genesis, HEADER_LEN as u64, len),
+@@ -759,6 +765,7 @@ impl LogWriter {
+         Ok(LogWriter {
+             file,
+             handoff,
++            group: None,
+             path: path.to_owned(),
+             len: HEADER_LEN as u64,
+             tip: None,
+@@ -805,6 +812,13 @@ impl LogWriter {
+     /// timeout: [`Error::WorldLocked`] if another handle still holds it
+     /// then.
+     pub(crate) fn lock(&self) -> Result<WriterLock, Error> {
++        if let Some(group) = &self.group {
++            return Ok(WriterLock {
++                file: self.file.clone(),
++                _turn: None,
++                _group_owner: Some(group.lock.clone()),
++            });
++        }
+         lock(
+             &self.file,
+             &self.handoff,
+@@ -849,7 +863,18 @@ impl LogWriter {
+         // very open file, so the shared lock must not be (it would replace
+         // the exclusive one).
+         debug_assert!(held.is_none_or(|h| Arc::ptr_eq(&h.file, &self.file)));
+-        read_tail(&self.file, &tip, next_entry, held.is_some(), wait)
++        let mut tail = read_tail(&self.file, &tip, next_entry, held.is_some(), wait)?;
++        if let Some(group) = &self.group {
++            let pending = group.pending.lock().unwrap();
++            if tail.cause.is_some() || tail.tip.unwrap_or(tip).end != group.start {
++                return Err(Error::LogDiverged);
++            }
++            tail.entries.extend_from_slice(&pending.entries);
++            if pending.tip.is_some() {
++                tail.tip = pending.tip;
++            }
++        }
++        Ok(tail)
+     }
+
+     /// Whether the writer's path still names the file it has open.
+@@ -912,7 +937,21 @@ impl LogWriter {
+         #[cfg(feature = "test-hooks")]
+         super::fault::fire(super::fault::LogHook::BeforeAppend);
+         let buf = &txn.bytes;
+-        if !self.continues_file(txn)? {
++        if let Some(group) = &self.group {
++            let mut pending = group.pending.lock().unwrap();
++            let offset = group.start + pending.bytes.len() as u64;
++            if !self.continues_file(txn, offset)? || self.file.metadata()?.len() != group.start {
++                return Err(Error::LogDiverged);
++            }
++            let end = offset + buf.len() as u64;
++            pending.bytes.extend_from_slice(buf);
++            pending.entries.extend_from_slice(&txn.entries);
++            pending.tip = tip_of(txn, offset, end);
++            self.len = end;
++            self.tip = pending.tip;
++            return Ok(());
++        }
++        if !self.continues_file(txn, self.file.metadata()?.len())? {
+             return Err(self.refuse(Error::LogDiverged));
+         }
+         let res = self
+@@ -978,7 +1017,7 @@ impl LogWriter {
+     /// program that ignores it may write the file, and a caller that caught
+     /// a panic between an append and its bookkeeping would otherwise go on
+     /// with a stale length.
+-    fn continues_file(&self, txn: &EncodedTxn) -> Result<bool, Error> {
++    fn continues_file(&self, txn: &EncodedTxn, expected_len: u64) -> Result<bool, Error> {
+         let Some(tip) = self.tip else {
+             return Ok(false);
+         };
+@@ -995,7 +1034,7 @@ impl LogWriter {
+             return Ok(false);
+         };
+         Ok(self.len == tip.end
+-            && self.file.metadata()?.len() == self.len
++            && expected_len == self.len
+             && tip.tx.0.checked_add(1) == Some(tx.0)
+             && super::chained_checksum(tip.checksum, covered) == *checksum)
+     }
+@@ -1217,3 +1256,70 @@ mod tests {
+         }
+     }
+ }
++
++#[derive(Default, Debug)]
++struct Pending {
++    bytes: Vec<u8>,
++    entries: Vec<LogEntry>,
++    tip: Option<ChainTip>,
++}
++
++#[derive(Debug)]
++pub(crate) struct PreparedGroup {
++    lock: Arc<WriterLock>,
++    start: u64,
++    path: PathBuf,
++    handoff: Arc<Handoff>,
++    pending: std::sync::Mutex<Pending>,
++}
++
++impl PreparedGroup {
++    pub(crate) fn begin(writer: &LogWriter, wait: Duration) -> Result<Arc<Self>, Error> {
++        let held = lock(&writer.file, &writer.handoff, TurnKind::Write, wait)?;
++        Ok(Arc::new(Self {
++            start: held.file.metadata()?.len(),
++            lock: Arc::new(held),
++            handoff: writer.handoff.clone(),
++            path: writer.path.clone(),
++            pending: Default::default(),
++        }))
++    }
++
++    pub(crate) fn flush(&self) -> Result<(), Error> {
++        let pending = self.pending.lock().unwrap();
++        if pending.bytes.is_empty() {
++            return Ok(());
++        }
++        let file = &self.lock.file;
++        if !names_file(&self.path, file)? || file.metadata()?.len() != self.start {
++            return Err(Error::LogDiverged);
++        }
++        let result = (&**file).write_all(&pending.bytes).and_then(|()| {
++            let start = Instant::now();
++            let result = file.sync_data();
++            crate::contention_probe::elapsed(&crate::contention_probe::SYNC_NS, start);
++            crate::contention_probe::SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            result
++        });
++        if let Err(error) = result {
++            file.set_len(self.start)?;
++            file.sync_data()?;
++            return Err(error.into());
++        }
++        Ok(())
++    }
++
++    pub(crate) fn attach(self: &Arc<Self>, writer: &mut LogWriter) -> Result<(), Error> {
++        if !Arc::ptr_eq(&self.handoff, &writer.handoff) || !writer.path_is_this_file()? {
++            return Err(Error::LogDiverged);
++        }
++        writer.group = Some(Arc::clone(self));
++        Ok(())
++    }
++}
++
++impl LogWriter {
++    pub(crate) fn leave_group(&mut self) {
++        self.group = None;
++    }
++}
+diff --git a/crates/kala-core/src/world/owned.rs b/crates/kala-core/src/world/owned.rs
+index 74841ee..92fd521 100644
+--- a/crates/kala-core/src/world/owned.rs
++++ b/crates/kala-core/src/world/owned.rs
+@@ -281,3 +281,55 @@ fn resume<'w>(
+     }
+     Txn { world, s }
+ }
++
++impl OwnedTxn {
++    /// Prepare separate explicit transactions in private handles and acknowledge
++    /// their outcomes only after the successful frames share one durable flush.
++    #[doc(hidden)]
++    pub fn commit_group(
++        mut transactions: Vec<Self>,
++    ) -> Vec<Result<(World, Result<CommitResult, Error>), Error>> {
++        if transactions.len() < 2
++            || transactions.iter().any(|tx| {
++                tx.state.held.is_some()
++                    || tx.state.order.is_empty()
++                    || tx.world.journal.log.is_none()
++            })
++        {
++            return transactions.into_iter().map(|tx| Ok(tx.commit())).collect();
++        }
++        let first = &transactions[0];
++        let wait = first
++            .state
++            .deadline
++            .map_or(first.world.busy_timeout(), |deadline| {
++                first
++                    .world
++                    .busy_timeout()
++                    .min(deadline.saturating_duration_since(std::time::Instant::now()))
++            });
++        let group = match log::PreparedGroup::begin(first.world.journal.log.as_ref().unwrap(), wait)
++        {
++            Ok(group) => group,
++            Err(err) => return transactions.into_iter().map(|_| Err(err.clone())).collect(),
++        };
++        for tx in &mut transactions {
++            if let Err(err) = group.attach(tx.world.journal.log.as_mut().unwrap()) {
++                return transactions.into_iter().map(|_| Err(err.clone())).collect();
++            }
++        }
++        let results: Vec<_> = transactions
++            .into_iter()
++            .map(|tx| {
++                let (mut world, result) = tx.commit();
++                world.journal.log.as_mut().unwrap().leave_group();
++                (world, result)
++            })
++            .collect();
++        let flush = group.flush();
++        results
++            .into_iter()
++            .map(|result| flush.clone().map(|()| result))
++            .collect()
++    }
++}
