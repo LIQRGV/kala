@@ -301,6 +301,7 @@ impl World {
             .expect("invariant: the entries a world applied replay cleanly");
         self.catalog = rebuilt.catalog;
         self.indexes = rebuilt.indexes;
+        self.clear_neighbor_snapshots();
         self.journal.restore_committed(rebuilt.journal);
     }
 }

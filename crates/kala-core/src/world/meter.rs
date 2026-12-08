@@ -6,7 +6,9 @@ use super::*;
 /// A counter of index work, for callers that budget reads (a query
 /// executor's step budget): a [`View::metered`] view adds one per index key
 /// its reads examine, i.e. every key a seek lands on or steps over and
-/// every key a scan walks, the key that ends a prefix walk included.
+/// every key a scan walks, the key that ends a prefix walk included. Prepared
+/// adjacency reads charge snapshot probes, members, undo entries, event keys,
+/// pair seeks and visits to the reconstructed set.
 ///
 /// The count is deterministic: it depends only on the indexes and the
 /// reads, never on timing. Shared by reference, so a `View` stays `Copy`;

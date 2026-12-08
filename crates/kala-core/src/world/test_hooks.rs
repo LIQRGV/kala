@@ -49,6 +49,7 @@ impl World {
             world: self,
             canon: tx.min(self.latest_tx()),
             latest: false,
+            prepared: None,
             work: Work::NONE,
         }
     }

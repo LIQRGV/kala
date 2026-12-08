@@ -22,6 +22,7 @@ pub struct View<'w> {
     /// Read the latest-revision indexes (`canon` is the latest tx) instead
     /// of the main ones with the canon skip.
     pub(super) latest: bool,
+    pub(super) prepared: Option<&'w neighbor_snapshots::Prepared>,
     /// Where reads count the index keys they examine ([`View::metered`]).
     pub(super) work: Work<'w>,
 }
@@ -42,10 +43,8 @@ impl<'w> View<'w> {
     {
         MeteredView {
             view: View {
-                world: self.world,
-                canon: self.canon,
-                latest: self.latest,
                 work: Work(Some(meter)),
+                ..*self
             },
         }
     }
@@ -258,7 +257,8 @@ impl View<'_> {
     /// either side (each pair is stored once, under its smaller ID), each
     /// once, so both ends of a pair agree.
     ///
-    /// Current ref reads scan active pairs. Other reads seek each distinct
+    /// Current ref reads scan active pairs. Historical ref reads can use
+    /// [prepared snapshots](World::prepare_neighbor_snapshots). Other reads seek each distinct
     /// historical value (plus skipped newer-tx entries at an older canon). Fails with [`Error::UnknownAttribute`] or
     /// [`Error::UnknownEntity`].
     pub fn as_of(&self, entity: EntityId, attr: &str, t: Tick) -> Result<Vec<Value>, Error> {
@@ -705,6 +705,9 @@ impl View<'_> {
                 }
                 return;
             }
+            if self.prepared_partners(entity, attr, Direction::In, t, &mut f) {
+                return;
+            }
             // Both R layouts are fixed-width up to and including the source.
             let source_end = |_: &[u8]| key::R_SOURCE_PREFIX_LEN;
             let f =
@@ -740,6 +743,11 @@ impl View<'_> {
             for (key, ()) in under(&self.world.indexes.active_refs, &prefix, self.work) {
                 f(&key[prefix.len()..]);
             }
+            return;
+        }
+        if self.prepared_partners(entity, attr, Direction::Out, t, |partner| {
+            f(&Value::Ref(partner).encode().expect("a ref always encodes"));
+        }) {
             return;
         }
         self.for_each_e_history(entity, attr, |p| {
@@ -781,7 +789,10 @@ impl View<'_> {
     /// The current entry of every `E` key under `attr_prefix` (`E|e|a|`) in
     /// this canon, `DELETED` ones left out, as `(tick, value encoding, op,
     /// precision)` in key order.
-    fn e_current<'v>(&'v self, attr_prefix: &'v [u8]) -> Vec<(Tick, &'v [u8], Op, Precision)> {
+    pub(super) fn e_current<'v>(
+        &'v self,
+        attr_prefix: &'v [u8],
+    ) -> Vec<(Tick, &'v [u8], Op, Precision)> {
         let world = self.world;
         if self.latest {
             under(&world.indexes.e_latest, attr_prefix, self.work)
@@ -843,7 +854,11 @@ impl View<'_> {
     /// The current entry of every `R` key under `R|target|attr|` in this
     /// canon, `DELETED` ones left out, as `(source, tick, op, precision)` in
     /// key order.
-    fn r_current(&self, target: EntityId, attr: AttrId) -> Vec<(EntityId, Tick, Op, Precision)> {
+    pub(super) fn r_current(
+        &self,
+        target: EntityId,
+        attr: AttrId,
+    ) -> Vec<(EntityId, Tick, Op, Precision)> {
         let world = self.world;
         let attr_prefix = key::r_attr_prefix(target, attr);
         if self.latest {
@@ -884,7 +899,8 @@ impl View<'_> {
     /// either side (each pair is stored once, normalised to `(min, max)`).
     ///
     /// At the latest canon, reads at or beyond the latest story tick scan
-    /// only active pairs. Earlier reads seek each distinct historical partner.
+    /// only active pairs. Earlier reads use matching
+    /// [prepared snapshots](World::prepare_neighbor_snapshots) or seek each distinct historical partner.
     /// Fails with [`Error::UnknownAttribute`] (neither an attribute nor an
     /// inverse name), [`Error::UnknownEntity`] (undefined entity or edge) or
     /// [`Error::NotARef`] (not a `ref` attribute).
@@ -919,7 +935,7 @@ impl View<'_> {
         Ok(out)
     }
 
-    fn neighbor_direction(
+    pub(super) fn neighbor_direction(
         &self,
         entity: EntityId,
         attr: &str,

@@ -65,6 +65,7 @@ mod index;
 mod journal;
 mod meter;
 mod migration;
+mod neighbor_snapshots;
 mod open;
 mod owned;
 mod schema_ops;
@@ -437,6 +438,8 @@ pub struct World {
     catalog: Catalog,
     /// Every index and derived table over the stored facts (see [`Indexes`]).
     indexes: Indexes,
+    /// Caller-selected, disposable adjacency snapshots for this handle.
+    neighbor_snapshots: Option<Box<neighbor_snapshots::Prepared>>,
     /// What was committed, in author order: the kept log entries, the
     /// latest tx, the correction chains and the log file (see [`Journal`]).
     journal: Journal,
@@ -475,6 +478,7 @@ impl World {
         let mut world = World {
             catalog: Catalog::from_schema(&schema)?,
             indexes: Indexes::new(fnv1a64),
+            neighbor_snapshots: None,
             journal: Journal::in_memory(),
             gate: WriteGate::open(),
         };
@@ -669,6 +673,9 @@ impl World {
         {
             self.indexes.tick_history.push((tx, tick));
         }
+        if let Some(prepared) = &mut self.neighbor_snapshots {
+            prepared.publish(&self.indexes.r_latest, tx);
+        }
         self.journal.set_latest_tx(tx);
     }
 
@@ -838,6 +845,7 @@ impl World {
             world: self,
             canon,
             latest: canon == self.latest_tx(),
+            prepared: self.neighbor_snapshots.as_deref(),
             work: Work::NONE,
         }
     }

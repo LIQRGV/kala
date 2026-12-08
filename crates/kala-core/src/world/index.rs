@@ -708,6 +708,11 @@ impl World {
     pub(super) fn index_entry(&mut self, fact: &FactDef, mark: Mark, tx: TxId) {
         let value_indexed = self.catalog.value_indexed(fact.attr);
         self.indexes.insert(fact, mark, tx, value_indexed);
+        if let Some(prepared) = &mut self.neighbor_snapshots
+            && let Some(target) = fact.target
+        {
+            prepared.touch(fact.entity, fact.attr, target, fact.tick);
+        }
     }
 
     /// The full value encoding an `E`-key value part of attribute `attr`
