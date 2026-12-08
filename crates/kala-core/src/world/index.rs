@@ -50,6 +50,7 @@ pub(crate) struct StoredIndexes<'w> {
     pub(crate) v: &'w Index,
     pub(crate) e_latest: &'w LatestIndex,
     pub(crate) r_latest: &'w LatestIndex,
+    pub(crate) active_refs: &'w OrderedMap<()>,
     pub(crate) e_precision: &'w Precisions,
     pub(crate) e_latest_precision: &'w Precisions,
     pub(crate) v_latest: &'w LatestIndex,
@@ -144,13 +145,12 @@ pub(super) fn tick_after(k: &[u8], prefix_len: usize) -> Tick {
     Tick::decode_inverted(bytes)
 }
 
-/// Every `(key, op)` of a latest-revision index under `prefix`, in key
-/// order. Charges `work` one per key examined.
-pub(super) fn under<'i, M: OrderedKv<Value = Op>>(
+/// Every row of an ordered index under `prefix`, in key order. Charges `work` one per key examined.
+pub(super) fn under<'i, M: OrderedKv>(
     index: &'i M,
     prefix: &'i [u8],
     work: Work<'i>,
-) -> impl Iterator<Item = (&'i [u8], &'i Op)> + 'i {
+) -> impl Iterator<Item = (&'i [u8], &'i M::Value)> + 'i {
     index
         .scan_from(prefix)
         .take_while(move |_| work.add(1))
@@ -411,6 +411,9 @@ pub(super) struct Indexes {
     pub(super) e_latest: LatestIndex,
     /// `R_latest`: the same for `r_index`.
     pub(super) r_latest: LatestIndex,
+    /// E and R history prefixes for ref pairs whose newest surviving tick
+    /// asserts the pair. Each active pair occupies one key per direction.
+    pub(super) active_refs: OrderedMap<()>,
     /// The precision of every `E` entry that is a fact with a vague tick,
     /// by its `E` key (see [`Precisions`]): the payload half of an `E` row.
     /// Written only by [`World::index_entry`], derived and rebuilt with `E`;
@@ -474,6 +477,7 @@ impl Indexes {
             r_index: OrderedMap::new(),
             e_latest: OrderedMap::new(),
             r_latest: OrderedMap::new(),
+            active_refs: OrderedMap::new(),
             e_precision: OrderedMap::new(),
             e_latest_precision: OrderedMap::new(),
             v_index: OrderedMap::new(),
@@ -569,6 +573,7 @@ impl Indexes {
             v: &self.v_index,
             e_latest: &self.e_latest,
             r_latest: &self.r_latest,
+            active_refs: &self.active_refs,
             e_precision: &self.e_precision,
             e_latest_precision: &self.e_latest_precision,
             v_latest: &self.v_latest,
@@ -628,6 +633,24 @@ impl Indexes {
         if let Some(target) = fact.target {
             let k = key::r_fact_key(target, fact.attr, fact.entity, fact.tick, tx);
             set_latest(&mut self.r_latest, key::without_tx(&k), mark);
+            // A retcon can change an older tick or delete the last change.
+            // Re-read this pair alone, after applying the revision.
+            let r = &k[..key::R_SOURCE_PREFIX_LEN];
+            let active = self
+                .r_latest
+                .scan_from(r)
+                .next()
+                .is_some_and(|(key, op)| key.starts_with(r) && *op == Op::Assert);
+            let e = key::e_value_prefix(fact.entity, fact.attr, fact.key_value());
+            if active != self.active_refs.contains_key(&e) {
+                for prefix in [e.as_slice(), r] {
+                    if active {
+                        self.active_refs.set(prefix, ());
+                    } else {
+                        self.active_refs.remove(prefix);
+                    }
+                }
+            }
             self.r_index.insert(k, mark);
         }
         if value_indexed {

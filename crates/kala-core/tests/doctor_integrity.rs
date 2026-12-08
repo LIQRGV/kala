@@ -1296,6 +1296,25 @@ fn tiny_ids(w: &World) -> Ids {
 }
 
 #[test]
+fn doctor_detects_missing_active_ref_in_either_direction() {
+    for nth in 0..2 {
+        let mut w = tiny_mem();
+        let ids = tiny_ids(&w);
+        w.assert(ids.greg, "located_in", r(ids.varrow), t(10))
+            .unwrap();
+        w.tamper_index(Tamper::RemoveRow {
+            index: IndexName::ActiveRefs,
+            nth,
+        });
+        assert_only_mismatch(
+            &doctor(&w, &opts()),
+            IndexName::ActiveRefs,
+            "missing active pair",
+        );
+    }
+}
+
+#[test]
 fn the_tiny_worlds_are_clean_before_any_tampering() {
     assert_clean(&doctor(&tiny_mem(), &opts()), "in-memory");
     assert_clean(&doctor(&tiny().w, &opts()), "file");
@@ -1345,13 +1364,18 @@ fn flipping_the_op_of_a_row_in_each_index_is_an_index_mismatch_for_that_index() 
 
 #[test]
 fn inserting_a_row_the_log_never_produced_is_an_index_mismatch_for_that_index() {
-    for which in INDEXES {
+    for which in INDEXES.into_iter().chain([IndexName::ActiveRefs]) {
         let mut w = tiny_mem();
         let ids = tiny_ids(&w);
         let key = match which {
             IndexName::E => phantom_e_key(ids.greg, ids.name, true),
             IndexName::ELatest => phantom_e_key(ids.greg, ids.name, false),
             IndexName::R => phantom_r_key(ids.varrow, ids.located_in, ids.greg, true),
+            IndexName::ActiveRefs => {
+                let mut key = phantom_r_key(ids.varrow, ids.located_in, ids.greg, false);
+                key.truncate(key.len() - 8);
+                key
+            }
             IndexName::RLatest => phantom_r_key(ids.varrow, ids.located_in, ids.greg, false),
             IndexName::V => phantom_v_key(ids.name, ids.greg, true),
             IndexName::VLatest => phantom_v_key(ids.name, ids.greg, false),

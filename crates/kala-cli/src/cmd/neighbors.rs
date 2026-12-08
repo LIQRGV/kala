@@ -18,6 +18,18 @@ struct Neighbor {
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+enum Matches {
+    Active {
+        neighbors: Vec<Neighbor>,
+    },
+    Complement {
+        node_type: String,
+        non_neighbors: Vec<JEntity>,
+    },
+}
+
+#[derive(Serialize)]
 struct Neighbors {
     command: &'static str,
     canon: u64,
@@ -25,7 +37,8 @@ struct Neighbors {
     entity: JEntity,
     attr: String,
     direction: &'static str,
-    neighbors: Vec<Neighbor>,
+    #[serde(flatten)]
+    matches: Matches,
 }
 
 impl Text for Neighbors {
@@ -40,11 +53,27 @@ impl Text for Neighbors {
             self.tick,
             self.canon
         );
-        if self.neighbors.is_empty() {
-            s.push_str("  (none)\n");
-        }
-        for n in &self.neighbors {
-            let _ = writeln!(s, "  {}  ({})", entity_text(&n.entity), n.edge);
+        match &self.matches {
+            Matches::Active { neighbors } => {
+                if neighbors.is_empty() {
+                    s.push_str("  (none)\n");
+                }
+                for n in neighbors {
+                    let _ = writeln!(s, "  {}  ({})", entity_text(&n.entity), n.edge);
+                }
+            }
+            Matches::Complement {
+                node_type,
+                non_neighbors,
+            } => {
+                let _ = writeln!(s, "  Non-neighbors of type {}", escape::value(node_type));
+                if non_neighbors.is_empty() {
+                    s.push_str("  (none)\n");
+                }
+                for n in non_neighbors {
+                    let _ = writeln!(s, "  {}", entity_text(n));
+                }
+            }
         }
         s
     }
@@ -64,12 +93,31 @@ pub fn run(args: &NeighborsArgs) -> Result<String, CliError> {
     let ctx = Ctx::open(world, read.canon)?;
     let id = ctx.entity(entity)?;
     let tick = ctx.tick(given);
-    let mut found = ctx
-        .view()
-        .neighbors(id, attr, dir, tick)
-        .map_err(entity_err(entity))?;
-    found.sort_by_key(|(n, _)| *n);
     let l = ctx.labeler(tick);
+    let matches = if let Some(node_type) = &args.non_neighbors {
+        let ids = ctx
+            .view()
+            .non_neighbors(id, attr, dir, tick, node_type)
+            .map_err(entity_err(entity))?;
+        Matches::Complement {
+            node_type: node_type.clone(),
+            non_neighbors: ids.into_iter().map(|id| l.entity(id)).collect(),
+        }
+    } else {
+        let found = ctx
+            .view()
+            .neighbors(id, attr, dir, tick)
+            .map_err(entity_err(entity))?;
+        Matches::Active {
+            neighbors: found
+                .into_iter()
+                .map(|(n, e)| Neighbor {
+                    entity: l.entity(n),
+                    edge: ctx.world.format_id(EntityId::from(e)),
+                })
+                .collect(),
+        }
+    };
     let out = Neighbors {
         command: "neighbors",
         canon: ctx.canon.0,
@@ -77,13 +125,7 @@ pub fn run(args: &NeighborsArgs) -> Result<String, CliError> {
         entity: l.entity(id),
         attr: attr.to_string(),
         direction: dir_name,
-        neighbors: found
-            .iter()
-            .map(|(n, e)| Neighbor {
-                entity: l.entity(*n),
-                edge: ctx.world.format_id(EntityId::from(*e)),
-            })
-            .collect(),
+        matches,
     };
     Ok(render(&out, read.json))
 }

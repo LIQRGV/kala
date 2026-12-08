@@ -7,7 +7,7 @@ use ring::digest::{Context, SHA256};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
-const MAGIC: [u8; 8] = *b"KALACK02";
+const MAGIC: [u8; 8] = *b"KALACK03";
 type Snapshot = (Catalog, Indexes, HashMap<EntryId, Chain>, Vec<EntryInfo>);
 
 #[derive(BorshSerialize, BorshDeserialize, PartialEq, Eq)]

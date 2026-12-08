@@ -1,6 +1,6 @@
 //! Checkpoint snapshots must preserve the entire author timeline, and a
 //! disposable sidecar must never conceal damage to, or change, the journal.
-use kala_core::{Correction, DoctorOptions, Tick, TxId, Value, World, doctor};
+use kala_core::{Correction, Direction, DoctorOptions, Tick, TxId, Value, World, doctor};
 use kala_fixture::load_fixture_to;
 use std::fs;
 
@@ -294,4 +294,47 @@ fn doctor_compares_even_an_intact_payload_to_the_authoritative_prefix() {
         World::invalid_checkpoints(&path).unwrap(),
         [dir.path().join("world.kala.checkpoint.0")]
     );
+}
+
+#[test]
+fn active_neighbors_from_checkpoint_follow_journal_tail_and_older_canon() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let mut writer = load_fixture_to(SEED, &path).unwrap();
+    let a = writer.entity_by_handle("a").unwrap();
+    let b = writer.entity_by_handle("b").unwrap();
+    let before = writer.latest_tx();
+    writer.checkpoint().unwrap();
+    writer
+        .retract(a, "knows", Value::Ref(b), Some(Tick(58)))
+        .unwrap();
+    let verify = |world: &World| {
+        for (person, other) in [(a, b), (b, a)] {
+            assert_eq!(
+                world
+                    .non_neighbors(person, "knows", Direction::Both, Tick(58), "PERSON")
+                    .unwrap(),
+                [other]
+            );
+            assert!(
+                world
+                    .at_canon(before)
+                    .non_neighbors(person, "knows", Direction::Both, Tick(58), "PERSON")
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    };
+    let reopened = World::open_read_only(&path).unwrap();
+    assert_eq!(reopened.replayed_commits(), 1);
+    verify(&reopened);
+    // A sidecar from before active adjacency was serialized falls back to
+    // full replay. The format-6 journal still reconstructs the same answers.
+    let sidecar = dir.path().join("world.kala.checkpoint.0");
+    let mut bytes = fs::read(&sidecar).unwrap();
+    bytes[..8].copy_from_slice(b"KALACK02");
+    fs::write(sidecar, bytes).unwrap();
+    let replayed = World::open_read_only(&path).unwrap();
+    assert_eq!(replayed.replayed_commits(), writer.latest_tx().0);
+    verify(&replayed);
 }

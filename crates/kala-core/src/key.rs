@@ -80,7 +80,7 @@
 
 use crate::id::{AttrId, EntityId};
 use crate::tick::Tick;
-use crate::value::{ValueError, encoded_len};
+use crate::value::{Value, ValueError, encoded_len};
 use crate::world::TxId;
 
 /// Tag byte of the forward index.
@@ -408,6 +408,20 @@ pub(crate) fn r_attr_prefix(target: EntityId, attr: AttrId) -> Vec<u8> {
 /// bytes are too short to hold one.
 pub(crate) fn r_source(key: &[u8]) -> Option<EntityId> {
     bytes8(key, R_ATTR_PREFIX_LEN).map(EntityId::from_bytes)
+}
+
+/// Decode one active adjacency key to its endpoints in index order.
+pub(crate) fn active_pair(key: &[u8]) -> Option<(bool, EntityId, AttrId, EntityId)> {
+    let entity = EntityId::from_bytes(bytes8(key, 1)?);
+    let attr = history_attribute(key)?;
+    match *key.first()? {
+        E_TAG => match Value::decode(key.get(E_ATTR_PREFIX_LEN..)?).ok()? {
+            Value::Ref(partner) => Some((true, entity, attr, partner)),
+            _ => None,
+        },
+        R_TAG if key.len() == R_SOURCE_PREFIX_LEN => Some((false, entity, attr, r_source(key)?)),
+        _ => None,
+    }
 }
 
 /// Reads 8 bytes at `at`, if the key has them.

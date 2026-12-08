@@ -766,3 +766,139 @@ fn error_precedence_is_name_then_subject_then_ref_check() {
         ));
     }
 }
+
+#[test]
+fn typed_complement_respects_direction_self_and_canon() {
+    let Fx {
+        mut w,
+        greg,
+        edwin,
+        mara,
+        varrow,
+        ..
+    } = fx();
+    w.assert(greg, "parent_of", Value::Ref(edwin), tk(3))
+        .unwrap();
+    w.assert(mara, "parent_of", Value::Ref(greg), tk(3))
+        .unwrap();
+    let old = w.latest_tx();
+    let stranger = w.create_entity("CHARACTER", None).unwrap();
+    w.assert(greg, "parent_of", Value::Ref(varrow), tk(4))
+        .unwrap();
+    w.assert(greg, "parent_of", Value::Ref(greg), tk(4))
+        .unwrap();
+    let non = |attr, dir| {
+        w.non_neighbors(greg, attr, dir, Tick(4), "CHARACTER")
+            .unwrap()
+    };
+    assert_eq!(non("parent_of", Direction::Out), [mara, stranger]);
+    assert_eq!(non("parent_of", Direction::In), [edwin, stranger]);
+    assert_eq!(non("child_of", Direction::Out), [edwin, stranger]);
+    assert_eq!(non("parent_of", Direction::Both), [stranger]);
+    assert_eq!(
+        w.at_canon(old)
+            .non_neighbors(greg, "parent_of", Direction::Out, Tick(4), "CHARACTER")
+            .unwrap(),
+        [mara]
+    );
+    assert!(matches!(
+        w.non_neighbors(greg, "parent_of", Direction::Out, Tick(4), "typo"),
+        Err(Error::UnknownNodeType(_))
+    ));
+}
+
+#[test]
+fn latest_ref_scans_skip_retracted_partners_and_meter_the_candidate_walk() {
+    let Fx {
+        mut w, greg, edwin, ..
+    } = fx();
+    let mut tx = w.begin();
+    for _ in 0..100 {
+        let other = tx.create_entity("CHARACTER", None).unwrap();
+        for (source, target) in [(greg, other), (other, greg)] {
+            tx.assert(source, "trusts", Value::Ref(target), tk(-2))
+                .unwrap();
+            tx.retract(source, "trusts", Value::Ref(target), tk(-1))
+                .unwrap();
+        }
+    }
+    tx.assert(greg, "trusts", Value::Ref(edwin), tk(-1))
+        .unwrap();
+    tx.commit().unwrap();
+    let view = w.at_canon(w.latest_tx());
+    let meter = WorkMeter::bounded(5, None);
+    assert_eq!(
+        who(&view
+            .metered(&meter)
+            .neighbors(greg, "trusts", Direction::Both, Tick(-1))
+            .unwrap()),
+        [edwin]
+    );
+    assert!(meter.keys() <= 3);
+    let meter = WorkMeter::bounded(5, None);
+    assert!(matches!(
+        view.metered(&meter)
+            .non_neighbors(greg, "trusts", Direction::Both, Tick(-1), "CHARACTER"),
+        Err(Error::WorkInterrupted { .. })
+    ));
+    assert_eq!(
+        view.neighbors(greg, "trusts", Direction::Both, Tick(-2))
+            .unwrap()
+            .len(),
+        200
+    );
+}
+
+#[test]
+fn backdated_end_and_deleted_reassertion_update_both_directions() {
+    let Fx {
+        mut w,
+        greg,
+        edwin,
+        mara,
+        ..
+    } = fx();
+    let reassert = w
+        .assert(greg, "trusts", Value::Ref(edwin), tk(58))
+        .unwrap()
+        .entries[0];
+    let old = w.latest_tx();
+    let mut tx = w.begin();
+    tx.retract_unknown_start(
+        greg,
+        "trusts",
+        &Value::Ref(edwin),
+        Tick(55),
+        Precision::Exact,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    for (subject, partner, dir) in [(greg, edwin, Direction::Out), (edwin, greg, Direction::In)] {
+        for (tick, active) in [(i64::MIN, true), (55, false), (57, false), (58, true)] {
+            assert_eq!(
+                w.non_neighbors(subject, "trusts", dir, Tick(tick), "CHARACTER")
+                    .unwrap()
+                    .contains(&partner),
+                !active
+            );
+        }
+    }
+    assert!(
+        w.at_canon(old)
+            .neighbors(greg, "trusts", Direction::Out, Tick(50))
+            .unwrap()
+            .is_empty()
+    );
+    w.correct(reassert, Correction::Delete).unwrap();
+    assert_eq!(w.latest_tick(), Tick(55));
+    assert_eq!(
+        w.non_neighbors(greg, "trusts", Direction::Out, Tick(55), "CHARACTER")
+            .unwrap(),
+        [edwin, mara]
+    );
+    assert!(
+        w.neighbors(edwin, "trusts", Direction::In, Tick(55))
+            .unwrap()
+            .is_empty()
+    );
+}

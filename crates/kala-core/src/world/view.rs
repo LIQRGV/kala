@@ -246,6 +246,9 @@ impl View<'_> {
                 key::e_value_prefix(entity, attr_id, &part)
             }
         };
+        if matches!(v, Value::Ref(_)) && self.use_active_refs(t) {
+            return Ok(self.work.add(1) && world.indexes.active_refs.contains_key(&prefix));
+        }
         Ok(self.holds_e(&mut prefix, t))
     }
 
@@ -275,9 +278,8 @@ impl View<'_> {
     /// either side (each pair is stored once, under its smaller ID), each
     /// once, so both ends of a pair agree.
     ///
-    /// Cost grows with the number of distinct values the attribute has ever
-    /// had: one seek per value (plus skipped newer-tx entries at an older
-    /// canon). Fails with [`Error::UnknownAttribute`] or
+    /// Current ref reads scan active pairs. Other reads seek each distinct
+    /// historical value (plus skipped newer-tx entries at an older canon). Fails with [`Error::UnknownAttribute`] or
     /// [`Error::UnknownEntity`].
     pub fn as_of(&self, entity: EntityId, attr: &str, t: Tick) -> Result<Vec<Value>, Error> {
         let (attr_id, _) = self.resolve(entity, attr)?;
@@ -683,6 +685,12 @@ impl View<'_> {
         }
     }
 
+    // A transaction may select an earlier default tick for its private view.
+    // Compare against the newest indexed fact, including staged facts.
+    fn use_active_refs(&self, t: Tick) -> bool {
+        self.latest && t >= self.world.indexes.latest_tick()
+    }
+
     /// Calls `f` with every neighbor `x` of `entity` through the `ref`
     /// attribute `attr` whose pair holds at `t` in this canon: targets of
     /// `E|entity|attr|` if `out`, sources of `R|entity|attr|` if `inn`.
@@ -709,6 +717,14 @@ impl View<'_> {
         }
         if inn {
             let prefix = key::r_attr_prefix(entity, attr);
+            if self.use_active_refs(t) {
+                for (key, ()) in under(&self.world.indexes.active_refs, &prefix, self.work) {
+                    if let Some(source) = key::r_source(key) {
+                        f(source);
+                    }
+                }
+                return;
+            }
             // Both R layouts are fixed-width up to and including the source.
             let source_end = |_: &[u8]| key::R_SOURCE_PREFIX_LEN;
             let f =
@@ -737,6 +753,15 @@ impl View<'_> {
         t: Tick,
         mut f: impl FnMut(&[u8]),
     ) {
+        if self.world.catalog.attributes[attr.0 as usize].value_type == ValueType::Ref
+            && self.use_active_refs(t)
+        {
+            let prefix = key::e_attr_prefix(entity, attr);
+            for (key, ()) in under(&self.world.indexes.active_refs, &prefix, self.work) {
+                f(&key[prefix.len()..]);
+            }
+            return;
+        }
         self.for_each_e_history(entity, attr, |p| {
             if self.holds_e(p, t) {
                 f(&p[key::E_ATTR_PREFIX_LEN..]);
@@ -878,8 +903,8 @@ impl View<'_> {
     /// bidirectional attribute every direction returns the partners from
     /// either side (each pair is stored once, normalised to `(min, max)`).
     ///
-    /// Cost, per direction read, grows with the number of distinct
-    /// neighbors the entity has *ever* had through `attr`: one seek each.
+    /// At the latest canon, reads at or beyond the latest story tick scan
+    /// only active pairs. Earlier reads seek each distinct historical partner.
     /// Fails with [`Error::UnknownAttribute`] (neither an attribute nor an
     /// inverse name), [`Error::UnknownEntity`] (undefined entity or edge) or
     /// [`Error::NotARef`] (not a `ref` attribute).
@@ -891,22 +916,7 @@ impl View<'_> {
         t: Tick,
     ) -> Result<Vec<(EntityId, EdgeId)>, Error> {
         let world = self.world;
-        self.resolve_attribute(attr)?;
-        let (attr_id, dir) = world.catalog.resolve_neighbor_attr(attr, dir)?;
-        self.require_definition(attr_id)?;
-        if !self.id_visible(entity) {
-            return Err(Error::UnknownEntity(entity));
-        }
-        if self.require_definition(attr_id)?.value_type != ValueType::Ref {
-            return Err(Error::NotARef(attr.to_owned()));
-        }
-        // A bidirectional pair is stored once, under its normalised
-        // (min, max) order, so every direction reads both sides.
-        let (read_out, read_in) = if world.catalog.is_bidirectional(attr_id) {
-            (true, true)
-        } else {
-            (dir.reads_out(), dir.reads_in())
-        };
+        let (attr_id, dir) = self.neighbor_direction(entity, attr, dir)?;
         // Every stored ref fact's triple has an edge: a stored assert
         // interns it before (or with) the fact, and a stored retract needs a
         // stored assert. An edge defined after this canon can't show up
@@ -914,12 +924,12 @@ impl View<'_> {
         // `edge_of` finds a bidirectional pair in either order; a directed
         // one is asked with `entity` on the side it was read from.
         let mut out = Vec::new();
-        if read_out {
+        if dir.reads_out() {
             self.for_each_partner_holding(entity, attr_id, true, false, t, |x| {
                 out.push((x, edge_or_panic(world, attr_id, entity, x)));
             });
         }
-        if read_in {
+        if dir.reads_in() {
             self.for_each_partner_holding(entity, attr_id, false, true, t, |x| {
                 out.push((x, edge_or_panic(world, attr_id, x, entity)));
             });
@@ -927,6 +937,69 @@ impl View<'_> {
         out.sort_unstable();
         out.dedup();
         Ok(out)
+    }
+
+    fn neighbor_direction(
+        &self,
+        entity: EntityId,
+        attr: &str,
+        dir: Direction,
+    ) -> Result<(AttrId, Direction), Error> {
+        let world = self.world;
+        self.resolve_attribute(attr)?;
+        let (attr_id, dir) = world.catalog.resolve_neighbor_attr(attr, dir)?;
+        let def = self.require_definition(attr_id)?;
+        if !self.id_visible(entity) {
+            return Err(Error::UnknownEntity(entity));
+        }
+        if def.value_type != ValueType::Ref {
+            return Err(Error::NotARef(attr.to_owned()));
+        }
+        // A bidirectional pair is stored once, under its normalised
+        // (min, max) order, so every direction reads both sides.
+        let direction = if world.catalog.is_bidirectional(attr_id) {
+            Direction::Both
+        } else {
+            dir
+        };
+        Ok((attr_id, direction))
+    }
+
+    /// Members of `node_type` visible at this canon, excluding `entity`
+    /// and its active neighbors in the given direction. Includes entities
+    /// with no relationship history. Results are in ascending ID order.
+    pub fn non_neighbors(
+        &self,
+        entity: EntityId,
+        attr: &str,
+        dir: Direction,
+        t: Tick,
+        node_type: &str,
+    ) -> Result<Vec<EntityId>, Error> {
+        let candidates = self.entities_of_type(node_type)?;
+        let (attr, dir) = self.neighbor_direction(entity, attr, dir)?;
+        let mut neighbors = HashSet::new();
+        self.for_each_partner_holding(
+            entity,
+            attr,
+            dir.reads_out(),
+            dir.reads_in(),
+            t,
+            |partner| {
+                neighbors.insert(partner);
+            },
+        );
+        self.work.finish(Ok(()))?;
+        let mut result = Vec::new();
+        for candidate in candidates {
+            if !self.work.id() {
+                break;
+            }
+            if candidate != entity && !neighbors.contains(&candidate) {
+                result.push(candidate);
+            }
+        }
+        self.work.finish(Ok(result))
     }
 
     /// The change points of `entity.attr` in this canon: for every key

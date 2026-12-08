@@ -395,6 +395,9 @@ pub struct NeighborsArgs {
     /// The tick, as `@T`.
     #[arg(value_name = "@T")]
     pub tick: Option<String>,
+    /// List other members of TYPE with no active edge in the selected direction.
+    #[arg(long, value_name = "TYPE")]
+    pub non_neighbors: Option<String>,
     /// Follow incoming edges.
     #[arg(long = "in", conflicts_with_all = ["out", "both"])]
     pub incoming: bool,

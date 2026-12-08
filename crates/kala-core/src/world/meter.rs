@@ -352,6 +352,20 @@ impl MeteredView<'_> {
             .finish(self.view.neighbors(entity, attr, dir, t))
     }
 
+    /// Type-scoped complement of the active neighbors (see [`View::non_neighbors`]).
+    pub fn non_neighbors(
+        &self,
+        entity: EntityId,
+        attr: &str,
+        dir: Direction,
+        t: Tick,
+        node_type: &str,
+    ) -> Result<Vec<EntityId>, Error> {
+        self.view
+            .work
+            .finish(self.view.non_neighbors(entity, attr, dir, t, node_type))
+    }
+
     /// Interruptible [`View::history`].
     pub fn history(&self, entity: EntityId, attr: &str) -> Result<Vec<Change>, Error> {
         self.view.work.finish(self.view.history(entity, attr))

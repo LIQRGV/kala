@@ -943,6 +943,19 @@ impl World {
             .neighbors(entity, attr, dir, t)
     }
 
+    /// Type-scoped complement of the active neighbors (see [`View::non_neighbors`]).
+    pub fn non_neighbors(
+        &self,
+        entity: EntityId,
+        attr: &str,
+        dir: Direction,
+        t: Tick,
+        node_type: &str,
+    ) -> Result<Vec<EntityId>, Error> {
+        self.at_canon(self.latest_tx())
+            .non_neighbors(entity, attr, dir, t, node_type)
+    }
+
     /// Every declared attribute, in ID (= declaration) order. Inverse names
     /// aren't attributes and aren't listed (they are on their attribute's
     /// [`AttrDef::inverse`]).
@@ -1110,16 +1123,24 @@ mod tests {
     }
 
     #[test]
-    fn world_reads_go_through_e_latest_and_main_view_does_not() {
-        let (mut w, greg, _, varrow) = world();
+    fn ref_reads_choose_active_at_the_tip_and_e_latest_at_an_earlier_tick() {
+        let (mut w, greg, mara, varrow) = world();
         let v = Value::Ref(varrow);
         w.assert(greg, "located_in", v.clone(), Some(Tick(-300)))
+            .unwrap();
+        w.assert(mara, "ally_of", Value::Ref(greg), Some(Tick(5)))
             .unwrap();
         // Tamper with E_latest only: the latest path now disagrees with the
         // main indexes, which proves which one each route reads.
         for op in w.indexes.e_latest.values_mut() {
             *op = Op::Retract;
         }
+        let tip = w.latest_tick();
+        assert!(w.as_of_value(greg, "located_in", &v, tip).unwrap());
+        assert_eq!(
+            w.as_of(greg, "located_in", tip).unwrap(),
+            std::slice::from_ref(&v)
+        );
         let at = Tick(0);
         assert!(!w.as_of_value(greg, "located_in", &v, at).unwrap());
         assert!(w.as_of(greg, "located_in", at).unwrap().is_empty());
@@ -1136,11 +1157,25 @@ mod tests {
     }
 
     #[test]
-    fn world_neighbors_in_go_through_r_latest() {
-        let (mut w, greg, _, varrow) = world();
+    fn incoming_reads_choose_active_at_the_tip_and_r_latest_at_an_earlier_tick() {
+        let (mut w, greg, mara, varrow) = world();
         w.assert(greg, "located_in", Value::Ref(varrow), Some(Tick(1)))
             .unwrap();
+        w.assert(mara, "ally_of", Value::Ref(greg), Some(Tick(5)))
+            .unwrap();
         w.indexes.r_latest.clear();
+        assert_eq!(
+            w.neighbors(varrow, "located_in", Direction::In, Tick(5))
+                .unwrap()
+                .len(),
+            1
+        );
+        w.indexes.active_refs.clear();
+        assert!(
+            w.neighbors(varrow, "located_in", Direction::In, Tick(5))
+                .unwrap()
+                .is_empty()
+        );
         let at = Tick(1);
         assert!(
             w.neighbors(varrow, "located_in", Direction::In, at)

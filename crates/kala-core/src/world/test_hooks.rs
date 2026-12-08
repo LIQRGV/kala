@@ -155,6 +155,9 @@ impl Indexes {
                 IndexName::RLatest => {
                     self.r_latest.insert(key, Op::Assert);
                 }
+                IndexName::ActiveRefs => {
+                    self.active_refs.insert(key, ());
+                }
                 IndexName::V => {
                     self.v_index.insert(key, Mark::Assert);
                 }
@@ -173,6 +176,7 @@ impl Indexes {
                 IndexName::R => remove_nth(&mut self.r_index, nth),
                 IndexName::ELatest => remove_nth(&mut self.e_latest, nth),
                 IndexName::RLatest => remove_nth(&mut self.r_latest, nth),
+                IndexName::ActiveRefs => remove_nth(&mut self.active_refs, nth),
                 IndexName::V => remove_nth(&mut self.v_index, nth),
                 IndexName::VLatest => remove_nth(&mut self.v_latest, nth),
                 IndexName::VFold => remove_nth(&mut self.vfold_index, nth),
@@ -183,6 +187,8 @@ impl Indexes {
                 IndexName::R => flip_nth(&mut self.r_index, nth, flip_mark),
                 IndexName::ELatest => flip_nth(&mut self.e_latest, nth, flip_op),
                 IndexName::RLatest => flip_nth(&mut self.r_latest, nth, flip_op),
+                // Adjacency encodes membership by presence alone.
+                IndexName::ActiveRefs => remove_nth(&mut self.active_refs, nth),
                 IndexName::V => flip_nth(&mut self.v_index, nth, flip_mark),
                 IndexName::VLatest => flip_nth(&mut self.v_latest, nth, flip_op),
                 IndexName::VFold => flip_nth(&mut self.vfold_index, nth, flip_mark),

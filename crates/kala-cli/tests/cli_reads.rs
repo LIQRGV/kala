@@ -1007,3 +1007,26 @@ fn the_headline_facts_hold_in_the_api() {
             .any(|c| c["tick"] == -100 && c["precision"] == "decade")
     );
 }
+
+#[test]
+fn non_neighbors_of_a_chosen_type_follow_the_selected_canon() {
+    let fx = varrow();
+    let args = ["edwin", "ally_of", "@-195", "--non-neighbors", "CHARACTER"];
+    let result = fx.json("neighbors", &args);
+    assert_eq!(result["node_type"], "CHARACTER");
+    let labels = handles(&result, "non_neighbors");
+    assert!(labels.iter().any(|x| x == "greg"));
+    assert!(
+        !labels
+            .iter()
+            .any(|x| matches!(x.as_str(), "edwin" | "mara" | "varrow"))
+    );
+    let canon = pre_retcon(&fx).to_string();
+    let mut old = args.to_vec();
+    old.extend(["--canon", &canon]);
+    assert!(
+        !handles(&fx.json("neighbors", &old), "non_neighbors")
+            .iter()
+            .any(|x| x == "greg")
+    );
+}

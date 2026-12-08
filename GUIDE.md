@@ -16,6 +16,22 @@ The sample has 50 entities, 309 fact entries, latest canon tx#12 and latest tick
 and attributes), optionally `entities`. Terminal writes can infer new attributes
 and node types, or change the schema explicitly.
 
+## Find neighbors and non-neighbors
+
+```sh
+kala neighbors varrow.kala edwin ally_of
+kala neighbors varrow.kala edwin ally_of --non-neighbors CHARACTER
+kala neighbors varrow.kala edwin ally_of --non-neighbors CHARACTER @-195 --canon 11
+```
+
+The second command lists every other character in the selected canon who has
+no active alliance with Edwin. That includes former allies and characters who
+have never had a recorded alliance. For a directed relationship, choose
+`--out` (the default), `--in`, or `--both`. A bidirectional friendship counts
+from either endpoint. Latest reads use indexed active edges in both directions.
+Listing non-neighbors also visits the members of the chosen type. A past tick
+or canon uses the relationship history visible at that point.
+
 ## Write a scene
 
 Save this as `scene.edn`:

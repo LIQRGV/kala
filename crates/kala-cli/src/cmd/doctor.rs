@@ -592,6 +592,7 @@ fn index_name(i: IndexName) -> &'static str {
         IndexName::R => "R",
         IndexName::ELatest => "E_latest",
         IndexName::RLatest => "R_latest",
+        IndexName::ActiveRefs => "ActiveRefs",
         IndexName::V => "V",
         IndexName::VLatest => "V_latest",
         IndexName::VFold => "V_fold",

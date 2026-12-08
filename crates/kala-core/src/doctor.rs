@@ -96,6 +96,8 @@ pub enum IndexName {
     ELatest,
     /// The latest-revision reverse index `R|target|attr|source|^tick`.
     RLatest,
+    /// Forward and reverse adjacency at the latest story tick and canon.
+    ActiveRefs,
     /// The value index `V|attr|value|entity|^tick|^tx` (indexed non-ref
     /// attributes).
     V,
@@ -593,6 +595,32 @@ fn compare_indexes(world: &World, rebuilt: &World, found: &mut Vec<TaggedFinding
     );
     let r_latest = (stored.r_latest, fresh.r_latest);
     compare_latest(IndexName::RLatest, r_latest, describe_r_latest, r, found);
+    compare(
+        IndexName::ActiveRefs,
+        stored.active_refs,
+        fresh.active_refs,
+        |k| {
+            let (out, entity, attr, partner) = key::active_pair(k)?;
+            let direction = if out { "out" } else { "in" };
+            Some(format!(
+                "active {direction} {entity:?} {attr:?} {partner:?}"
+            ))
+        },
+        |k| {
+            let (out, ..) = key::active_pair(k)?;
+            let main = if out { (stored.e, fresh.e) } else { r };
+            [main.0, main.1]
+                .into_iter()
+                .flat_map(|index| {
+                    index
+                        .scan_from(k)
+                        .take_while(|(row, _)| row.starts_with(k))
+                        .filter_map(|(row, _)| key::e_key_tx(row))
+                })
+                .max()
+        },
+        found,
+    );
     let v_latest = (stored.v_latest, fresh.v_latest);
     compare_latest(IndexName::VLatest, v_latest, describe_v_latest, v, found);
     let vfold_latest = (stored.vfold_latest, fresh.vfold_latest);
