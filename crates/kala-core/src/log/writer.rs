@@ -499,11 +499,12 @@ pub(crate) fn scan_file(mut file: &File) -> Result<Scanned, Error> {
 
 /// Authenticate the same source bytes that are matched to the kept history.
 /// A long-lived handle may predate on-disk damage far behind its chain tip.
-pub(crate) fn checkpoint_digest(
+pub(crate) fn checkpoint_digests(
     mut file: &File,
     tip: ChainTip,
     history: &[crate::world::EntryInfo],
-) -> Result<[u8; 32], Error> {
+    suffix_start: Option<u64>,
+) -> Result<([u8; 32], Option<[u8; 32]>), Error> {
     if file.metadata()?.len() < tip.end {
         return Err(Error::LogDiverged);
     }
@@ -511,6 +512,7 @@ pub(crate) fn checkpoint_digest(
     // Keep at most one transaction's encoded and decoded records at a time.
     let mut input = std::io::BufReader::new(file.take(tip.end));
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut suffix = None;
     let mut header = [0; HEADER_LEN];
     input.read_exact(&mut header)?;
     check_header(&header)?;
@@ -557,6 +559,12 @@ pub(crate) fn checkpoint_digest(
             return Err(Error::LogDiverged);
         }
         digest.update(&bytes);
+        if Some(from.offset) == suffix_start {
+            suffix = Some(ring::digest::Context::new(&ring::digest::SHA256));
+        }
+        if let Some(context) = &mut suffix {
+            context.update(&bytes);
+        }
         from = ScanFrom {
             offset: validated.end,
             next_tx: validated.tx.0 + 1,
@@ -565,14 +573,17 @@ pub(crate) fn checkpoint_digest(
         };
         last = Some(validated);
     }
-    if last != Some(tip) || known.next().is_some() {
+    if last != Some(tip) || known.next().is_some() || suffix_start.is_some() != suffix.is_some() {
         return Err(Error::LogDiverged);
     }
-    Ok(digest
-        .finish()
-        .as_ref()
-        .try_into()
-        .expect("SHA-256 is 32 bytes"))
+    let finish = |context: ring::digest::Context| {
+        context
+            .finish()
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 is 32 bytes")
+    };
+    Ok((finish(digest), suffix.map(finish)))
 }
 
 /// Tentative lock-free tail read during open, or one under the caller's settle
