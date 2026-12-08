@@ -725,6 +725,7 @@ pub fn precision_text(p: kala_core::Precision) -> &'static str {
         kala_core::Precision::Year => "year",
         kala_core::Precision::Decade => "decade",
         kala_core::Precision::Century => "century",
+        kala_core::Precision::UnknownStart => "unknown-start",
     }
 }
 

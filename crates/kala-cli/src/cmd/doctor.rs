@@ -46,11 +46,10 @@ fn text_row_size(row: &[JValue], limit: usize) -> Option<usize> {
             JInner::Str(s) => escape::quoted_len_within(s, remaining)?,
             JInner::Intervals(intervals) => {
                 let mut n = 2usize; // braces
-                for (i, (from, until)) in intervals.iter().enumerate() {
-                    let end = until.map_or_else(|| "∞".to_owned(), |u| u.to_string());
-                    n = n.checked_add(
-                        from.to_string().len() + end.len() + 4 + usize::from(i > 0) * 2,
-                    )?;
+                for (i, (from, until)) in intervals.bounds().enumerate() {
+                    let start_len = from.map_or("-∞".len(), |t| t.0.to_string().len());
+                    let end_len = until.map_or("∞".len(), |t| t.0.to_string().len());
+                    n = n.checked_add(start_len + end_len + 4 + usize::from(i > 0) * 2)?;
                     if n > remaining {
                         return None;
                     }

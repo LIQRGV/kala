@@ -440,13 +440,14 @@ impl Exec<'_, '_> {
         }
         let points = self.history_of(e, name)?;
         self.budget.step(points.len() as u64)?;
-        let mut by_value: BTreeMap<&Val, Vec<(Tick, FactOp)>> = BTreeMap::new();
-        for (_, x, t, o, _) in points.iter() {
-            by_value.entry(x).or_default().push((*t, *o));
+        let mut by_value: BTreeMap<&Val, Vec<(Tick, FactOp, kala_core::Precision)>> =
+            BTreeMap::new();
+        for (_, x, t, o, p) in points.iter() {
+            by_value.entry(x).or_default().push((*t, *o, *p));
         }
         let mut sets = Vec::new();
         for (x, changes) in by_value {
-            let found = IntervalSet::from_changes(&changes);
+            let found = IntervalSet::from_facts(changes);
             if found.is_empty() {
                 continue;
             }
@@ -506,12 +507,13 @@ impl Exec<'_, '_> {
             let e = points[i].0;
             // Sorted by entity: the entity's points are one run.
             let j = i + points[i..].partition_point(|(x, ..)| *x == e);
-            let mut by_value: BTreeMap<&Val, Vec<(Tick, FactOp)>> = BTreeMap::new();
-            for (_, v, t, o, _) in &points[i..j] {
-                by_value.entry(v).or_default().push((*t, *o));
+            let mut by_value: BTreeMap<&Val, Vec<(Tick, FactOp, kala_core::Precision)>> =
+                BTreeMap::new();
+            for (_, v, t, o, p) in &points[i..j] {
+                by_value.entry(v).or_default().push((*t, *o, *p));
             }
             for (v, changes) in by_value {
-                let found = IntervalSet::from_changes(&changes);
+                let found = IntervalSet::from_facts(changes);
                 if found.is_empty() {
                     continue;
                 }

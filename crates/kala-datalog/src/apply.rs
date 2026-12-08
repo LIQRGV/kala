@@ -51,6 +51,7 @@ fn kind(op: &WriteOp) -> &'static str {
         WriteOp::Migrate { .. } => "migrate",
         WriteOp::WorldSetting { .. } => "world-setting",
         WriteOp::Create { .. } => "create",
+        WriteOp::RetractUnknownStart { .. } => "retract",
         WriteOp::Fact { op: Op::Assert, .. } => "assert",
         WriteOp::Fact {
             op: Op::Retract, ..
@@ -296,6 +297,17 @@ pub fn stage_with_primitive_limit(
                 } => {
                     stager.create(tx, node_type, handle.as_deref(), *if_missing)?;
                 }
+                WriteOp::RetractUnknownStart {
+                    subject: s,
+                    attr,
+                    value: v,
+                    at,
+                    precision,
+                } => {
+                    let e = subject(tx, s).map_err(error)?;
+                    let v = attribute_value(tx, v, &attr.name, true).map_err(error)?;
+                    stager.retract_unknown_start(tx, e, &attr.name, v, *at, *precision)?;
+                }
                 WriteOp::Fact {
                     subject: s,
                     attr,
@@ -446,7 +458,11 @@ fn stage_correct(tx: &mut Txn<'_>, op: &WriteOp) -> Result<Effect, Failure> {
             replacement
                 .as_ref()
                 .and_then(|r| r.precision)
-                .or_else(|| stored.map(|(precision, _)| precision))
+                .or_else(|| {
+                    stored.map(|(precision, _)| {
+                        precision.at_known_tick(replacement.as_ref().and_then(|r| r.at))
+                    })
+                })
                 .unwrap_or(Precision::Exact),
         ),
         entity: None,

@@ -7,7 +7,7 @@
 
 use std::io;
 
-use kala_core::{EntityId, Interval, IntervalSet, Op, Precision, Tick, TxId, Value, View, World};
+use kala_core::{EntityId, IntervalSet, Op, Precision, Tick, TxId, Value, View, World};
 use kala_query::Datum;
 use serde::Serialize;
 
@@ -116,12 +116,7 @@ impl JValue {
             },
             Datum::Intervals(set) => JValue {
                 ty: "intervals",
-                value: JInner::Intervals(
-                    set.intervals()
-                        .iter()
-                        .map(|i| (i.from.0, i.until.map(|u| u.0)))
-                        .collect(),
-                ),
+                value: JInner::Intervals(set.clone()),
             },
         }
     }
@@ -147,8 +142,15 @@ pub enum JInner {
     Ref(JEntity),
     /// A change point's op (`assert`, `retract`).
     Op(&'static str),
-    /// An interval set's half-open intervals, `None` (`null`) for no end.
-    Intervals(Vec<(i64, Option<i64>)>),
+    /// Intervals with null at either unbounded endpoint.
+    Intervals(#[serde(serialize_with = "serialize_intervals")] IntervalSet),
+}
+
+fn serialize_intervals<S: serde::Serializer>(set: &IntervalSet, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(
+        set.bounds()
+            .map(|(from, until)| (from.map(|t| t.0), until.map(|t| t.0))),
+    )
 }
 
 /// A tick with its precision.
@@ -189,6 +191,7 @@ pub fn precision_str(p: Precision) -> &'static str {
         Precision::Year => "year",
         Precision::Decade => "decade",
         Precision::Century => "century",
+        Precision::UnknownStart => "unknown-start",
     }
 }
 
@@ -369,10 +372,10 @@ pub(crate) fn to_json<T: Serialize>(v: &T) -> String {
 
 /// `-208 (year)`; an exact tick is bare (`-208`).
 pub fn tick_text(t: &JTick) -> String {
-    if t.precision == "exact" {
-        t.tick.to_string()
-    } else {
-        format!("{} ({})", t.tick, t.precision)
+    match t.precision {
+        "unknown-start" => "an unknown start".into(),
+        "exact" => t.tick.to_string(),
+        other => format!("{} ({other})", t.tick),
     }
 }
 
@@ -413,13 +416,7 @@ pub fn value_text(v: &JValue) -> String {
         JInner::Str(s) => escape::quoted(s),
         JInner::Ref(e) => entity_text(e),
         JInner::Op(op) => format!(":{op}"),
-        JInner::Intervals(ivs) => {
-            IntervalSet::from_intervals(ivs.iter().map(|&(from, until)| Interval {
-                from: Tick(from),
-                until: until.map(Tick),
-            }))
-            .to_string()
-        }
+        JInner::Intervals(ivs) => ivs.to_string(),
     }
 }
 

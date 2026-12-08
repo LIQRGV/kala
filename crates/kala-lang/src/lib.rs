@@ -389,6 +389,7 @@ pub mod write {
             matches!(
                 op,
                 WriteOp::Set { .. }
+                    | WriteOp::RetractUnknownStart { .. }
                     | WriteOp::Correct { .. }
                     | WriteOp::Migrate { .. }
                     | WriteOp::Create {

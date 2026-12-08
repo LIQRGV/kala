@@ -223,6 +223,7 @@ pub(crate) fn precision_name(k: &str) -> Option<Precision> {
         "year" => Precision::Year,
         "decade" => Precision::Decade,
         "century" => Precision::Century,
+        "unknown-start" => Precision::UnknownStart,
         _ => return None,
     })
 }
@@ -723,7 +724,7 @@ fn set_op(mut args: Args, vars: &mut Bindings<'_>) -> Result<WriteOp, DatalogErr
         }
         scalar => vec![value(scalar, Position::Attribute(&name), vars)?],
     };
-    let options = options(args.it, None, span, vars)?;
+    let options = options(args.it, None, None, span, vars)?;
     Ok(WriteOp::Set {
         subject,
         attr: Attr { name, span: aspan },
@@ -733,7 +734,7 @@ fn set_op(mut args: Args, vars: &mut Bindings<'_>) -> Result<WriteOp, DatalogErr
         span,
     })
 }
-/// `[:assert subject attribute value option…]`, or the same with `:retract`.
+/// A fact write; retractions may additionally attest to a state with an unknown start.
 fn fact_op(op: Op, mut args: Args, vars: &mut Bindings<'_>) -> Result<WriteOp, DatalogError> {
     let span = args.span;
     let subject = value(args.required()?, Position::Reference, vars)?;
@@ -747,14 +748,32 @@ fn fact_op(op: Op, mut args: Args, vars: &mut Bindings<'_>) -> Result<WriteOp, D
     }
     let (name, aspan) = named(args.required()?)?;
     let value = value(args.required()?, Position::Attribute(&name), vars)?;
-    let options = options(args.it, None, span, vars)?;
+    let mut unknown_start = false;
+    let options = options(
+        args.it,
+        None,
+        (op == Op::Retract).then_some(&mut unknown_start),
+        span,
+        vars,
+    )?;
+    let attr = Attr { name, span: aspan };
+    let precision = options.precision.unwrap_or(Precision::Exact);
+    if unknown_start {
+        return Ok(WriteOp::RetractUnknownStart {
+            subject,
+            attr,
+            value,
+            at: options.at,
+            precision,
+        });
+    }
     Ok(WriteOp::Fact {
         op,
         subject,
-        attr: Attr { name, span: aspan },
+        attr,
         value,
         at: options.at,
-        precision: options.precision.unwrap_or(Precision::Exact),
+        precision,
         span,
     })
 }
@@ -800,6 +819,7 @@ fn correct_op(mut args: Args, vars: &mut Bindings<'_>) -> Result<WriteOp, Datalo
                     .as_ref()
                     .map(|(name, span)| (name.as_str(), *span)),
             )),
+            None,
             span,
             vars,
         )?),
@@ -819,6 +839,7 @@ fn correct_op(mut args: Args, vars: &mut Bindings<'_>) -> Result<WriteOp, Datalo
 fn options(
     mut it: impl Iterator<Item = Form>,
     entry: Option<(EntryId, Option<(&str, Span)>)>,
+    mut unknown_start: Option<&mut bool>,
     span: Span,
     vars: &mut Bindings<'_>,
 ) -> Result<Replacement, DatalogError> {
@@ -831,6 +852,13 @@ fn options(
                 s,
                 format!(":{} appears twice", show(&k)),
             ));
+        }
+        if k == "unknown-start" {
+            let flag = unknown_start.as_deref_mut().ok_or_else(|| {
+                DatalogError::syntax(s, ":unknown-start applies only to :retract")
+            })?;
+            *flag = true;
+            continue;
         }
         let v = it
             .next()

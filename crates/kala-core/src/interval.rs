@@ -13,7 +13,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use crate::overlap::Interval;
-use crate::tick::Tick;
+use crate::tick::{Precision, Tick};
 use crate::world::Op;
 
 /// A set of story ticks as half-open intervals `[from, until)`, with
@@ -34,6 +34,7 @@ use crate::world::Op;
 pub struct IntervalSet {
     /// Normal form (see the type docs).
     intervals: Vec<Interval>,
+    unbounded_start: bool,
 }
 
 /// `until` as a sort key: an open end (`None`) is after every tick.
@@ -71,7 +72,10 @@ impl IntervalSet {
                 _ => out.push(i),
             }
         }
-        IntervalSet { intervals: out }
+        IntervalSet {
+            intervals: out,
+            unbounded_start: false,
+        }
     }
 
     /// The ticks where a value holds, from its change points `(tick, op)`
@@ -83,7 +87,25 @@ impl IntervalSet {
     /// At most one op per tick is expected (the store rejects same-tick
     /// conflicts); the same op repeated at one tick is harmless.
     pub fn from_changes(changes: &[(Tick, Op)]) -> IntervalSet {
-        let mut sorted = changes.to_vec();
+        Self::build(changes.to_vec(), false)
+    }
+
+    /// Build intervals from journal changes, retaining evidence that the
+    /// first interval extends back to an unknown start.
+    pub fn from_facts(changes: impl IntoIterator<Item = (Tick, Op, Precision)>) -> IntervalSet {
+        let mut unbounded_start = false;
+        let points = changes
+            .into_iter()
+            .map(|(t, op, precision)| {
+                unbounded_start |=
+                    precision == Precision::UnknownStart && t == Tick(i64::MIN) && op == Op::Assert;
+                (t, op)
+            })
+            .collect();
+        Self::build(points, unbounded_start)
+    }
+
+    fn build(mut sorted: Vec<(Tick, Op)>, unbounded_start: bool) -> IntervalSet {
         // Stable, so a (malformed) same-tick conflict keeps its input order.
         sorted.sort_by_key(|&(t, _)| t);
         let mut intervals = Vec::new();
@@ -105,13 +127,31 @@ impl IntervalSet {
             intervals.push(Interval { from, until: None });
         }
         // Already sorted; this only drops a same-tick `[t, t)`.
-        IntervalSet::from_intervals(intervals)
+        let mut result = IntervalSet::from_intervals(intervals);
+        result.unbounded_start = unbounded_start && result.contains(Tick(i64::MIN));
+        result
     }
 
     /// The intervals, in normal form (sorted, disjoint, non-touching,
     /// non-empty).
     pub fn intervals(&self) -> &[Interval] {
         &self.intervals
+    }
+
+    /// True when the first interval has no known lower bound. Its covered
+    /// ticks in `intervals()` begin at the first representable tick.
+    pub fn has_unbounded_start(&self) -> bool {
+        self.unbounded_start
+    }
+
+    /// Mathematical bounds; None represents an unbounded endpoint.
+    pub fn bounds(&self) -> impl Iterator<Item = (Option<Tick>, Option<Tick>)> + '_ {
+        self.intervals.iter().enumerate().map(|(i, interval)| {
+            (
+                (!self.unbounded_start || i != 0).then_some(interval.from),
+                interval.until,
+            )
+        })
     }
 
     /// Whether the set holds no tick.
@@ -187,7 +227,12 @@ impl IntervalSet {
         if let Some(from) = start {
             out.push(Interval { from, until: None });
         }
-        IntervalSet { intervals: out }
+        let unbounded_start = keep(self.unbounded_start, other.unbounded_start)
+            && out.first().is_some_and(|iv| iv.from == Tick(i64::MIN));
+        IntervalSet {
+            intervals: out,
+            unbounded_start,
+        }
     }
 }
 
@@ -204,11 +249,8 @@ fn endpoint(intervals: &[Interval], k: usize) -> Option<Tick> {
 
 impl Ord for IntervalSet {
     fn cmp(&self, other: &IntervalSet) -> Ordering {
-        let key = |i: &Interval| (i.from, end_key(i.until));
-        self.intervals
-            .iter()
-            .map(key)
-            .cmp(other.intervals.iter().map(key))
+        let key = |(from, until)| (from, end_key(until));
+        self.bounds().map(key).cmp(other.bounds().map(key))
     }
 }
 
@@ -221,13 +263,17 @@ impl PartialOrd for IntervalSet {
 impl fmt::Display for IntervalSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("{")?;
-        for (n, i) in self.intervals.iter().enumerate() {
+        for (n, (from, until)) in self.bounds().enumerate() {
             if n > 0 {
                 f.write_str(", ")?;
             }
-            match i.until {
-                Some(u) => write!(f, "[{}, {})", i.from.0, u.0)?,
-                None => write!(f, "[{}, ∞)", i.from.0)?,
+            match from {
+                Some(t) => write!(f, "[{}, ", t.0)?,
+                None => f.write_str("(-∞, ")?,
+            }
+            match until {
+                Some(u) => write!(f, "{})", u.0)?,
+                None => f.write_str("∞)")?,
             }
         }
         f.write_str("}")

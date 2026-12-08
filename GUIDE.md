@@ -61,6 +61,48 @@ If you only add the new place, both remain true: Kala accepts the draft and
 reports an overlap warning. Ending the overlap later reports a resolved warning.
 An optional `:precision :year` annotates a tick without changing its ordering.
 
+### Record a state whose start is unknown
+
+A was a zombie warrior at tick 70. The narrator later reveals A was dead
+until a resurrection at tick 50. Record the two sides of that change together:
+
+```clojure
+[:at 50
+ [:retract :a :life "dead" :unknown-start]
+ [:assert :a :life "undead"]]
+```
+
+In the revised canon, `"dead"` holds before 50 and `"undead"` holds from 50.
+The modifier applies to each individual state value, including relationships.
+For example, if A and E became friends at 58 and an earlier friendship ended
+at 55, write:
+
+```clojure
+[:retract :a :friend :e :at 55 :unknown-start]
+```
+
+When that value has no change at or before the end, Kala commits an inferred
+assertion and the retraction together. A `during` query for the friendship
+returns `{(-∞, 55), [58, ∞)}`. If the value already held, Kala uses the
+recorded start. If it was already retracted, repeating the end changes
+nothing. Ordinary `:retract` changes nothing for an unheld value. Events
+keep their existing rule that they cannot be retracted in story time.
+
+When the author learns they first became friends at 10, use the inferred
+assertion's entry ID (the first of the two IDs in the write report).
+For example, if that ID was 42:
+
+```clojure
+[:correct 42 :replace :at 10]
+```
+
+The revised canon gives `{[10, 55), [58, ∞)}`. Earlier canon still gives its
+original answer at tick 9. The index places an unknown start at the first
+representable tick and the journal tags its precision, so a real start at
+that tick remains distinguishable. An inferred interval needs at least one
+representable tick before its end. Use a build that understands
+`:unknown-start` to open a journal that contains this precision tag.
+
 ## Ask questions about the sample world
 
 Open a read-only session and pin the original fixture canon so your new scene

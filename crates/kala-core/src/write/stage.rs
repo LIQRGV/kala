@@ -559,6 +559,33 @@ impl Stager {
         .map(|effect| effect.changed)
     }
 
+    /// Retract a state value and record its prior existence when its start is unknown.
+    pub fn retract_unknown_start(
+        &mut self,
+        tx: &mut Txn<'_>,
+        entity: EntityId,
+        attr: &str,
+        value: Value,
+        at: Option<Tick>,
+        precision: Precision,
+    ) -> Result<(), WriteError> {
+        let value = widened(tx, attr, value);
+        self.apply(tx, "retract", |tx, state| {
+            let tick = state.fact_tick(tx, at);
+            tx.infer_write_attribute(attr, &value, Op::Assert)
+                .map_err(Failure::Store)?;
+            let result = tx
+                .retract_unknown_start(entity, attr, &value, tick, precision)
+                .map_err(|error| fact_failure(tx, entity, error))?;
+            Ok(Effect {
+                changed: result.changed,
+                precision: (result.changed > 0).then_some(precision),
+                ..Effect::schema(tick)
+            })
+        })
+        .map(|_| ())
+    }
+
     /// Replace the held member set by difference at the given tick.
     pub fn set(
         &mut self,

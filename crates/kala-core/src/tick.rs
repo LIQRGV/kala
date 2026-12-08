@@ -62,7 +62,8 @@ impl Tick {
 /// payload next to the tick (`tick = start of -208, precision = year`) for
 /// display layers ("sometime in -208"). It is never part of an index key:
 /// queries treat the tick as exact, and the no-op and same-tick rules ignore
-/// it.
+/// it. `UnknownStart` tags an inferred state boundary at the first
+/// representable tick. Interval queries expose that boundary as unbounded.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, Default, borsh::BorshSerialize, borsh::BorshDeserialize,
 )]
@@ -80,10 +81,22 @@ pub enum Precision {
     Decade,
     /// Known to the century.
     Century,
+    /// A state value is inferred to hold before its first known end.
+    /// Its physical index key covers the full signed tick domain.
+    UnknownStart,
 }
 
 impl Precision {
-    /// The log byte of the precision (0 exact .. 5 century; see
+    /// Supplying an explicit tick in a correction resolves an unknown start.
+    pub fn at_known_tick(self, tick: Option<Tick>) -> Self {
+        if self == Self::UnknownStart && tick.is_some() {
+            Self::Exact
+        } else {
+            self
+        }
+    }
+
+    /// The log byte of the precision (see
     /// [`crate::log`]).
     pub(crate) fn to_byte(self) -> u8 {
         match self {
@@ -93,11 +106,12 @@ impl Precision {
             Precision::Year => 3,
             Precision::Decade => 4,
             Precision::Century => 5,
+            Precision::UnknownStart => 0x40,
         }
     }
 
     /// The precision of log byte `b`, or `None` for a byte no writer
-    /// produces (above 5).
+    /// produces.
     pub(crate) fn from_byte(b: u8) -> Option<Precision> {
         Some(match b {
             0 => Precision::Exact,
@@ -106,6 +120,7 @@ impl Precision {
             3 => Precision::Year,
             4 => Precision::Decade,
             5 => Precision::Century,
+            0x40 => Precision::UnknownStart,
             _ => return None,
         })
     }

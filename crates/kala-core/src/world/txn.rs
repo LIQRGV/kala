@@ -694,6 +694,79 @@ impl Txn<'_> {
         res
     }
 
+    /// Record that a state value stopped holding at a tick. When the value has
+    /// no change at or before that tick, its prior start is unknown. The
+    /// first returned journal entry on commit is then the inferential
+    /// assertion; correcting its tick supplies a known start.
+    pub fn retract_unknown_start(
+        &mut self,
+        entity: EntityId,
+        attr: &str,
+        value: &Value,
+        tick: Tick,
+        precision: Precision,
+    ) -> Result<WriteResult, Error> {
+        self.recorded(
+            |_| Call::RetractUnknownStart {
+                entity,
+                attr: attr.to_owned(),
+                value: value.clone(),
+                tick,
+                precision,
+            },
+            |txn| {
+                txn.guard(|txn| {
+                    let fact = txn.world.prepare_fact(
+                        &txn.s.ids,
+                        FactRequest {
+                            entity,
+                            attr,
+                            value,
+                            tick,
+                            op: Op::Retract,
+                            precision,
+                            deprecated: DeprecatedWrites::Refuse,
+                        },
+                    )?;
+                    // The history read decides whether an additional fact is needed.
+                    txn.note_read(entity, attr)?;
+                    let mut prefix = key::e_value_prefix(fact.entity, fact.attr, fact.key_value());
+                    let len = prefix.len();
+                    key::push_seek_tick(&mut prefix, tick);
+                    let prior = index::seek_entry(
+                        &[&txn.world.indexes.e_index, &txn.s.staged],
+                        &prefix,
+                        &prefix[..len],
+                        TxId(u64::MAX),
+                        Work::NONE,
+                    );
+                    let mut inferred = 0;
+                    if prior.is_none() {
+                        if tick == Tick(i64::MIN) {
+                            return Err(Error::Schema(
+                                "no representable story tick precedes this state ending".into(),
+                            ));
+                        }
+                        inferred = txn
+                            .write_at(
+                                entity,
+                                attr,
+                                value,
+                                Tick(i64::MIN),
+                                Op::Assert,
+                                Precision::UnknownStart,
+                            )?
+                            .changed;
+                    }
+                    let mut result =
+                        txn.write_at(entity, attr, value, tick, Op::Retract, precision)?;
+                    result.changed += inferred;
+                    Ok(result)
+                })
+            },
+        )
+    }
+
     /// Stages an assert of `v` for `entity.attr` from `tick` on.
     ///
     /// The tick is `tick`, else the transaction default, else the world's
@@ -946,8 +1019,7 @@ impl Txn<'_> {
                     value: value.as_ref().unwrap_or(&target.value),
                     tick: tick.unwrap_or(current.tick),
                     op: op.unwrap_or(current.op),
-                    // Kept unless given, also when the key moves.
-                    precision: precision.unwrap_or(current.precision),
+                    precision: precision.unwrap_or_else(|| current.precision.at_known_tick(tick)),
                     deprecated: DeprecatedWrites::Correction,
                 },
             )?;
@@ -1748,6 +1820,13 @@ impl World {
             return Err(Error::DeprecatedAttribute(attr.to_owned()));
         }
         check_type(attr, def, v)?;
+        if precision == Precision::UnknownStart
+            && (tick != Tick(i64::MIN) || op != Op::Assert || def.kind != Kind::State)
+        {
+            return Err(Error::Schema(
+                "an unknown start belongs to an initial state assertion".into(),
+            ));
+        }
         // Length check before encoding, so an oversized string isn't copied.
         if def.indexed {
             v.check_indexed()?;

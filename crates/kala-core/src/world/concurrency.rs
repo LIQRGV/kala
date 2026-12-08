@@ -218,6 +218,13 @@ pub(super) enum Call {
         op: Op,
         precision: Precision,
     },
+    RetractUnknownStart {
+        entity: EntityId,
+        attr: String,
+        value: Value,
+        tick: Tick,
+        precision: Precision,
+    },
     Correct {
         entry: EntryId,
         correction: Correction,
@@ -878,9 +885,14 @@ impl Txn<'_> {
         // fell back to the base tick was actually made (not only resolved).
         let used = self.s.used_base_tick.get()
             && (!self.s.track
-                || ops
-                    .iter()
-                    .any(|r| matches!(r.call, Call::Write { .. } | Call::InferredWrite { .. })));
+                || ops.iter().any(|r| {
+                    matches!(
+                        r.call,
+                        Call::Write { .. }
+                            | Call::InferredWrite { .. }
+                            | Call::RetractUnknownStart { .. }
+                    )
+                }));
         (used && to != from).then_some(TickMoved { from, to })
     }
 
@@ -1400,6 +1412,22 @@ impl<'w> Txn<'w> {
                         &value_of(value),
                         Some(*tick),
                         *op,
+                        *precision,
+                    )?;
+                    outcome.precision = (written.changed > 0).then_some(*precision);
+                }
+                Call::RetractUnknownStart {
+                    entity,
+                    attr,
+                    value,
+                    tick,
+                    precision,
+                } => {
+                    let written = fresh.retract_unknown_start(
+                        translate(*entity),
+                        attr,
+                        &value_of(value),
+                        *tick,
                         *precision,
                     )?;
                     outcome.precision = (written.changed > 0).then_some(*precision);

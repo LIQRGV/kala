@@ -225,6 +225,7 @@ fn to_precision(s: &Scalar) -> Result<Precision, String> {
         Some("year") => Precision::Year,
         Some("decade") => Precision::Decade,
         Some("century") => Precision::Century,
+        Some("unknown-start") => Precision::UnknownStart,
         _ => {
             return Err(
                 "`precision` must be one of exact, day, month, year, decade, century".to_owned(),

@@ -287,6 +287,7 @@ pub fn prec_str(p: Precision) -> &'static str {
         Precision::Year => "year",
         Precision::Decade => "decade",
         Precision::Century => "century",
+        Precision::UnknownStart => "unknown-start",
     }
 }
 

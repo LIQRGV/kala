@@ -404,6 +404,14 @@ pub enum WriteOp {
         precision: kala_core::Precision,
         span: Span,
     },
+    /// A retraction with explicit evidence that the value was previously held.
+    RetractUnknownStart {
+        subject: WriteValue,
+        attr: Attr,
+        value: WriteValue,
+        at: Option<kala_core::Tick>,
+        precision: kala_core::Precision,
+    },
     /// Replace the whole value set at a tick, lowered to retract/assert differences.
     Set {
         subject: WriteValue,

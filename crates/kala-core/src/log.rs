@@ -54,7 +54,7 @@
 //! cardinality 0 one,   1 many
 //! reverse_cardinality: 0 none, 1 one, 2 many
 //! op:         0 assert, 1 retract
-//! precision:  0 exact, 1 day, 2 month, 3 year, 4 decade, 5 century
+//! precision:  0 exact, 1 day, 2 month, 3 year, 4 decade, 5 century, 0x40 unknown state start
 //! direction:  0 none (non-ref), 1 directed, 2 bidirectional
 //! has_handle, indexed, has_inverse, inferred, deprecated, skip_unconvertible: 0 no, 1 yes
 //! ```

@@ -283,6 +283,9 @@ pub(super) fn cmp_real(a: &Val, b: &Val, work: &mut CmpWork) -> Ordering {
             if x == y || Rc::ptr_eq(s, t) {
                 return Ordering::Equal;
             }
+            if s.has_unbounded_start() != t.has_unbounded_start() {
+                return s.cmp(t);
+            }
             let (s, t) = (s.intervals(), t.intervals());
             let k = common_prefix(s, t, CMP_INTERVALS_PER_STEP as usize);
             work.intervals = work.intervals.saturating_add(k as u64 + 1);

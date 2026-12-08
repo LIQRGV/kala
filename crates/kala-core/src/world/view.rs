@@ -1018,13 +1018,12 @@ impl View<'_> {
         value: &Value,
     ) -> Result<IntervalSet, Error> {
         let (attr_id, _) = self.resolve(entity, attr)?;
-        let points: Vec<(Tick, Op)> = self
+        let points = self
             .changes(entity, attr_id)
             .into_iter()
             .filter(|c| &c.value == value)
-            .map(|c| (c.tick, c.op))
-            .collect();
-        Ok(IntervalSet::from_changes(&points))
+            .map(|c| (c.tick, c.op, c.precision));
+        Ok(IntervalSet::from_facts(points))
     }
 
     /// [`View::history`] of a resolved attribute.

@@ -524,16 +524,15 @@ fn datum_value(
             }
             .into(),
         ),
-        Datum::Precision(p) => budget.string(format!("{p:?}").to_ascii_lowercase()),
+        Datum::Precision(p) => budget.string(kala_query::ir::precision_text(p).into()),
         Datum::Intervals(set) => {
             budget.charge(set.len().saturating_mul(192))?;
             Ok(Value::List(
-                set.intervals()
-                    .iter()
-                    .map(|i| {
+                set.bounds()
+                    .map(|(from, until)| {
                         Value::List(vec![
-                            Value::Integer(i.from.0),
-                            i.until.map_or(Value::Null, |t| Value::Integer(t.0)),
+                            from.map_or(Value::Null, |t| Value::Integer(t.0)),
+                            until.map_or(Value::Null, |t| Value::Integer(t.0)),
                         ])
                     })
                     .collect(),
