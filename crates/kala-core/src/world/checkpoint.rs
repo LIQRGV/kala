@@ -274,7 +274,7 @@ impl World {
         // Concurrent publishers choose their slot under the journal lock.
         // An older handle cannot evict a newer published prefix, and a
         // renamed or truncated journal cannot receive this sidecar.
-        log::with_file_lock(path, self.busy_timeout(), || -> Result<u64, Error> {
+        log::with_checkpoint_lock(path, self.busy_timeout(), || -> Result<u64, Error> {
             if !log.names_path(path)? || !log::chain_tip_holds(path, &tip)? {
                 return Err(Error::LogDiverged);
             }

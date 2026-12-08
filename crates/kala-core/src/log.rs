@@ -265,6 +265,7 @@ mod encode; // `NewEntry`s -> one transaction's bytes
 mod fault; // injected append failures (test hooks)
 mod file; // opening and reading the log file safely
 mod format; // constants and enum bytes shared by both directions
+mod handoff; // in-process handoff to checkpoint publication
 mod scan; // judging transactions: recovery rules 1 to 8
 mod survey; // doctor's collecting scan
 mod writer; // the append side: create, open + cut, append
@@ -278,7 +279,7 @@ pub(crate) use file::read_log_file;
 pub(crate) use survey::{SurveyedTxn, TaggedFinding, survey};
 pub(crate) use writer::{
     CATCH_UP_WAIT, LogFile, LogWriter, READ_SETTLE_WAIT, Tail, WriterLock, checkpoint_digest,
-    file_len, read_tail_at, scan_after_checkpoint, scan_file,
+    file_len, read_tail_at, scan_after_checkpoint, scan_file, with_checkpoint_lock,
 };
 pub use writer::{DEFAULT_BUSY_TIMEOUT, with_file_lock};
 

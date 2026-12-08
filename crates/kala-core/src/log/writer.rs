@@ -14,6 +14,7 @@ use super::encode::EncodedTxn;
 use super::fault::ArmedFaults;
 use super::file::{open_regular, read_to_len, sync_parent_dir};
 use super::format::{BEGIN_LEN, HEADER_LEN};
+use super::handoff::{Handoff, Turn, TurnKind};
 use super::scan::{Scan, ScanFrom, check_header, is_same_txn, scan, scan_txns};
 use super::{ChainTip, LOG_FORMAT_VERSION, LOG_MAGIC, LogEntry};
 use crate::error::Error;
@@ -39,6 +40,7 @@ const MAX_LOCK_POLL: Duration = Duration::from_millis(20);
 #[derive(Debug)]
 pub(crate) struct WriterLock {
     file: Arc<File>,
+    _turn: Turn,
 }
 
 impl Drop for WriterLock {
@@ -53,15 +55,25 @@ impl Drop for WriterLock {
 /// Takes the exclusive advisory lock on a log file, waiting up to `timeout`
 /// for another holder to release it: [`Error::WorldLocked`] if it is still
 /// held then. There is no timed lock in the standard library, so this
-/// polls: one attempt, then a sleep (1 ms, doubling up to
-/// [`MAX_LOCK_POLL`], never past the deadline) between attempts, so a
-/// waiter doesn't spin. A zero timeout is exactly one attempt.
-fn lock(file: &Arc<File>, timeout: Duration) -> Result<WriterLock, Error> {
+/// polls after local admission. Both waits share one timeout. A zero
+/// timeout tries admission and, if admitted, the OS lock once.
+fn lock(
+    file: &Arc<File>,
+    handoff: &Arc<Handoff>,
+    kind: TurnKind,
+    timeout: Duration,
+) -> Result<WriterLock, Error> {
     let started = Instant::now();
+    let turn = handoff.take(kind, timeout)?;
     let mut pause = Duration::from_millis(1);
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(WriterLock { file: file.clone() }),
+            Ok(()) => {
+                return Ok(WriterLock {
+                    file: file.clone(),
+                    _turn: turn,
+                });
+            }
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(e)) => return Err(Error::from(e)),
         }
@@ -231,6 +243,24 @@ pub fn with_file_lock<T>(
     busy_timeout: Duration,
     f: impl FnOnce() -> T,
 ) -> Result<Option<T>, Error> {
+    with_file_lock_for(path, busy_timeout, TurnKind::Write, f)
+}
+
+/// Publication uses the same OS lock with priority over new local writers.
+pub(crate) fn with_checkpoint_lock<T>(
+    path: &Path,
+    busy_timeout: Duration,
+    f: impl FnOnce() -> T,
+) -> Result<Option<T>, Error> {
+    with_file_lock_for(path, busy_timeout, TurnKind::Publish, f)
+}
+
+fn with_file_lock_for<T>(
+    path: &Path,
+    busy_timeout: Duration,
+    kind: TurnKind,
+    f: impl FnOnce() -> T,
+) -> Result<Option<T>, Error> {
     let file = match open_regular(path, OpenOptions::new().read(true)) {
         Ok(file) => Arc::new(file),
         Err(Error::Io {
@@ -241,7 +271,8 @@ pub fn with_file_lock<T>(
         }
         Err(e) => return Err(e),
     };
-    let _held = lock(&file, busy_timeout)?;
+    let handoff = Handoff::for_journal(path, &file)?;
+    let _held = lock(&file, &handoff, kind, busy_timeout)?;
     if !names_file(path, &file)? {
         return Err(Error::LogDiverged);
     }
@@ -632,6 +663,8 @@ impl LogFile {
 pub(crate) struct LogWriter {
     /// The log file, open for reading and appending.
     file: Arc<File>,
+    /// Shared with other handles to this journal in the process.
+    handoff: Arc<Handoff>,
     /// Where the log file is: doctor re-reads it from disk.
     path: PathBuf,
     /// The file's length: just past the last committed transaction. A
@@ -675,7 +708,8 @@ impl LogWriter {
         // Under the lock from its first byte: a writer that opens the new
         // file meanwhile waits here instead of judging a half-written
         // genesis. Released when this returns.
-        let _lock = lock(&file, DEFAULT_BUSY_TIMEOUT)?;
+        let handoff = Handoff::for_journal(path, &file)?;
+        let _lock = lock(&file, &handoff, TurnKind::Write, DEFAULT_BUSY_TIMEOUT)?;
         (&*file).write_all(&buf)?;
         file.sync_data()?;
         sync_parent_dir(path)?;
@@ -683,6 +717,7 @@ impl LogWriter {
         let len = buf.len() as u64;
         Ok(LogWriter {
             file,
+            handoff,
             path: path.to_owned(),
             len,
             tip: tip_of(genesis, HEADER_LEN as u64, len),
@@ -708,8 +743,10 @@ impl LogWriter {
             path,
             OpenOptions::new().read(true).append(true),
         )?);
+        let handoff = Handoff::for_journal(path, &file)?;
         Ok(LogWriter {
             file,
+            handoff,
             path: path.to_owned(),
             len: HEADER_LEN as u64,
             tip: None,
@@ -756,7 +793,12 @@ impl LogWriter {
     /// timeout: [`Error::WorldLocked`] if another handle still holds it
     /// then.
     pub(crate) fn lock(&self) -> Result<WriterLock, Error> {
-        lock(&self.file, self.busy_timeout)
+        lock(
+            &self.file,
+            &self.handoff,
+            TurnKind::Write,
+            self.busy_timeout,
+        )
     }
 
     /// How long [`LogWriter::lock`] waits.
@@ -1023,6 +1065,77 @@ fn quarantine(path: &Path, source: &File, valid_len: u64, tail: &[u8]) -> Result
 mod tests {
     use super::*;
     use std::io::{Error as IoError, ErrorKind};
+
+    #[test]
+    fn queued_checkpoint_gets_the_next_writer_turn_and_holds_the_file_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.kala");
+        File::create(&path).unwrap();
+        let writer = LogWriter::open_file(&path, DEFAULT_BUSY_TIMEOUT).unwrap();
+        let held = writer.lock().unwrap();
+        // On Unix also cover separate names for the same journal.
+        #[cfg(unix)]
+        let path = {
+            let alias = dir.path().join("alias.kala");
+            std::fs::hard_link(&path, &alias).unwrap();
+            alias
+        };
+        let rival = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let published = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                with_checkpoint_lock(&path, DEFAULT_BUSY_TIMEOUT, || {
+                    assert!(matches!(rival.try_lock(), Err(TryLockError::WouldBlock)));
+                    published.store(true, Ordering::Release);
+                })
+                .unwrap()
+                .unwrap();
+            });
+            let start = Instant::now();
+            while writer.handoff.pending_publications() == 0 {
+                assert!(
+                    start.elapsed() < DEFAULT_BUSY_TIMEOUT,
+                    "publisher did not queue"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(held);
+            let _next = writer.lock().unwrap();
+            assert!(published.load(Ordering::Acquire));
+        });
+    }
+
+    #[test]
+    fn timed_out_publication_releases_its_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.kala");
+        File::create(&path).unwrap();
+        let writer = LogWriter::open_file(&path, Duration::ZERO).unwrap();
+        let held = writer.lock().unwrap();
+        assert_eq!(
+            with_checkpoint_lock(&path, Duration::ZERO, || 1),
+            Err(Error::WorldLocked),
+        );
+        drop(held);
+        let external = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        external.try_lock().unwrap();
+        assert_eq!(
+            with_checkpoint_lock(&path, Duration::ZERO, || 1),
+            Err(Error::WorldLocked),
+        );
+        external.unlock().unwrap();
+        assert!(writer.lock().is_ok());
+    }
 
     fn judge(e: IoError) -> Result<SharedAttempt, Error> {
         judge_shared_attempt(Err(TryLockError::Error(e)))
