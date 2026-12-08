@@ -1,13 +1,15 @@
-//! On-demand database discovery and lazily cached, committed read-only snapshots.
+//! Lazily cached world handles, bookmark waits and write-transaction slots.
+mod discovery;
+
 use crate::error::{DATABASE, Failure, escape};
 use crate::log::logln;
+use discovery::{DatabaseNames, Discovery};
 use kala_core::World;
-use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsString;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Mutex, RwLock,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -35,6 +37,21 @@ struct Database {
     /// incomplete: while the file stays like that, requests are refused
     /// without replaying it again.
     incomplete: Mutex<Option<Stamp>>,
+}
+
+impl Database {
+    fn new(path: PathBuf, verified: bool) -> Self {
+        Self {
+            path,
+            cached: Mutex::new(None),
+            loading: Mutex::new(()),
+            writer: Mutex::new(None),
+            reader_opens: AtomicUsize::new(0),
+            writer_opens: AtomicUsize::new(0),
+            verified: AtomicBool::new(verified),
+            incomplete: Mutex::new(None),
+        }
+    }
 }
 
 /// What a cached snapshot was loaded from. The length alone is not enough:
@@ -107,63 +124,8 @@ pub(crate) enum SystemDb {
     /// skipped by name, whatever it contains or whoever may read it.
     Skip,
 }
-type DatabaseMap = BTreeMap<String, Arc<Database>>;
-
-/// A metadata query can walk one consistent set of names without holding a lock.
-pub(crate) struct DatabaseNames(Arc<DatabaseMap>);
-
-impl DatabaseNames {
-    pub fn iter(&self) -> impl Iterator<Item = &str> {
-        self.0.keys().map(String::as_str)
-    }
-}
-
-/// One directory entry as a scan sees it. A seam: tests list entries whose
-/// reads fail, which a real directory does only under I/O errors.
-trait Listed {
-    fn file_name(&self) -> OsString;
-    fn path(&self) -> PathBuf;
-    /// Whether it is a regular file (a symlink is not: it is never followed).
-    fn is_file(&self) -> io::Result<bool>;
-}
-
-impl Listed for std::fs::DirEntry {
-    fn file_name(&self) -> OsString {
-        self.file_name()
-    }
-    fn path(&self) -> PathBuf {
-        self.path()
-    }
-    fn is_file(&self) -> io::Result<bool> {
-        Ok(self.file_type()?.is_file())
-    }
-}
-
-/// After this many entries the listing itself failed at, a pass stops
-/// asking it for more (an iterator that failed forever would never end).
-const MAX_BROKEN_ENTRIES: usize = 16;
-
-/// The directory is listed at most once in this long, whoever asks.
-const WINDOW: Duration = Duration::from_secs(1);
-
-#[derive(Default)]
-struct Discovery {
-    /// When the last listing `(started, finished)`. The window runs from
-    /// its end; its start tells a lookup whether the listing is newer than
-    /// the request (a world created before the request is then in it).
-    last: Option<(Instant, Instant)>,
-    /// Names in the directory that are not served, each logged once while
-    /// it stays there: only names the last complete listing held.
-    skipped: HashSet<OsString>,
-}
-
 pub(crate) struct Registry {
-    directory: PathBuf,
-    system: SystemDb,
-    databases: RwLock<Arc<DatabaseMap>>,
-    discovery: Mutex<Discovery>,
-    #[cfg(test)]
-    listings: AtomicUsize,
+    discovery: Discovery,
     default: Option<String>,
     write_transactions: Arc<Mutex<WriteSlots>>,
     /// `kala serve --acknowledge-recovery`: see [`Registry::recover`].
@@ -207,7 +169,10 @@ impl Registry {
     /// replayed from its file.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn opens(&self, name: &str) -> (usize, usize) {
-        let db = self.known(name).expect("registered test database");
+        let db = self
+            .discovery
+            .known(name)
+            .expect("registered test database");
         (
             db.reader_opens.load(Ordering::Relaxed),
             db.writer_opens.load(Ordering::Relaxed),
@@ -396,7 +361,7 @@ impl Registry {
     /// it with the stamp taken when its grants were read: equal means no
     /// account changed since.
     pub fn accounts_stamp(&self) -> Option<Result<Stamp, Failure>> {
-        self.known("system").map(|db| stamp(&db.path))
+        self.discovery.known("system").map(|db| stamp(&db.path))
     }
     /// Takes a slot for an explicit transaction that starts writing, for
     /// `account` (the authenticated `user@host`). Refused, with a code
@@ -515,23 +480,8 @@ impl Registry {
     }
 
     pub fn open(directory: &Path, default: Option<String>, system: SystemDb) -> io::Result<Self> {
-        let mut registry = Self {
-            directory: directory.to_owned(),
-            system,
-            databases: RwLock::default(),
-            discovery: Mutex::default(),
-            #[cfg(test)]
-            listings: AtomicUsize::new(0),
-            default: None,
-            write_transactions: Arc::default(),
-            acknowledge_recovery: false,
-        };
-        // Startup doesn't consume the first client-triggered rescan.
-        registry.scan(
-            &mut registry.discovery.lock().unwrap_or_else(|e| e.into_inner()),
-            true,
-        )?;
-        let names = registry.snapshot();
+        let discovery = Discovery::open(directory, system)?;
+        let names = discovery.registered();
         if default.as_ref().is_some_and(|d| !names.contains_key(d)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -539,227 +489,24 @@ impl Registry {
             ));
         }
         let mut users = names.keys().filter(|name| name.as_str() != "system");
-        registry.default = default.or_else(|| {
+        let default = default.or_else(|| {
             let first = users.next()?;
             users.next().is_none().then(|| first.clone())
         });
-        Ok(registry)
+        Ok(Self {
+            discovery,
+            default,
+            write_transactions: Arc::default(),
+            acknowledge_recovery: false,
+        })
     }
 
-    fn snapshot(&self) -> Arc<DatabaseMap> {
-        Arc::clone(&self.databases.read().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    fn known(&self, name: &str) -> Option<Arc<Database>> {
-        self.databases
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .cloned()
-    }
-
-    /// Only the scanner takes the discovery mutex. Directory I/O and building
-    /// the updated map both happen outside the lock used by ordinary lookups.
-    ///
-    /// `startup`: the worlds found are the ones the server starts with,
-    /// trusted to be whole files. Any found later are unverified at first
-    /// (see [`Database::verified`]).
-    fn scan(&self, discovery: &mut Discovery, startup: bool) -> io::Result<()> {
-        #[cfg(test)]
-        self.listings.fetch_add(1, Ordering::Relaxed);
-        self.register(discovery, std::fs::read_dir(&self.directory)?, startup)
-    }
-
-    /// Registers the worlds among one listing's `entries`.
-    ///
-    /// An entry that can't be read (the listing fails at it, or its file
-    /// type can't be told) is left out of this pass and looked at again by
-    /// the next one; the worlds listed before and after it are registered
-    /// all the same. One log line per pass says how many were left out.
-    /// The `startup` listing is the exception: it fails with the first such
-    /// error instead, as it always has.
-    fn register<E: Listed>(
-        &self,
-        discovery: &mut Discovery,
-        entries: impl Iterator<Item = io::Result<E>>,
-        startup: bool,
-    ) -> io::Result<()> {
-        let mut names = self.snapshot();
-        let mut added = 0;
-        let mut unreadable = 0;
-        let mut first_error = None;
-        let mut failed = |error: io::Error| {
-            unreadable += 1;
-            first_error.get_or_insert(error);
-        };
-        let mut broken = 0;
-        // The skipped names this listing still holds.
-        let mut present = HashSet::new();
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    failed(error);
-                    // A listing that keeps failing has nothing more to give.
-                    broken += 1;
-                    if broken == MAX_BROKEN_ENTRIES {
-                        break;
-                    }
-                    continue;
-                }
-            };
-            let file = entry.file_name();
-            let name = file.to_str().and_then(|file| file.strip_suffix(".kala"));
-            if self.system == SystemDb::Skip && name == Some("system") {
-                // Skip by name, even before reading the file type.
-                present.insert(file.clone());
-                if discovery.skipped.insert(file) {
-                    logln!(
-                        "kala serve: skipping system.kala: the system database is never served without account authentication"
-                    );
-                }
-                continue;
-            }
-            if let Some(name) = name.filter(|n| kala_system::valid_database_name(n)) {
-                if names.contains_key(name) {
-                    continue;
-                }
-                let is_file = match entry.is_file() {
-                    Ok(is_file) => is_file,
-                    Err(error) => {
-                        failed(error);
-                        continue;
-                    }
-                };
-                if is_file {
-                    Arc::make_mut(&mut names).insert(
-                        name.to_owned(),
-                        Arc::new(Database {
-                            path: entry.path(),
-                            cached: Mutex::new(None),
-                            loading: Mutex::new(()),
-                            writer: Mutex::new(None),
-                            reader_opens: AtomicUsize::new(0),
-                            writer_opens: AtomicUsize::new(0),
-                            verified: AtomicBool::new(startup),
-                            incomplete: Mutex::new(None),
-                        }),
-                    );
-                    added += 1;
-                    continue;
-                }
-            }
-            if discovery.skipped.insert(file.clone()) {
-                logln!(
-                    "event=bolt_database_skipped name={:?}",
-                    escape(&file.to_string_lossy())
-                );
-            }
-            present.insert(file);
-        }
-        if first_error.is_none() {
-            // A complete listing: forget the names that are gone, so the
-            // set is never larger than the directory. (One that comes back
-            // is logged again.) An incomplete listing can't tell which
-            // names are gone, and forgets none.
-            discovery.skipped = present;
-        }
-        if added > 0 {
-            // Destroying the old map can free every key. Release the write
-            // guard first so known-name lookups don't wait for that work.
-            std::mem::swap(
-                &mut *self.databases.write().unwrap_or_else(|e| e.into_inner()),
-                &mut names,
-            );
-            logln!("event=bolt_databases_discovered count={added}");
-        }
-        if let Some(error) = first_error {
-            if startup {
-                // The server never starts on a list it knows is incomplete:
-                // a world left out would be found later as one "added while
-                // the server ran", and an implicit default could be chosen
-                // from the worlds that happened to be readable.
-                return Err(error);
-            }
-            logln!(
-                "event=bolt_discovery_entries_unreadable count={unreadable} first={:?}",
-                escape(&error.to_string())
-            );
-        }
-        Ok(())
-    }
-
-    /// Lists the directory again, unless that is not due: it was listed
-    /// within the last [`WINDOW`] (then this returns how long is left of
-    /// it), or a listing started at or after `since` (then that listing
-    /// already answers the caller, and this returns `None` at once).
-    ///
-    /// A listing that fails (the directory can't be read just now) is
-    /// logged and changes nothing: the worlds already registered are in
-    /// memory and keep being served, and callers answer from them.
-    fn rescan(&self, since: Option<Instant>) -> Option<Duration> {
-        let mut discovery = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((started, finished)) = discovery.last {
-            if since.is_some_and(|since| started >= since) {
-                return None;
-            }
-            let left = WINDOW.saturating_sub(finished.elapsed());
-            if !left.is_zero() {
-                return Some(left);
-            }
-        }
-        let started = Instant::now();
-        if let Err(error) = self.scan(&mut discovery, false) {
-            logln!(
-                "event=bolt_discovery_failed detail={:?}",
-                escape(&error.to_string())
-            );
-        }
-        // A directory I/O error consumes the same budget as a successful scan.
-        discovery.last = Some((started, Instant::now()));
-        None
-    }
-
-    /// A lookup of a name that isn't registered needs a listing made after
-    /// the request arrived: the world may have been created a moment ago,
-    /// and "not found" from an older listing would be a fatal error for a
-    /// database that exists. Inside the window it therefore waits for the
-    /// window to end (at most [`WINDOW`], holding no lock) and then lists,
-    /// or finds that another session did: any number of concurrent misses
-    /// share that one listing, so the directory is still listed at most
-    /// once per window.
     fn database(&self, name: &str) -> Result<Arc<Database>, Failure> {
-        if let Some(db) = self.known(name) {
-            return Ok(db);
-        }
-        // No listing can register these, so none is waited for.
-        if !kala_system::valid_database_name(name)
-            || (self.system == SystemDb::Skip && name == "system")
-        {
-            return Err(Failure::new(
-                DATABASE,
-                format!("database {name:?} was not found"),
-            ));
-        }
-        let arrived = Instant::now();
-        // After one wait the window has passed, so the second look lists
-        // (or another session has); the bound is for a clock that says
-        // otherwise.
-        for _ in 0..3 {
-            let wait = self.rescan(Some(arrived));
-            if let Some(db) = self.known(name) {
-                return Ok(db);
-            }
-            match wait {
-                Some(left) => std::thread::sleep(left),
-                None => break,
-            }
-        }
-        Err(Failure::new(
-            DATABASE,
-            format!("database {name:?} was not found"),
-        ))
+        self.discovery
+            .lookup(name)
+            .ok_or_else(|| Failure::new(DATABASE, format!("database {name:?} was not found")))
     }
+
     /// Resolve the name before loading a world, so authorization precedes I/O.
     pub fn name<'a>(&'a self, requested: Option<&'a str>) -> Result<&'a str, Failure> {
         requested
@@ -767,19 +514,19 @@ impl Registry {
             .ok_or_else(|| Failure::new(DATABASE, "no default database; specify a database name"))
     }
     pub(crate) fn serves_system(&self) -> bool {
-        matches!(self.system, SystemDb::Serve)
+        self.discovery.serves_system()
     }
 
     pub(crate) fn checkpoint_paths(&self) -> Vec<PathBuf> {
-        self.snapshot().values().map(|db| db.path.clone()).collect()
+        self.discovery
+            .registered()
+            .values()
+            .map(|db| db.path.clone())
+            .collect()
     }
 
-    /// Registry names only: does not open any world. Inside the listing
-    /// window, or if the directory can't be listed, these are the worlds
-    /// registered so far; it never waits.
     pub fn names(&self) -> DatabaseNames {
-        self.rescan(None);
-        DatabaseNames(self.snapshot())
+        self.discovery.names()
     }
     pub fn default_name(&self) -> Option<&str> {
         self.default.as_deref()
@@ -892,6 +639,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
 
     fn registry() -> (tempfile::TempDir, Registry) {
         let dir = tempfile::tempdir().unwrap();
@@ -899,173 +647,6 @@ mod tests {
         drop(kala_fixture::load_fixture_to(fixture, &dir.path().join("varrow.kala")).unwrap());
         let registry = Registry::open(dir.path(), None, SystemDb::Skip).unwrap();
         (dir, registry)
-    }
-
-    #[test]
-    fn discovery_shares_a_listing_window_between_misses_and_database_lists() {
-        let (dir, registry) = registry();
-        let listings = || registry.listings.load(Ordering::Relaxed);
-        assert_eq!(listings(), 1);
-        registry.require("varrow").unwrap();
-        assert_eq!(listings(), 1);
-
-        registry.require("missing").unwrap_err();
-        assert_eq!(listings(), 2);
-        let listed = Instant::now();
-
-        // Inside the window SHOW DATABASES answers from the registered
-        // worlds: no listing and no waiting.
-        std::fs::copy(dir.path().join("varrow.kala"), dir.path().join("new.kala")).unwrap();
-        for _ in 0..64 {
-            assert_eq!(registry.names().iter().collect::<Vec<_>>(), ["varrow"]);
-        }
-        assert_eq!(listings(), 2);
-        assert!(listed.elapsed() < WINDOW, "the window passed: rerun");
-
-        // Lookups of unknown names wait for the window to end instead of
-        // answering from a listing older than the request, and all of them
-        // share the one listing that follows.
-        std::thread::scope(|scope| {
-            for i in 0..64 {
-                let registry = &registry;
-                scope.spawn(move || {
-                    assert_eq!(
-                        registry.require(&format!("missing_{i}")).unwrap_err().code,
-                        DATABASE
-                    );
-                });
-            }
-            scope.spawn(|| registry.require("new").unwrap());
-        });
-        assert!(listed.elapsed() >= WINDOW);
-        assert_eq!(listings(), 3);
-    }
-
-    #[test]
-    fn a_world_created_right_after_a_listing_is_found_by_a_single_lookup() {
-        let (dir, registry) = registry();
-        // Another session (a tool polling SHOW DATABASES) has just listed.
-        registry.require("missing").unwrap_err();
-        registry.names();
-        let listings = registry.listings.load(Ordering::Relaxed);
-        std::fs::copy(dir.path().join("varrow.kala"), dir.path().join("new.kala")).unwrap();
-        let asked = Instant::now();
-        registry.require("new").unwrap();
-        assert!(asked.elapsed() <= WINDOW + Duration::from_millis(500));
-        assert_eq!(registry.listings.load(Ordering::Relaxed), listings + 1);
-    }
-
-    /// A listed entry for [`Registry::register`]: `kind` is what reading
-    /// its file type gives.
-    struct Entry(PathBuf, io::Result<bool>);
-
-    impl Listed for Entry {
-        fn file_name(&self) -> OsString {
-            self.0.file_name().unwrap().to_owned()
-        }
-        fn path(&self) -> PathBuf {
-            self.0.clone()
-        }
-        fn is_file(&self) -> io::Result<bool> {
-            match &self.1 {
-                Ok(is_file) => Ok(*is_file),
-                Err(error) => Err(io::Error::from(error.kind())),
-            }
-        }
-    }
-
-    #[test]
-    fn a_listing_registers_every_world_around_entries_that_cannot_be_read() {
-        let (dir, registry) = registry();
-        let world = |name: &str| {
-            let path = dir.path().join(format!("{name}.kala"));
-            std::fs::copy(dir.path().join("varrow.kala"), &path).unwrap();
-            path
-        };
-        let failed = || io::Error::from(io::ErrorKind::PermissionDenied);
-        let entries = vec![
-            Ok(Entry(world("before"), Ok(true))),
-            Err(failed()),
-            Ok(Entry(world("unreadable"), Err(failed()))),
-            Ok(Entry(world("after"), Ok(true))),
-        ];
-        let mut discovery = Discovery::default();
-        registry
-            .register(&mut discovery, entries.into_iter(), false)
-            .unwrap();
-        let names = DatabaseNames(registry.snapshot());
-        assert_eq!(
-            names.iter().collect::<Vec<_>>(),
-            ["after", "before", "varrow"]
-        );
-        // The entry whose type could not be read was not judged: it is
-        // neither registered nor remembered as "not a world", so the next
-        // listing looks at it again.
-        assert!(discovery.skipped.is_empty());
-    }
-
-    #[test]
-    fn a_startup_listing_fails_on_an_entry_it_cannot_read() {
-        let (dir, registry) = registry();
-        let failed = || io::Error::from(io::ErrorKind::PermissionDenied);
-        let unreadable = || {
-            let entry = Entry(dir.path().join("other.kala"), Err(failed()));
-            [Ok(entry)].into_iter()
-        };
-        // A server must not start with a world missing from its list: the
-        // world would be found later as one "added while the server ran",
-        // and an implicit default could be chosen from an incomplete list.
-        let mut discovery = Discovery::default();
-        let error = registry
-            .register(&mut discovery, unreadable(), true)
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        let broken = [Err::<Entry, _>(failed())].into_iter();
-        registry.register(&mut discovery, broken, true).unwrap_err();
-        // A listing made for a client still tolerates it.
-        registry
-            .register(&mut discovery, unreadable(), false)
-            .unwrap();
-    }
-
-    #[test]
-    fn a_name_no_world_file_can_have_is_not_found_without_waiting_or_listing() {
-        let (_dir, registry) = registry();
-        // Opens the window: a miss inside it would wait for it to end.
-        registry.require("missing").unwrap_err();
-        let listings = registry.listings.load(Ordering::Relaxed);
-        let asked = Instant::now();
-        for name in ["Not A Name", "", "a.b", "system"] {
-            assert_eq!(registry.require(name).unwrap_err().code, DATABASE);
-        }
-        assert!(asked.elapsed() < WINDOW / 2, "{:?}", asked.elapsed());
-        assert_eq!(registry.listings.load(Ordering::Relaxed), listings);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_directory_that_cannot_be_listed_is_answered_from_the_known_worlds() {
-        use std::os::unix::fs::PermissionsExt;
-        let (dir, registry) = registry();
-        let mode = |mode| {
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
-        };
-        mode(0o000);
-        let listable = std::fs::read_dir(dir.path()).is_ok();
-        let names: Vec<_> = registry.names().iter().map(str::to_owned).collect();
-        registry.discovery.lock().unwrap().last = None;
-        let missing = registry.require("missing").map_err(|failure| failure.code);
-        mode(0o700);
-        if listable {
-            // Running as root: nothing can be made unreadable this way.
-            return;
-        }
-        assert_eq!(names, ["varrow"]);
-        assert_eq!(missing, Err(DATABASE));
-        // The next listing works again.
-        std::fs::copy(dir.path().join("varrow.kala"), dir.path().join("new.kala")).unwrap();
-        registry.discovery.lock().unwrap().last = None;
-        registry.require("new").unwrap();
     }
 
     /// The directory's file names and the bytes of `world`: what a refused
@@ -1187,44 +768,6 @@ mod tests {
     }
 
     #[test]
-    fn skipped_names_are_remembered_only_while_they_stay_in_the_directory() {
-        let (dir, registry) = registry();
-        let scan = || {
-            let mut discovery = registry.discovery.lock().unwrap();
-            registry.scan(&mut discovery, false).unwrap();
-            let mut skipped: Vec<_> = discovery.skipped.iter().cloned().collect();
-            skipped.sort();
-            skipped
-        };
-        std::fs::write(dir.path().join("stays.txt"), []).unwrap();
-        for i in 0..100 {
-            // A tool's temporary files come and go under ever new names.
-            let temporary = dir.path().join(format!("upload-{i}.tmp"));
-            std::fs::write(&temporary, []).unwrap();
-            assert_eq!(
-                scan(),
-                [
-                    OsString::from("stays.txt"),
-                    temporary.file_name().unwrap().into()
-                ]
-            );
-            std::fs::remove_file(temporary).unwrap();
-        }
-        assert_eq!(scan(), ["stays.txt"]);
-        // A listing that left entries out says nothing about what is gone.
-        let mut discovery = registry.discovery.lock().unwrap();
-        let failed: io::Result<Entry> = Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        registry
-            .register(&mut discovery, [failed].into_iter(), false)
-            .unwrap();
-        assert!(
-            discovery
-                .skipped
-                .contains(std::ffi::OsStr::new("stays.txt"))
-        );
-    }
-
-    #[test]
     fn discovery_never_registers_the_reserved_name_without_accounts() {
         let (dir, registry) = registry();
         std::fs::write(dir.path().join("system.kala"), []).unwrap();
@@ -1248,7 +791,14 @@ mod tests {
                 .join()
         });
         assert!(panicked.is_err());
-        assert!(registry.known("varrow").unwrap().writer.is_poisoned());
+        assert!(
+            registry
+                .discovery
+                .known("varrow")
+                .unwrap()
+                .writer
+                .is_poisoned()
+        );
         // The handle the panic interrupted is discarded, not trusted; the
         // next write rebuilds one from the log and the database stays
         // writable without a restart.
@@ -1267,7 +817,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(registry.opens("varrow").1, 2);
-        assert!(!registry.known("varrow").unwrap().writer.is_poisoned());
+        assert!(
+            !registry
+                .discovery
+                .known("varrow")
+                .unwrap()
+                .writer
+                .is_poisoned()
+        );
         registry.write("varrow", busy, tx.0, |_| Ok(())).unwrap();
         assert_eq!(registry.opens("varrow").1, 2);
     }
@@ -1277,7 +834,7 @@ mod tests {
         let (_dir, registry) = registry();
         registry.get(Some("varrow")).unwrap();
         assert_eq!(registry.opens("varrow").0, 1);
-        let db = &registry.known("varrow").unwrap();
+        let db = &registry.discovery.known("varrow").unwrap();
         // A session thread panics while it holds each of the reader's
         // mutexes (a reload, and the snapshot slot).
         for poison_cached in [false, true] {
@@ -1349,7 +906,7 @@ mod tests {
         assert!(registry.cached_at_least("varrow", 0).unwrap().is_none());
         assert_eq!(held.latest_tx().0, loaded);
         drop(held);
-        let original = std::fs::read(&registry.known("varrow").unwrap().path).unwrap();
+        let original = std::fs::read(&registry.discovery.known("varrow").unwrap().path).unwrap();
         // Behind the file and unused: the log's tail is applied to it.
         let second = commit("Two");
         assert!(second > first);
@@ -1362,7 +919,11 @@ mod tests {
         // A log that is no longer the one the snapshot applied drops it:
         // the write path loads nothing, the next reader replays.
         drop((read, caught_up));
-        std::fs::write(&registry.known("varrow").unwrap().path, &original[..]).unwrap();
+        std::fs::write(
+            &registry.discovery.known("varrow").unwrap().path,
+            &original[..],
+        )
+        .unwrap();
         assert!(registry.cached_at_least("varrow", 0).unwrap().is_none());
         assert_eq!(registry.opens("varrow").0, 1);
         let (_, reloaded) = registry.get(Some("varrow")).unwrap();
@@ -1396,7 +957,8 @@ mod tests {
             })
             .unwrap();
         assert!(committed > loaded);
-        let writer = std::fs::File::open(&registry.known("varrow").unwrap().path).unwrap();
+        let writer =
+            std::fs::File::open(&registry.discovery.known("varrow").unwrap().path).unwrap();
         writer.lock().unwrap();
         assert!(registry.cached_at_least("varrow", 0).unwrap().is_none());
         writer.unlock().unwrap();
