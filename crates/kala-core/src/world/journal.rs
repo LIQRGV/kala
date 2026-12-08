@@ -35,6 +35,7 @@ impl Chain {
 pub(super) struct Journal {
     /// The last committed transaction (0 = none yet).
     latest_tx: TxId,
+    pub(super) checkpoint_base: Option<checkpoint::Anchor>,
     pub(super) transaction_context: Option<(TxId, Tick)>,
     /// The correction state of every revision chain a correction touched,
     /// by base entry. Derived from the log; maintained on commit and replay.
@@ -72,6 +73,7 @@ impl Journal {
     pub(super) fn in_memory() -> Journal {
         Journal {
             latest_tx: TxId(0),
+            checkpoint_base: None,
             transaction_context: None,
             chains: HashMap::new(),
             entries: Vec::new(),
@@ -247,6 +249,7 @@ impl Journal {
     /// own log file, reader and counters: the committed state rolled back
     /// to a replay of a prefix of its entries.
     pub(super) fn restore_committed(&mut self, rebuilt: Journal) {
+        self.checkpoint_base = rebuilt.checkpoint_base;
         self.latest_tx = rebuilt.latest_tx;
         self.chains = rebuilt.chains;
         self.entries = rebuilt.entries;

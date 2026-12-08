@@ -65,6 +65,8 @@ pub struct ServerConfig {
     pub acknowledge_recovery: bool,
     /// Journal growth that schedules a persisted index checkpoint, in bytes.
     pub checkpoint_log_size: u64,
+    /// Maximum cumulative delta as a percentage of its full checkpoint.
+    pub checkpoint_delta_percent: u8,
     /// Maximum interval between checkpoints when the journal grows.
     pub checkpoint_interval: Duration,
     /// Flush dirty world indexes after client sessions close.
@@ -126,6 +128,7 @@ impl Default for ServerConfig {
             read_only: false,
             acknowledge_recovery: false,
             checkpoint_log_size: 64 << 20,
+            checkpoint_delta_percent: 25,
             checkpoint_interval: Duration::from_secs(15 * 60),
             checkpoint_on_shutdown: true,
             max_write_transactions: 8,
@@ -299,6 +302,7 @@ impl Server {
             .checked_add(config.busy_timeout)
             .is_none()
             || config.checkpoint_log_size == 0
+            || !(1..=100).contains(&config.checkpoint_delta_percent)
             || config.checkpoint_interval.is_zero()
             || config.max_connections == 0
             || config.max_message_bytes == 0

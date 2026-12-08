@@ -10,11 +10,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
-struct Database {
-    path: PathBuf,
+pub(crate) struct Database {
+    pub(crate) path: PathBuf,
+    pub(crate) checkpoint_due: AtomicU64,
     cached: Mutex<Option<(Stamp, Arc<World>)>>,
     /// Held while a snapshot is reloaded, so concurrent RUNs that need the
     /// new snapshot share one replay instead of each replaying the world
@@ -43,6 +44,7 @@ impl Database {
     fn new(path: PathBuf, verified: bool) -> Self {
         Self {
             path,
+            checkpoint_due: AtomicU64::new(0),
             cached: Mutex::new(None),
             loading: Mutex::new(()),
             writer: Mutex::new(None),
@@ -126,6 +128,7 @@ pub(crate) enum SystemDb {
 }
 pub(crate) struct Registry {
     discovery: Discovery,
+    pub(crate) checkpoints: Mutex<Option<crate::checkpoints::Signals>>,
     default: Option<String>,
     write_transactions: Arc<Mutex<WriteSlots>>,
     /// `kala serve --acknowledge-recovery`: see [`Registry::recover`].
@@ -286,7 +289,12 @@ impl Registry {
                 Duration::from_millis(5).min(until.saturating_duration_since(Instant::now())),
             );
         };
-        let result = f(cached.as_mut().ok_or_else(Failure::invalid)?);
+        let world = cached.as_mut().ok_or_else(Failure::invalid)?;
+        let before = world.latest_tx();
+        let result = f(world);
+        if world.latest_tx() != before {
+            self.signal_checkpoint(&db, world);
+        }
         if result.as_ref().is_err_and(|failure| failure.handle_lost) {
             *cached = None;
         }
@@ -495,6 +503,7 @@ impl Registry {
         });
         Ok(Self {
             discovery,
+            checkpoints: Mutex::default(),
             default,
             write_transactions: Arc::default(),
             acknowledge_recovery: false,
@@ -517,12 +526,32 @@ impl Registry {
         self.discovery.serves_system()
     }
 
-    pub(crate) fn checkpoint_paths(&self) -> Vec<PathBuf> {
-        self.discovery
-            .registered()
-            .values()
-            .map(|db| db.path.clone())
-            .collect()
+    pub(crate) fn checkpoint_databases(&self) -> Vec<Arc<Database>> {
+        self.discovery.registered().values().cloned().collect()
+    }
+
+    pub(crate) fn committed(&self, name: &str, world: &World) {
+        if let Some(db) = self.discovery.known(name) {
+            self.signal_checkpoint(&db, world);
+        }
+    }
+
+    fn signal_checkpoint(&self, db: &Arc<Database>, world: &World) {
+        let Some(tip) = world.chain_tip() else { return };
+        let due = db.checkpoint_due.load(Ordering::Relaxed);
+        if tip.end >= due
+            && db
+                .checkpoint_due
+                .compare_exchange(due, u64::MAX, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            && let Some(signals) = self
+                .checkpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+        {
+            signals.check(db);
+        }
     }
 
     pub fn names(&self) -> DatabaseNames {

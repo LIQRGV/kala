@@ -2,7 +2,7 @@
 
 A cumulative delta paid off when publishing checkpoints of a large world with a small set of edits. The 2,000-commit delta took 50 ms to publish and wrote 0.61 MB. A replacement full checkpoint took 163 ms and wrote 61.67 MB. Opening either took about 143 ms. For just 20 commits, retaining the original base and replaying those commits gave the lowest median open time and required no publication.
 
-Keep this as a candidate for frequent checkpoint publication. The production format still uses independent full generations. Introducing dependent generations would require a crash-safe base rotation policy and handling competing publishers. The experiment covers a single publisher with a fixed base.
+This initial experiment covered a single publisher with a fixed base. The follow-up adds rotation, publication races and the per-world scheduler. [Production comparison](worker.md)
 
 ## Baseline
 
@@ -52,12 +52,12 @@ The checkpoint test publishes two successive deltas and compares reconstruction 
 
 ## Reproduction
 
-The research patch includes the benchmark driver, the experimental reader and writer, and the checkpoint test. From the Kala repository root, use an isolated checkout at the measured revision.
+The research patch includes the benchmark driver, the experimental reader and writer, and the checkpoint test. From the Kala repository root, use the public base revision. The patch uses its checkpoint source context.
 
 ```sh
 patch_file="$PWD/research/checkpoint-delta/experiment.patch"
 checkout="$(mktemp -d)"
-git worktree add --detach "$checkout" 90dfb7a
+git worktree add --detach "$checkout" 64b85e8
 git -C "$checkout" apply "$patch_file"
 cd "$checkout"
 cargo test --release --locked -p kala-core --test checkpoint

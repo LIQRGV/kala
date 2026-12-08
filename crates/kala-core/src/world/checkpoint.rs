@@ -1,6 +1,7 @@
 //! Disposable snapshots of indexes, catalog, correction chains and kept entries.
 //! Opening a checkpoint hashes the covered journal bytes. Only transactions
 //! following a verified prefix need journal decoding and semantic replay.
+mod delta;
 use super::*;
 use borsh::{BorshDeserialize, BorshSerialize};
 use ring::digest::{Context, SHA256};
@@ -9,6 +10,16 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
 const MAGIC: [u8; 8] = *b"KALACK04";
 type Snapshot = (Catalog, Indexes, HashMap<EntryId, Chain>, Vec<EntryInfo>);
+
+/// Identity of the immutable tables underneath this handle's overlays.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Anchor {
+    tx: TxId,
+    end: u64,
+    entry_count: u64,
+    payload_digest: [u8; 32],
+    bytes: u64,
+}
 
 #[derive(BorshSerialize, BorshDeserialize, PartialEq, Eq)]
 struct Format {
@@ -104,7 +115,11 @@ fn open_cache(path: &Path) -> io::Result<File> {
 fn header(path: &Path, log: &File) -> Option<(Header, File)> {
     let mut f = open_cache(path).ok()?;
     let h = Header::deserialize_reader(&mut f).ok()?;
-    if h.format != Format::current()
+    let mut expected = Format::current();
+    if h.format.magic == delta::MAGIC {
+        expected.magic = delta::MAGIC;
+    }
+    if h.format != expected
         || h.identity != identity(log).ok()?
         || h.end > log.metadata().ok()?.len()
     {
@@ -177,12 +192,23 @@ impl<W: Write> Write for HashWriter<W> {
     }
 }
 
-fn verified_payload(
+fn verified_payload(cache: File, h: &Header, log: &File) -> io::Result<BufReader<io::Take<File>>> {
+    verified_payload_from(cache, h, log, 0)
+}
+
+fn verified_payload_from(
     mut cache: File,
     h: &Header,
     log: &File,
+    start: u64,
 ) -> io::Result<BufReader<io::Take<File>>> {
-    if hash_range(log, 0, h.end, Context::new(&SHA256))? != h.journal_digest {
+    if hash_range(
+        log,
+        start,
+        h.end.checked_sub(start).ok_or(io::ErrorKind::InvalidData)?,
+        Context::new(&SHA256),
+    )? != h.journal_digest
+    {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let offset = cache.stream_position()?;
@@ -198,11 +224,144 @@ fn verified_payload(
     Ok(BufReader::new(cache.take(len)))
 }
 
+/// Choose under the publication lock using the headers visible at that moment.
+/// A newer published tip makes the staged file redundant.
+fn publication_slot(
+    heads: &[Option<Header>; 2],
+    end: u64,
+    anchor: Option<Anchor>,
+) -> Result<Option<usize>, Error> {
+    if heads
+        .iter()
+        .flatten()
+        .map(|h| h.end)
+        .max()
+        .is_some_and(|published| published > end)
+    {
+        return Ok(None);
+    }
+    let slot = if let Some(a) = anchor {
+        // A competing publisher may have rotated away or repaired the
+        // base after our handle opened. Never install an orphan delta.
+        let Some(base) = heads.iter().position(|h| {
+            h.as_ref()
+                .is_some_and(|h| h.format.magic == MAGIC && h.payload_digest == a.payload_digest)
+        }) else {
+            return Err(Error::LogDiverged);
+        };
+        if heads[1 - base]
+            .as_ref()
+            .is_some_and(|h| h.format.magic == MAGIC && h.end >= end)
+        {
+            return Ok(None);
+        }
+        if heads[1 - base]
+            .as_ref()
+            .is_some_and(|h| h.format.magic == MAGIC && h.end > a.end)
+        {
+            return Err(Error::LogDiverged);
+        }
+        1 - base
+    } else {
+        // Replace a dependent delta first. Until the rename its base
+        // survives, and afterwards either full generation can open.
+        heads
+            .iter()
+            .position(|h| h.as_ref().is_some_and(|h| h.format.magic == delta::MAGIC))
+            .or_else(|| {
+                heads
+                    .iter()
+                    .position(|h| h.as_ref().is_some_and(|h| h.end == end))
+            })
+            .unwrap_or_else(|| {
+                usize::from(heads[1].as_ref().map(|h| h.end) < heads[0].as_ref().map(|h| h.end))
+            })
+    };
+    Ok(Some(slot))
+}
+
+struct Capped<'a, W> {
+    inner: &'a mut W,
+    left: u64,
+}
+impl<W: Write> Write for Capped<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.left {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let n = self.inner.write(bytes)?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn encode(
+    temp: &mut tempfile::NamedTempFile,
+    h: &Header,
+    payload: impl FnOnce(&mut BufWriter<HashWriter<&mut File>>) -> io::Result<()>,
+) -> io::Result<[u8; 32]> {
+    h.serialize(temp)?;
+    let mut sink = BufWriter::new(HashWriter {
+        file: temp.as_file_mut(),
+        context: payload_context(h)?,
+    });
+    payload(&mut sink)?;
+    sink.flush()?;
+    Ok(checksum(
+        sink.into_inner().map_err(|e| e.into_error())?.context,
+    ))
+}
+
 impl World {
+    fn write_snapshot(&self, w: &mut impl Write) -> io::Result<()> {
+        borsh::to_writer(
+            w,
+            &(
+                &self.catalog,
+                &self.indexes,
+                &self.journal.chains,
+                self.journal.entries(),
+            ),
+        )
+    }
+
+    fn snapshot_digest(&self, h: &Header) -> io::Result<[u8; 32]> {
+        let mut sink = HashWriter {
+            file: io::sink(),
+            context: payload_context(h)?,
+        };
+        let mut buf = BufWriter::new(&mut sink);
+        self.write_snapshot(&mut buf)?;
+        buf.flush()?;
+        drop(buf);
+        Ok(checksum(sink.context))
+    }
+
     /// Persist the derived state of this handle at its committed prefix. The
     /// journal is never changed. The temporary file and directory are synced;
     /// the older of two generations is replaced only after writing succeeds.
     pub fn checkpoint(&self) -> Result<u64, Error> {
+        self.save_checkpoint(None)
+    }
+
+    /// Publish a cumulative delta if this handle has a verified full base and
+    /// the encoded delta fits the given percentage of its file size (1–100).
+    /// Otherwise publish a full generation. Returns the covered journal end.
+    pub fn checkpoint_incremental(&self, max_delta_percent: u8) -> Result<u64, Error> {
+        if !(1..=100).contains(&max_delta_percent) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "checkpoint delta percentage must be 1 to 100",
+            )
+            .into());
+        }
+        self.save_checkpoint(Some(max_delta_percent))
+    }
+
+    fn save_checkpoint(&self, percent: Option<u8>) -> Result<u64, Error> {
         let path = self
             .journal
             .log
@@ -231,6 +390,17 @@ impl World {
         // The tip is durable. Scanning the known prefix and building the
         // sidecar can run concurrently with new commits beyond that tip.
         drop(_lock);
+        let mut anchor = self
+            .journal
+            .checkpoint_base
+            .zip(percent)
+            .filter(|(a, _)| a.end < tip.end && a.tx < tip.tx);
+        let (full_digest, suffix_digest) = log::checkpoint_digests(
+            log.file(),
+            tip,
+            self.journal.entries(),
+            anchor.map(|(a, _)| a.end),
+        )?;
         let mut h = Header {
             format: Format::current(),
             identity: identity(log.file())?,
@@ -239,7 +409,7 @@ impl World {
             end: tip.end,
             offset: tip.offset,
             chain: tip.checksum,
-            journal_digest: log::checkpoint_digest(log.file(), tip, self.journal.entries())?,
+            journal_digest: full_digest,
             payload_digest: [0; 32],
         };
         let dir = path
@@ -247,25 +417,31 @@ impl World {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        h.serialize(&mut temp)?;
-        let mut sink = HashWriter {
-            file: temp.as_file_mut(),
-            context: payload_context(&h)?,
-        };
-        {
-            let mut buf = BufWriter::new(&mut sink);
-            borsh::to_writer(
-                &mut buf,
-                &(
-                    &self.catalog,
-                    &self.indexes,
-                    &self.journal.chains,
-                    self.journal.entries(),
-                ),
-            )?;
-            buf.flush()?;
+        if let Some(((a, percent), suffix)) = anchor.zip(suffix_digest) {
+            h.format.magic = delta::MAGIC;
+            h.journal_digest = suffix;
+            let limit = (u128::from(a.bytes) * u128::from(percent) / 100) as u64;
+            match encode(&mut temp, &h, |w| {
+                let mut capped = Capped {
+                    inner: w,
+                    left: limit.saturating_sub(borsh::object_length(&h)? as u64),
+                };
+                delta::write(self, &a, &mut capped)
+            }) {
+                Ok(digest) => h.payload_digest = digest,
+                Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
+                    temp.as_file_mut().set_len(0)?;
+                    temp.seek(SeekFrom::Start(0))?;
+                    h.format.magic = MAGIC;
+                    h.journal_digest = full_digest;
+                    anchor = None;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        h.payload_digest = checksum(sink.context);
+        if anchor.is_none() {
+            h.payload_digest = encode(&mut temp, &h, |w| self.write_snapshot(w))?;
+        }
         temp.seek(SeekFrom::Start(0))?;
         h.serialize(&mut temp)?;
         temp.as_file().sync_all()?;
@@ -279,20 +455,13 @@ impl World {
                 return Err(Error::LogDiverged);
             }
             let paths = cache_paths(path);
-            // Repair or replace the same generation in place, retaining a
-            // distinct older fallback across repeated manual checkpoints.
-            let slot = paths
-                .iter()
-                .find(|p| header(p, log.file()).is_some_and(|(old, _)| old.end == tip.end))
-                .or_else(|| {
-                    paths
-                        .iter()
-                        .min_by_key(|p| header(p, log.file()).map(|(h, _)| h.end))
-                })
-                .expect("two slots");
-            if header(slot, log.file()).is_some_and(|(older, _)| older.end > tip.end) {
+            let heads = paths
+                .each_ref()
+                .map(|p| header(p, log.file()).map(|(h, _)| h));
+            let Some(slot) = publication_slot(&heads, tip.end, anchor.map(|(a, _)| a))? else {
                 return Ok(tip.end);
-            }
+            };
+            let slot = &paths[slot];
             temp.persist(slot).map_err(|e| e.error)?;
             #[cfg(feature = "test-hooks")]
             log::fire_hook(log::LogHook::CheckpointPublished);
@@ -307,10 +476,25 @@ impl World {
     /// is cheap to read; open verifies the contents before using them.
     pub fn checkpoint_offset(path: &Path) -> Option<u64> {
         let file = log::LogFile::open(path).ok()?;
-        cache_paths(path)
-            .iter()
-            .filter_map(|p| header(p, file.file()).map(|(h, _)| h.end))
-            .max()
+        let mut full = None;
+        let mut delta = None;
+        for slot in cache_paths(path) {
+            if let Some((h, mut f)) = header(&slot, file.file()) {
+                if h.format.magic == MAGIC {
+                    if full.is_none_or(|(end, _)| h.end > end) {
+                        full = Some((h.end, h.payload_digest));
+                    }
+                } else if let Ok(base) = <[u8; 32]>::deserialize_reader(&mut f) {
+                    delta = Some((h.end, base));
+                }
+            }
+        }
+        let (end, digest) = full?;
+        Some(
+            delta
+                .filter(|(tip, base)| *base == digest && *tip > end)
+                .map_or(end, |(tip, _)| tip),
+        )
     }
 
     /// Check both existing generations independently against a semantic
@@ -333,27 +517,19 @@ impl World {
             }
             let valid = header(&slot, log.file()).and_then(|(h, cache)| {
                 let count = h.count(&entries)?;
-                verified_payload(cache, &h, log.file()).ok()?;
                 let reference = World::replay(&entries[..count]).ok()?;
-                let mut sink = HashWriter {
-                    file: io::sink(),
-                    context: payload_context(&h).ok()?,
-                };
-                {
-                    let mut buf = BufWriter::new(&mut sink);
-                    borsh::to_writer(
-                        &mut buf,
-                        &(
-                            &reference.catalog,
-                            &reference.indexes,
-                            &reference.journal.chains,
-                            reference.journal.entries(),
-                        ),
-                    )
-                    .ok()?;
-                    buf.flush().ok()?;
+                if h.format.magic == MAGIC {
+                    verified_payload(cache, &h, log.file()).ok()?;
+                    (reference.snapshot_digest(&h).ok()? == h.payload_digest).then_some(())
+                } else {
+                    let reference_digest = reference.snapshot_digest(&h).ok()?;
+                    let other = cache_paths(path).into_iter().find(|p| p != &slot)?;
+                    let (b, f) = header(&other, log.file())?;
+                    let mut world = Self::load_base(&b, f, log.file())?;
+                    delta::load(&h, cache, log.file(), &b, &mut world)?;
+                    let actual = world.snapshot_digest(&h).ok()?;
+                    (actual == reference_digest).then_some(())
                 }
-                (checksum(sink.context) == h.payload_digest).then_some(())
             });
             if valid.is_none() {
                 invalid.push(slot);
@@ -370,35 +546,60 @@ impl World {
             .filter_map(|p| header(p, file))
             .collect();
         candidates.sort_by_key(|(h, _)| std::cmp::Reverse(h.end));
+        let mut pending = None;
         for (h, f) in candidates {
-            let Ok((catalog, indexes, chains, entries)) = verified_payload(f, &h, file)
-                .and_then(|mut source| borsh::from_reader::<_, Snapshot>(&mut source))
-            else {
-                continue;
-            };
-            if entries.len() as u64 != h.entry_count || !entries.last().is_some_and(|e|
-                e.id.0 == h.entry_count && e.tx == h.tx && matches!(e.body, EntryBody::Commit {tx,checksum} if tx == h.tx && checksum == h.chain)) {
+            if h.format.magic == delta::MAGIC {
+                pending = Some((h, f));
                 continue;
             }
-            let tip = log::ChainTip {
-                tx: h.tx,
-                offset: h.offset,
-                end: h.end,
-                checksum: h.chain,
-            };
-            let mut journal = Journal::in_memory();
-            journal.chains = chains;
-            journal.entries = entries;
-            journal.set_latest_tx(h.tx);
-            let world = Self {
-                catalog,
-                indexes,
-                neighbor_snapshots: None,
-                journal,
-                gate: WriteGate::open(),
-            };
-            return Some((world, tip));
+            if let Some(mut world) = Self::load_base(&h, f, file) {
+                let tip = pending
+                    .take()
+                    .and_then(|(d, f)| delta::load(&d, f, file, &h, &mut world))
+                    .unwrap_or(log::ChainTip {
+                        tx: h.tx,
+                        offset: h.offset,
+                        end: h.end,
+                        checksum: h.chain,
+                    });
+                return Some((world, tip));
+            }
         }
         None
+    }
+
+    fn load_base(h: &Header, f: File, file: &File) -> Option<Self> {
+        if h.format.magic != MAGIC {
+            return None;
+        }
+        let bytes = f.metadata().ok()?.len();
+        let Ok((catalog, indexes, chains, entries)) = verified_payload(f, h, file)
+            .and_then(|mut source| borsh::from_reader::<_, Snapshot>(&mut source))
+        else {
+            return None;
+        };
+        if entries.len() as u64 != h.entry_count || !entries.last().is_some_and(|e|
+                e.id.0 == h.entry_count && e.tx == h.tx && matches!(e.body, EntryBody::Commit {tx,checksum} if tx == h.tx && checksum == h.chain)) {
+                return None;
+            }
+        let mut journal = Journal::in_memory();
+        journal.checkpoint_base = Some(Anchor {
+            tx: h.tx,
+            end: h.end,
+            entry_count: h.entry_count,
+            payload_digest: h.payload_digest,
+            bytes,
+        });
+        journal.chains = chains;
+        journal.entries = entries;
+        journal.set_latest_tx(h.tx);
+        let world = Self {
+            catalog,
+            indexes,
+            neighbor_snapshots: None,
+            journal,
+            gate: WriteGate::open(),
+        };
+        Some(world)
     }
 }

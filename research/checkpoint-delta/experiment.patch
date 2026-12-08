@@ -354,7 +354,7 @@ index 9599c84..578a5dd 100644
              temp.persist(slot).map_err(|e| e.error)?;
              #[cfg(feature = "test-hooks")]
              log::fire_hook(log::LogHook::CheckpointPublished);
-@@ -390,13 +434,18 @@ impl World {
+@@ -390,12 +434,17 @@ impl World {
              journal.chains = chains;
              journal.entries = entries;
              journal.set_latest_tx(h.tx);
@@ -362,7 +362,6 @@ index 9599c84..578a5dd 100644
 +            let mut world = Self {
                  catalog,
                  indexes,
-                 neighbor_snapshots: None,
                  journal,
                  gate: WriteGate::open(),
              };

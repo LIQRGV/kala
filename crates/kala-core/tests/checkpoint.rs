@@ -199,39 +199,61 @@ fn publication_process_exit_leaves_a_complete_generation() {
             _ => panic!("unknown stage"),
         };
         on_log_hook(hook, || std::process::exit(72));
-        World::open_read_only(path.as_ref())
-            .unwrap()
-            .checkpoint()
-            .unwrap();
+        let worker = World::open_read_only(path.as_ref()).unwrap();
+        match std::env::var("KALA_TEST_CHECKPOINT_KIND").unwrap().as_str() {
+            "full" => worker.checkpoint().unwrap(),
+            "delta" => worker.checkpoint_incremental(100).unwrap(),
+            "rotate" => worker.checkpoint_incremental(1).unwrap(),
+            _ => unreachable!(),
+        };
         panic!("checkpoint publication did not reach the fault");
     }
-    for stage in ["synced", "published"] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("world.kala");
-        let mut writer = load_fixture_to(SEED, &path).unwrap();
-        writer.checkpoint().unwrap();
-        writer.create_entity("PERSON", Some("later")).unwrap();
-        let bytes = fs::read(&path).unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "publication_process_exit_leaves_a_complete_generation",
-            ])
-            .env(PATH_VAR, &path)
-            .env(STAGE_VAR, stage)
-            .output()
-            .unwrap();
-        assert_eq!(
-            child.status.code(),
-            Some(72),
-            "{}",
-            String::from_utf8_lossy(&child.stdout)
-        );
-        let recovered = World::open_read_only(&path).unwrap();
-        assert_eq!(recovered.replayed_commits(), u64::from(stage == "synced"));
-        assert_eq!(recovered.index_dump(), writer.index_dump());
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        assert!(World::invalid_checkpoints(&path).unwrap().is_empty());
+    for kind in ["full", "delta", "rotate"] {
+        for stage in ["synced", "published"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("world.kala");
+            let mut writer = load_fixture_to(SEED, &path).unwrap();
+            writer.checkpoint().unwrap();
+            let a = writer.entity_by_handle("a").unwrap();
+            if kind == "rotate" {
+                writer
+                    .assert(a, "name", Value::Str("prior delta".into()), Some(Tick(20)))
+                    .unwrap();
+                World::open_read_only(&path)
+                    .unwrap()
+                    .checkpoint_incremental(100)
+                    .unwrap();
+                assert_eq!(
+                    &fs::read(path.with_extension("kala.checkpoint.1")).unwrap()[..8],
+                    b"KALADL01"
+                );
+            }
+            writer
+                .assert(a, "name", Value::Str("after".into()), Some(Tick(30)))
+                .unwrap();
+            let bytes = fs::read(&path).unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "publication_process_exit_leaves_a_complete_generation",
+                ])
+                .env(PATH_VAR, &path)
+                .env(STAGE_VAR, stage)
+                .env("KALA_TEST_CHECKPOINT_KIND", kind)
+                .output()
+                .unwrap();
+            assert_eq!(
+                child.status.code(),
+                Some(72),
+                "{}",
+                String::from_utf8_lossy(&child.stdout)
+            );
+            let recovered = World::open_read_only(&path).unwrap();
+            assert_eq!(recovered.replayed_commits(), u64::from(stage == "synced"));
+            assert_eq!(recovered.index_dump(), writer.index_dump());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(World::invalid_checkpoints(&path).unwrap().is_empty());
+        }
     }
 }
 
@@ -352,4 +374,170 @@ fn active_neighbors_from_checkpoint_follow_journal_tail_and_older_canon() {
     let replayed = World::open_read_only(&path).unwrap();
     assert_eq!(replayed.replayed_commits(), writer.latest_tx().0);
     verify(&replayed);
+}
+
+#[test]
+fn cumulative_deltas_rotate_and_recover_from_either_slot_or_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let base = dir.path().join("world.kala.checkpoint.0");
+    let layer = dir.path().join("world.kala.checkpoint.1");
+    let mut writer = load_fixture_to(SEED, &path).unwrap();
+    let a = writer.entity_by_handle("a").unwrap();
+    let b = writer.entity_by_handle("b").unwrap();
+    let note = writer
+        .assert(a, "note", Value::Str("b".repeat(65_536)), Some(Tick(90)))
+        .unwrap()
+        .entries[0];
+    writer.checkpoint_incremental(25).unwrap();
+    let base_tx = writer.latest_tx();
+    let base_bytes = fs::read(&base).unwrap();
+    assert_eq!(&base_bytes[..8], b"KALACK04");
+    writer
+        .retract(a, "knows", Value::Ref(b), Some(Tick(10)))
+        .unwrap();
+    let first = World::open_read_only(&path).unwrap();
+    first.checkpoint_incremental(25).unwrap();
+    let first_bytes = fs::read(&layer).unwrap();
+    assert_eq!(&first_bytes[..8], b"KALADL01");
+    let c = writer.create_entity("PERSON", Some("c")).unwrap();
+    writer
+        .assert(a, "knows", Value::Ref(c), Some(Tick(30)))
+        .unwrap();
+    writer
+        .assert(a, "note", Value::Str("new".into()), Some(Tick(30)))
+        .unwrap();
+    let r = World::open_read_only(&path).unwrap();
+    assert_eq!(r.replayed_commits(), 3);
+    r.checkpoint_incremental(25).unwrap();
+    assert_eq!(fs::read(&base).unwrap(), base_bytes);
+    assert_ne!(fs::read(&layer).unwrap(), first_bytes);
+    assert_eq!(World::open_read_only(&path).unwrap().replayed_commits(), 0);
+    assert!(World::invalid_checkpoints(&path).unwrap().is_empty());
+    let later = fs::read(&layer).unwrap();
+    fs::write(&layer, &later[..later.len() - 1]).unwrap();
+    let fallback = World::open_read_only(&path).unwrap();
+    assert_eq!(
+        fallback.replayed_commits(),
+        writer.latest_tx().0 - base_tx.0
+    );
+    assert_eq!(fallback.index_dump(), writer.index_dump());
+    assert_eq!(
+        World::invalid_checkpoints(&path).unwrap(),
+        std::slice::from_ref(&layer)
+    );
+    fs::write(&layer, &later).unwrap();
+    fs::remove_file(&base).unwrap();
+    assert_eq!(World::checkpoint_offset(&path), None);
+    assert_eq!(
+        World::open_read_only(&path).unwrap().replayed_commits(),
+        writer.latest_tx().0
+    );
+    fs::write(&base, &base_bytes).unwrap();
+    let stale = World::open_read_only(&path).unwrap();
+    // Moving the peak of the base's large string forces a full rotation.
+    writer
+        .correct(
+            note,
+            Correction::Replace {
+                value: None,
+                tick: Some(Tick(-40)),
+                op: None,
+                precision: None,
+            },
+        )
+        .unwrap();
+    let tip = fs::metadata(&path).unwrap().len();
+    World::open_read_only(&path)
+        .unwrap()
+        .checkpoint_incremental(1)
+        .unwrap();
+    assert_eq!(&fs::read(&layer).unwrap()[..8], b"KALACK04");
+    assert_eq!(fs::read(&base).unwrap(), base_bytes);
+    assert_eq!(
+        stale.checkpoint_incremental(25).unwrap(),
+        stale.chain_tip().unwrap().end
+    );
+    assert_eq!(World::checkpoint_offset(&path), Some(tip));
+    writer
+        .assert(
+            a,
+            "note",
+            Value::Str("after rotation".into()),
+            Some(Tick(32)),
+        )
+        .unwrap();
+    World::open_read_only(&path)
+        .unwrap()
+        .checkpoint_incremental(25)
+        .unwrap();
+    assert_eq!(&fs::read(&base).unwrap()[..8], b"KALADL01");
+    let live = World::open(&path).unwrap();
+    assert_eq!(live.replayed_commits(), 0);
+    assert_eq!(live.at_canon(base_tx).latest_tick(), Tick(90));
+    assert_eq!(live.latest_tick(), Tick(32));
+    assert_eq!(live.index_dump(), writer.index_dump());
+    assert!(World::invalid_checkpoints(&path).unwrap().is_empty());
+}
+
+#[test]
+fn a_verified_delta_does_not_hide_damage_in_its_journal_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let mut writer = load_fixture_to(SEED, &path).unwrap();
+    writer.checkpoint().unwrap();
+    let a = writer.entity_by_handle("a").unwrap();
+    writer
+        .assert(a, "name", Value::Str("x".into()), Some(Tick(20)))
+        .unwrap();
+    let end = writer.chain_tip().unwrap().end;
+    World::open_read_only(&path)
+        .unwrap()
+        .checkpoint_incremental(100)
+        .unwrap();
+    assert_eq!(
+        &fs::read(path.with_extension("kala.checkpoint.1")).unwrap()[..8],
+        b"KALADL01"
+    );
+    writer
+        .assert(a, "name", Value::Str("y".into()), Some(Tick(30)))
+        .unwrap();
+    assert_eq!(World::open_read_only(&path).unwrap().replayed_commits(), 1);
+    let mut log = fs::read(&path).unwrap();
+    log[end as usize - 1] ^= 1;
+    fs::write(&path, &log).unwrap();
+    assert!(World::open_read_only(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), log);
+}
+
+#[test]
+fn a_full_rotation_between_delta_sync_and_rename_preserves_the_newer_base() {
+    use kala_core::log::{LogHook, on_log_hook};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let mut w = load_fixture_to(SEED, &path).unwrap();
+    let a = w.entity_by_handle("a").unwrap();
+    w.assert(a, "note", Value::Str("x".repeat(16_384)), Some(Tick(0)))
+        .unwrap();
+    w.checkpoint().unwrap();
+    w.assert(a, "name", Value::Str("one".into()), Some(Tick(20)))
+        .unwrap();
+    let competing = World::open_read_only(&path).unwrap();
+    let mid = competing.chain_tip().unwrap().end;
+    w.assert(a, "name", Value::Str("two".into()), Some(Tick(30)))
+        .unwrap();
+    let stale = World::open_read_only(&path).unwrap();
+    on_log_hook(LogHook::CheckpointSynced, move || {
+        competing.checkpoint().unwrap();
+    });
+    assert!(matches!(
+        stale.checkpoint_incremental(100),
+        Err(kala_core::Error::LogDiverged)
+    ));
+    assert_eq!(World::checkpoint_offset(&path), Some(mid));
+    let retry = World::open_read_only(&path).unwrap();
+    assert_eq!(retry.replayed_commits(), 1);
+    retry.checkpoint_incremental(100).unwrap();
+    assert_eq!(World::open_read_only(&path).unwrap().replayed_commits(), 0);
+    assert!(World::invalid_checkpoints(&path).unwrap().is_empty());
 }

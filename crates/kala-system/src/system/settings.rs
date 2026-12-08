@@ -6,6 +6,7 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub checkpoint_log_size: u64,
+    pub checkpoint_delta_percent: u8,
     pub checkpoint_interval: Duration,
     pub checkpoint_on_shutdown: bool,
     pub replication_mode: String,
@@ -19,6 +20,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             checkpoint_log_size: 64 << 20,
+            checkpoint_delta_percent: 25,
             checkpoint_interval: Duration::from_secs(15 * 60),
             checkpoint_on_shutdown: true,
             replication_mode: "none".into(),
@@ -30,8 +32,9 @@ impl Default for Settings {
     }
 }
 
-pub const KEYS: [&str; 8] = [
+pub const KEYS: [&str; 9] = [
     "checkpoint-log-size",
+    "checkpoint-delta-percent",
     "checkpoint-interval",
     "checkpoint-on-shutdown",
     "replication",
@@ -45,6 +48,7 @@ impl Settings {
     pub fn value(&self, key: &str) -> Result<String, SystemError> {
         Ok(match key {
             "checkpoint-log-size" => self.checkpoint_log_size.to_string(),
+            "checkpoint-delta-percent" => self.checkpoint_delta_percent.to_string(),
             "checkpoint-interval" => self.checkpoint_interval.as_secs().to_string(),
             "checkpoint-on-shutdown" => self.checkpoint_on_shutdown.to_string(),
             "replication" => self.replication_mode.clone(),
@@ -67,6 +71,7 @@ impl Settings {
             positive().and_then(|n| (n <= max).then_some(n).ok_or(SystemError::InvalidSetting))
         };
         match key {
+            "checkpoint-delta-percent" => self.checkpoint_delta_percent = bounded(100)? as u8,
             "checkpoint-log-size" => self.checkpoint_log_size = positive()? as u64,
             "checkpoint-interval" => {
                 self.checkpoint_interval = Duration::from_secs(positive()? as u64)
@@ -196,6 +201,8 @@ mod tests {
             ("replication", "sync"),
             ("max-write-rows", "10001"),
             ("checkpoint-log-size", "0"),
+            ("checkpoint-delta-percent", "0"),
+            ("checkpoint-delta-percent", "101"),
         ] {
             assert_eq!(
                 change(dir, key, Some(value)),
@@ -203,6 +210,9 @@ mod tests {
             );
         }
         assert!(!dir.join("system.kala").exists());
+        change(dir, "checkpoint-delta-percent", Some("10")).unwrap();
+        assert_eq!(load(dir).unwrap().checkpoint_delta_percent, 10);
+        change(dir, "checkpoint-delta-percent", None).unwrap();
         change(dir, "checkpoint-log-size", Some("4096")).unwrap();
         assert_eq!(load(dir).unwrap().checkpoint_log_size, 4096);
         change(dir, "checkpoint-log-size", None).unwrap();

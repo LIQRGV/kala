@@ -42,6 +42,7 @@ fn with_checkpoint(
     world: &mut World,
     path: &Path,
     interval: Duration,
+    delta: bool,
 ) -> Result<(Vec<Duration>, CheckpointSample)> {
     let start = Barrier::new(2);
     thread::scope(|scope| {
@@ -50,7 +51,13 @@ fn with_checkpoint(
             let begin = Instant::now();
             let snapshot = World::open_read_only(path);
             let open = begin.elapsed();
-            let status = match snapshot.and_then(|world| world.checkpoint()) {
+            let status = match snapshot.and_then(|world| {
+                if delta {
+                    world.checkpoint_incremental(25)
+                } else {
+                    world.checkpoint()
+                }
+            }) {
                 Ok(_) => "ok",
                 Err(kala_core::Error::WorldLocked) => "world_locked",
                 Err(error) => return Err(error),
@@ -73,8 +80,8 @@ pub(super) fn sample(path: &Path, scenario: &str, interval_ms: u64) -> Result<()
     let mut world = World::open(path)?;
     let steady = rss_kib("VmRSS:");
     let interval = Duration::from_millis(interval_ms);
-    let (mut latency, timings) = if scenario == "checkpoint" {
-        with_checkpoint(&mut world, path, interval)?
+    let (mut latency, timings) = if matches!(scenario, "checkpoint" | "delta") {
+        with_checkpoint(&mut world, path, interval, scenario == "delta")?
     } else {
         let window = Duration::from_micros(scenario.parse()?);
         let end = Instant::now() + window;
@@ -127,7 +134,7 @@ fn child(exe: &Path, path: &Path, scenario: &str, interval_ms: u64) -> Result<St
     Ok(String::from_utf8(out.stdout)?)
 }
 
-pub(super) fn run(interval_ms: u64) -> Result<()> {
+pub(super) fn run(interval_ms: u64, delta: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let exe = std::env::current_exe()?;
     println!(
@@ -146,10 +153,11 @@ pub(super) fn run(interval_ms: u64) -> Result<()> {
                 world.checkpoint()?;
                 writes(&mut world, Duration::ZERO, |count| count < tail)?;
             }
-            let loaded = child(&exe, &checkpoint, "checkpoint", interval_ms)?;
+            let mode = if delta { "delta" } else { "checkpoint" };
+            let loaded = child(&exe, &checkpoint, mode, interval_ms)?;
             let (window, _) = loaded.split_once(',').ok_or("missing sample duration")?;
             let alone = child(&exe, &baseline, window, interval_ms)?;
-            print!("{label},{trial},checkpoint,{interval_ms},{loaded}");
+            print!("{label},{trial},{mode},{interval_ms},{loaded}");
             print!("{label},{trial},baseline,{interval_ms},{alone}");
         }
         fs::remove_file(seed)?;

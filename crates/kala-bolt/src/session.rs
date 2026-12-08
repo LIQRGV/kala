@@ -680,6 +680,7 @@ impl Session<'_> {
                 self.log_refused(&db, "conflict");
                 write::commit_error(&world, e, &forms, read)
             })?;
+            self.registry.committed(&db, &world);
             write::log_commit(
                 self.id,
                 self.identity.as_ref().map(|id| id.principal.as_str()),
