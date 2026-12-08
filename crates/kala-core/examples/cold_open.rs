@@ -3,9 +3,12 @@
 //! page cache is left alone. Generation and child startup are outside timers.
 //! Pass `--large` to include a 120,000-event world or `--under-writes` to
 //! measure the background checkpoint path and a matched writer-only baseline.
+//! `--checkpoint-baseline` measures full saves and opens against replaying a tail.
 //! `--under-writes-unpaced` runs the same comparison at writer saturation.
 #[path = "cold_open/checkpoint_load.rs"]
 mod checkpoint_load;
+#[path = "cold_open/checkpoint_comparison.rs"]
+mod comparison;
 
 use std::error::Error;
 use std::fs;
@@ -30,7 +33,7 @@ entities:
   PERSON: [guide]
 "#;
 
-fn generate(path: &Path, entities: usize, events: usize) -> Result<()> {
+fn generate(path: &Path, entities: usize, events: usize) -> Result<TxId> {
     let mut world = load_fixture_to(SEED, path)?;
     let guide = world.entity_by_handle("guide").ok_or("missing guide")?;
     let original = world
@@ -71,7 +74,7 @@ fn generate(path: &Path, entities: usize, events: usize) -> Result<()> {
             precision: None,
         },
     )?;
-    Ok(())
+    Ok(world.latest_tx())
 }
 
 fn rss_kib(field: &str) -> Option<u64> {
@@ -109,6 +112,10 @@ fn sample(path: &Path, size: &str, run: &str) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let large = match args.as_slice() {
+        [flag] if flag == "--checkpoint-baseline" => return comparison::run(),
+        [flag, mode, path, tail] if flag == "--checkpoint-sample" => {
+            return comparison::sample(mode, Path::new(path), tail.parse()?);
+        }
         [] => false,
         [flag] if flag == "--large" => true,
         [flag] if flag == "--under-writes" => return checkpoint_load::run(5),
@@ -121,7 +128,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "use --large, --under-writes, --under-writes-unpaced or no arguments".into(),
+                "use --large, --checkpoint-baseline, --under-writes, --under-writes-unpaced or no arguments".into(),
             );
         }
     };

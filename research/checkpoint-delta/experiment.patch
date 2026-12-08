@@ -1,0 +1,720 @@
+diff --git a/crates/kala-core/examples/cold_open.rs b/crates/kala-core/examples/cold_open.rs
+index 543fd04..365d9a8 100644
+--- a/crates/kala-core/examples/cold_open.rs
++++ b/crates/kala-core/examples/cold_open.rs
+@@ -3,9 +3,12 @@
+ //! page cache is left alone. Generation and child startup are outside timers.
+ //! Pass `--large` to include a 120,000-event world or `--under-writes` to
+ //! measure the background checkpoint path and a matched writer-only baseline.
++//! `--checkpoint-baseline` measures full saves and opens against replaying a tail.
+ //! `--under-writes-unpaced` runs the same comparison at writer saturation.
+ #[path = "cold_open/checkpoint_load.rs"]
+ mod checkpoint_load;
++#[path = "cold_open/checkpoint_comparison.rs"]
++mod comparison;
+ 
+ use std::error::Error;
+ use std::fs;
+@@ -30,7 +33,7 @@ entities:
+   PERSON: [guide]
+ "#;
+ 
+-fn generate(path: &Path, entities: usize, events: usize) -> Result<()> {
++fn generate(path: &Path, entities: usize, events: usize) -> Result<TxId> {
+     let mut world = load_fixture_to(SEED, path)?;
+     let guide = world.entity_by_handle("guide").ok_or("missing guide")?;
+     let original = world
+@@ -71,7 +74,7 @@ fn generate(path: &Path, entities: usize, events: usize) -> Result<()> {
+             precision: None,
+         },
+     )?;
+-    Ok(())
++    Ok(world.latest_tx())
+ }
+ 
+ fn rss_kib(field: &str) -> Option<u64> {
+@@ -109,6 +112,11 @@ fn sample(path: &Path, size: &str, run: &str) -> Result<()> {
+ fn main() -> Result<()> {
+     let args: Vec<_> = std::env::args().skip(1).collect();
+     let large = match args.as_slice() {
++        [flag] if flag == "--checkpoint-baseline" => return comparison::run(false),
++        [flag] if flag == "--delta" => return comparison::run(true),
++        [flag, mode, path, tail] if flag == "--checkpoint-sample" => {
++            return comparison::sample(mode, Path::new(path), tail.parse()?);
++        }
+         [] => false,
+         [flag] if flag == "--large" => true,
+         [flag] if flag == "--under-writes" => return checkpoint_load::run(5),
+@@ -121,7 +129,7 @@ fn main() -> Result<()> {
+         }
+         _ => {
+             return Err(
+-                "use --large, --under-writes, --under-writes-unpaced or no arguments".into(),
++                "use --large, --checkpoint-baseline, --under-writes, --under-writes-unpaced or no arguments".into(),
+             );
+         }
+     };
+diff --git a/crates/kala-core/examples/cold_open/checkpoint_comparison.rs b/crates/kala-core/examples/cold_open/checkpoint_comparison.rs
+new file mode 100644
+index 0000000..7615f62
+--- /dev/null
++++ b/crates/kala-core/examples/cold_open/checkpoint_comparison.rs
+@@ -0,0 +1,153 @@
++//! Single publisher, private temporary world. Each timing is a fresh process.
++use super::*;
++use std::path::PathBuf;
++
++fn cache(path: &Path, suffix: &str) -> PathBuf {
++    let mut name = path.as_os_str().to_owned();
++    name.push(suffix);
++    name.into()
++}
++
++fn child(path: &Path, mode: &str, tail: usize, trial: usize, replay: u64) -> Result<()> {
++    let output = Command::new(std::env::current_exe()?)
++        .args(["--checkpoint-sample", mode])
++        .arg(path)
++        .arg(tail.to_string())
++        .env_remove("KALA_EXPERIMENT_DELTA_READ")
++        .env_remove("KALA_EXPERIMENT_DELTA_WRITE")
++        .envs(match mode {
++            "save-delta" => Some(("KALA_EXPERIMENT_DELTA_WRITE", "1")),
++            "open-delta" => Some(("KALA_EXPERIMENT_DELTA_READ", "1")),
++            _ => None,
++        })
++        .output()?;
++    if !output.status.success() {
++        return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
++    }
++    let row = String::from_utf8(output.stdout)?;
++    let actual = row
++        .split(',')
++        .next()
++        .ok_or("missing replay count")?
++        .parse::<u64>()?;
++    if actual != replay {
++        return Err(format!("{mode} replayed {actual} transactions, expected {replay}").into());
++    }
++    print!("{tail},{trial},{mode},{row}");
++    Ok(())
++}
++
++fn name_at_tip(tail: usize) -> Result<&'static str> {
++    match tail {
++        0 => Ok("Captain"),
++        20 => Ok("Admiral"),
++        2000 => Ok("Navigator"),
++        _ => Err("unknown fixture stage".into()),
++    }
++}
++
++pub(super) fn sample(mode: &str, path: &Path, tail: usize) -> Result<()> {
++    let start = Instant::now();
++    let world = World::open_read_only(path)?;
++    let open = start.elapsed().as_micros();
++    let start = Instant::now();
++    let saving = matches!(mode, "save-base" | "save-full" | "save-delta");
++    if saving {
++        world.checkpoint()?;
++    }
++    let save = if saving {
++        start.elapsed().as_micros()
++    } else {
++        0
++    };
++    let bytes = match mode {
++        "save-base" => fs::metadata(cache(path, ".checkpoint.0"))?.len(),
++        "save-full" => fs::metadata(cache(path, ".checkpoint.1"))?.len(),
++        "save-delta" => fs::metadata(cache(path, ".research-delta"))?.len(),
++        _ => 0,
++    };
++    let guide = world.entity_by_handle("guide").ok_or("missing guide")?;
++    let start = Instant::now();
++    assert_eq!(
++        world.at_canon(TxId(2)).as_of(guide, "name", Tick(-5))?,
++        [Value::Str("Scout".into())]
++    );
++    let query = start.elapsed().as_micros();
++    assert_eq!(
++        world.as_of(guide, "name", Tick(-5))?,
++        [Value::Str(name_at_tip(tail)?.into())]
++    );
++    println!(
++        "{},{open},{save},{bytes},{query},{}",
++        world.replayed_commits(),
++        rss_kib("VmHWM:").map_or_else(|| "NA".into(), |k| k.to_string())
++    );
++    Ok(())
++}
++
++fn advance(path: &Path, from: usize, to: usize) -> Result<()> {
++    let mut world = World::open(path)?;
++    let guide = world.entity_by_handle("guide").ok_or("missing guide")?;
++    let original = world
++        .entries()
++        .find(|e| e.tx == TxId(2) && matches!(e.body, kala_core::log::EntryBody::Fact { .. }))
++        .ok_or("missing original")?
++        .id;
++    world.correct(
++        original,
++        Correction::Replace {
++            value: Some(Value::Str(name_at_tip(to)?.into())),
++            tick: None,
++            op: None,
++            precision: None,
++        },
++    )?;
++    for i in from + 1..to {
++        world.assert(
++            guide,
++            "score",
++            Value::I64(i as i64),
++            Some(Tick((LARGE.2 + i) as i64)),
++        )?;
++    }
++    Ok(())
++}
++
++pub(super) fn run(delta: bool) -> Result<()> {
++    let dir = tempfile::tempdir()?;
++    let path = dir.path().join("large.kala");
++    let base = generate(&path, LARGE.1, LARGE.2)?;
++    println!(
++        "tail_commits,trial,mode,replayed_commits,open_us,save_us,new_bytes,query_us,peak_kib"
++    );
++    for trial in 1..=5 {
++        child(&path, "save-base", 0, trial, base.0)?;
++        child(&path, "open-base", 0, trial, 0)?;
++        if trial != 5 {
++            fs::remove_file(cache(&path, ".checkpoint.0"))?;
++        }
++    }
++    let full = cache(&path, ".checkpoint.1");
++    for (from, to) in [(0, 20), (20, 2000)] {
++        advance(&path, from, to)?;
++        for trial in 1..=5 {
++            child(&path, "base-replay", to, trial, to as u64)?;
++            let paths = if trial % 2 == 1 {
++                ["full", "delta"]
++            } else {
++                ["delta", "full"]
++            };
++            for kind in paths {
++                if kind == "delta" && !delta {
++                    continue;
++                }
++                child(&path, &format!("save-{kind}"), to, trial, to as u64)?;
++                child(&path, &format!("open-{kind}"), to, trial, 0)?;
++                if kind == "full" {
++                    fs::remove_file(&full)?;
++                }
++            }
++        }
++    }
++    Ok(())
++}
+diff --git a/crates/kala-core/examples/cold_open/checkpoint_load.rs b/crates/kala-core/examples/cold_open/checkpoint_load.rs
+index d279bbf..1174282 100644
+--- a/crates/kala-core/examples/cold_open/checkpoint_load.rs
++++ b/crates/kala-core/examples/cold_open/checkpoint_load.rs
+@@ -110,7 +110,11 @@ pub(super) fn sample(path: &Path, scenario: &str, interval_ms: u64) -> Result<()
+ }
+ 
+ fn child(exe: &Path, path: &Path, scenario: &str, interval_ms: u64) -> Result<String> {
+-    let out = Command::new(exe)
++    let mut command = Command::new(exe);
++    if scenario == "checkpoint" && std::env::var_os("KALA_BENCH_WORKER_DELTA").is_some() {
++        command.env("KALA_EXPERIMENT_DELTA_WRITE", "1");
++    }
++    let out = command
+         .arg("--write-sample")
+         .arg(path)
+         .arg(scenario)
+diff --git a/crates/kala-core/src/world/checkpoint.rs b/crates/kala-core/src/world/checkpoint.rs
+index 9599c84..578a5dd 100644
+--- a/crates/kala-core/src/world/checkpoint.rs
++++ b/crates/kala-core/src/world/checkpoint.rs
+@@ -1,6 +1,7 @@
+ //! Disposable snapshots of indexes, catalog, correction chains and kept entries.
+ //! Opening a checkpoint hashes the covered journal bytes. Only transactions
+ //! following a verified prefix need journal decoding and semantic replay.
++mod delta;
+ use super::*;
+ use borsh::{BorshDeserialize, BorshSerialize};
+ use ring::digest::{Context, SHA256};
+@@ -102,11 +103,15 @@ fn open_cache(path: &Path) -> io::Result<File> {
+ }
+ 
+ fn header(path: &Path, log: &File) -> Option<(Header, File)> {
++    header_magic(path, log, MAGIC)
++}
++
++fn header_magic(path: &Path, log: &File, magic: [u8; 8]) -> Option<(Header, File)> {
++    let mut format = Format::current();
++    format.magic = magic;
+     let mut f = open_cache(path).ok()?;
+     let h = Header::deserialize_reader(&mut f).ok()?;
+-    if h.format != Format::current()
+-        || h.identity != identity(log).ok()?
+-        || h.end > log.metadata().ok()?.len()
++    if h.format != format || h.identity != identity(log).ok()? || h.end > log.metadata().ok()?.len()
+     {
+         return None;
+     }
+@@ -177,12 +182,23 @@ impl<W: Write> Write for HashWriter<W> {
+     }
+ }
+ 
+-fn verified_payload(
++fn verified_payload(cache: File, h: &Header, log: &File) -> io::Result<BufReader<io::Take<File>>> {
++    verified_payload_from(cache, h, log, 0)
++}
++
++fn verified_payload_from(
+     mut cache: File,
+     h: &Header,
+     log: &File,
++    start: u64,
+ ) -> io::Result<BufReader<io::Take<File>>> {
+-    if hash_range(log, 0, h.end, Context::new(&SHA256))? != h.journal_digest {
++    if hash_range(
++        log,
++        start,
++        h.end.checked_sub(start).ok_or(io::ErrorKind::InvalidData)?,
++        Context::new(&SHA256),
++    )? != h.journal_digest
++    {
+         return Err(io::ErrorKind::InvalidData.into());
+     }
+     let offset = cache.stream_position()?;
+@@ -242,6 +258,28 @@ impl World {
+             journal_digest: log::checkpoint_digest(log.file(), tip, self.journal.entries())?,
+             payload_digest: [0; 32],
+         };
++        let base = if delta::enabled("KALA_EXPERIMENT_DELTA_WRITE") {
++            let [slot, other] = cache_paths(path);
++            if other.exists() {
++                return Err(io::Error::other("experiment requires a single immutable base").into());
++            }
++            let (base, _) = header(&slot, log.file()).ok_or(Error::LogDiverged)?;
++            if base.tx >= h.tx || base.end >= h.end {
++                return Err(Error::LogDiverged);
++            }
++            // checkpoint_digest above still verifies the worker's entire kept
++            // history. The reader authenticates the suffix after the verified base.
++            h.journal_digest = hash_range(
++                log.file(),
++                base.end,
++                h.end - base.end,
++                Context::new(&SHA256),
++            )?;
++            h.format.magic = delta::MAGIC;
++            Some(base)
++        } else {
++            None
++        };
+         let dir = path
+             .parent()
+             .filter(|p| !p.as_os_str().is_empty())
+@@ -254,15 +292,19 @@ impl World {
+         };
+         {
+             let mut buf = BufWriter::new(&mut sink);
+-            borsh::to_writer(
+-                &mut buf,
+-                &(
+-                    &self.catalog,
+-                    &self.indexes,
+-                    &self.journal.chains,
+-                    self.journal.entries(),
+-                ),
+-            )?;
++            if let Some(base) = &base {
++                delta::write(self, base, &mut buf)?;
++            } else {
++                borsh::to_writer(
++                    &mut buf,
++                    &(
++                        &self.catalog,
++                        &self.indexes,
++                        &self.journal.chains,
++                        self.journal.entries(),
++                    ),
++                )?;
++            }
+             buf.flush()?;
+         }
+         h.payload_digest = checksum(sink.context);
+@@ -293,6 +335,8 @@ impl World {
+             if header(slot, log.file()).is_some_and(|(older, _)| older.end > tip.end) {
+                 return Ok(tip.end);
+             }
++            let delta_slot = delta::path(path);
++            let slot = if base.is_some() { &delta_slot } else { slot };
+             temp.persist(slot).map_err(|e| e.error)?;
+             #[cfg(feature = "test-hooks")]
+             log::fire_hook(log::LogHook::CheckpointPublished);
+@@ -390,13 +434,18 @@ impl World {
+             journal.chains = chains;
+             journal.entries = entries;
+             journal.set_latest_tx(h.tx);
+-            let world = Self {
++            let mut world = Self {
+                 catalog,
+                 indexes,
+                 neighbor_snapshots: None,
+                 journal,
+                 gate: WriteGate::open(),
+             };
++            let tip = if delta::enabled("KALA_EXPERIMENT_DELTA_READ") {
++                delta::load(path, file, &h, &mut world).unwrap_or(tip)
++            } else {
++                tip
++            };
+             return Some((world, tip));
+         }
+         None
+diff --git a/crates/kala-core/src/world/checkpoint/delta.rs b/crates/kala-core/src/world/checkpoint/delta.rs
+new file mode 100644
+index 0000000..9f74890
+--- /dev/null
++++ b/crates/kala-core/src/world/checkpoint/delta.rs
+@@ -0,0 +1,188 @@
++//! Research build only. The driver provides a private directory with a single
++//! immutable full base. The worker always opens that base and replays its tail.
++use super::*;
++use std::collections::BTreeSet;
++
++pub(super) const MAGIC: [u8; 8] = *b"KALADXP1";
++
++pub(super) fn enabled(which: &str) -> bool {
++    std::env::var_os(which).is_some_and(|v| v == "1")
++}
++
++pub(super) fn path(log: &Path) -> PathBuf {
++    let mut name = log.as_os_str().to_owned();
++    name.push(".research-delta");
++    name.into()
++}
++
++type Changes<V> = BTreeMap<Vec<u8>, Option<V>>;
++
++fn overlay<V>(map: &OrderedMap<V>) -> io::Result<(usize, &Changes<V>)> {
++    match map {
++        OrderedMap::Layered { len, changes, .. } => Ok((*len, changes)),
++        _ => Err(io::Error::other("worker must open the immutable base")),
++    }
++}
++
++// One field list keeps the borrowed writer and owning decoder in wire order.
++macro_rules! tables {
++    ($($name:ident : $ty:ty),+ $(,)?) => {
++        #[derive(BorshDeserialize)]
++        struct Tables { $( $name: (usize, Changes<$ty>), )+ }
++        impl Tables {
++            fn write(i: &Indexes, w: &mut impl Write) -> io::Result<()> {
++                $(overlay(&i.$name)?.serialize(w)?;)+
++                Ok(())
++            }
++            fn apply(self, i: &mut Indexes) {
++                $(let OrderedMap::Layered {changes, len, ..} = &mut i.$name else {
++                    unreachable!("verified base has immutable index tables")
++                };
++                (*len, *changes) = self.$name;)+
++            }
++        }
++    };
++}
++tables!(
++    e_index: Mark, r_index: Mark, e_latest: Op, r_latest: Op,
++    active_refs: (), e_precision: Precision, e_latest_precision: Precision,
++    v_index: Mark, v_latest: Op, vfold_index: Mark, vfold_latest: Op,
++);
++
++#[derive(Default, BorshSerialize, BorshDeserialize)]
++struct Auxiliary {
++    ticks: BTreeMap<Tick, Option<u64>>,
++    // Preserve the planner's existing value ordinals even if rows arrive
++    // in a different order from the writes that first assigned the ordinals.
++    pairs: BTreeSet<(AttrId, EntityId, Vec<u8>, usize)>,
++    strings: BTreeMap<ValueRef, Vec<u8>>,
++    chains: BTreeMap<EntryId, Chain>,
++}
++
++impl Auxiliary {
++    fn collect(world: &World, entries: &[EntryInfo]) -> io::Result<Self> {
++        let mut out = Self::default();
++        let i = &world.indexes;
++        for (key, mark) in overlay(&i.e_index)?.1 {
++            let (entity, attr, part, tick, _) = key::decode_e_key(key).map_err(io::Error::other)?;
++            out.ticks.insert(tick, i.tick_counts.get(&tick).copied());
++            if let Some(reference) = ValueRef::from_key_bytes(part) {
++                out.strings.entry(reference).or_insert_with(|| {
++                    i.values
++                        .resolve(reference)
++                        .expect("interned value")
++                        .to_vec()
++                });
++            }
++            if mark.is_some_and(|m| m != Mark::Deleted) {
++                out.pairs.insert((
++                    attr,
++                    entity,
++                    part.to_vec(),
++                    i.attr_counts[&attr].values[part],
++                ));
++            }
++        }
++        for (id, _) in entries.iter().filter_map(EntryInfo::revision) {
++            out.chains.insert(id, world.journal.chains[&id]);
++        }
++        Ok(out)
++    }
++
++    fn apply(self, world: &mut World) {
++        let i = &mut world.indexes;
++        for (tick, count) in self.ticks {
++            match count {
++                Some(n) => {
++                    i.tick_counts.insert(tick, n);
++                }
++                None => {
++                    i.tick_counts.remove(&tick);
++                }
++            }
++        }
++        for (attr, entity, bytes, ordinal) in self.pairs {
++            let counts = i.attr_counts.entry(attr).or_default();
++            counts.entities.insert(entity);
++            counts.values.insert(bytes.into_boxed_slice(), ordinal);
++            counts.pairs.insert((entity, ordinal));
++        }
++        for (r, bytes) in self.strings {
++            i.values.insert(&bytes, r);
++        }
++        world.journal.chains.extend(self.chains);
++    }
++}
++
++pub(super) fn write(world: &World, base: &Header, out: &mut impl Write) -> io::Result<()> {
++    let entries = world
++        .journal
++        .entries()
++        .get(base.entry_count as usize..)
++        .ok_or_else(|| io::Error::other("base beyond worker tip"))?;
++    base.payload_digest.serialize(out)?;
++    let catalog_changed = entries.iter().any(|e| {
++        matches!(
++            e.body,
++            EntryBody::Schema(_)
++                | EntryBody::DefineNodeType { .. }
++                | EntryBody::DefineAttr { .. }
++                | EntryBody::DefineEntity { .. }
++                | EntryBody::DefineEdge { .. }
++        )
++    });
++    catalog_changed.then_some(&world.catalog).serialize(out)?;
++    Tables::write(&world.indexes, out)?;
++    Auxiliary::collect(world, entries)?.serialize(out)?;
++    let history = &world.indexes.tick_history;
++    history[history.partition_point(|(tx, _)| *tx <= base.tx)..].serialize(out)?;
++    entries.serialize(out)
++}
++
++#[derive(BorshDeserialize)]
++struct Delta {
++    base: [u8; 32],
++    catalog: Option<Catalog>,
++    tables: Tables,
++    auxiliary: Auxiliary,
++    history: Vec<(TxId, Tick)>,
++    entries: Vec<EntryInfo>,
++}
++
++pub(super) fn load(
++    pathname: &Path,
++    log: &File,
++    base: &Header,
++    world: &mut World,
++) -> Option<log::ChainTip> {
++    let (h, f) = header_magic(&path(pathname), log, MAGIC)?;
++    if h.tx <= base.tx || h.end <= base.end || h.entry_count <= base.entry_count {
++        return None;
++    }
++    let mut source = verified_payload_from(f, &h, log, base.end).ok()?;
++    let d: Delta = borsh::from_reader(&mut source).ok()?;
++    if d.base != base.payload_digest
++        || d.entries.len() as u64 != h.entry_count - base.entry_count
++        || !d.entries.last().is_some_and(|e| {
++            e.id.0 == h.entry_count
++                && e.tx == h.tx
++                && matches!(e.body,EntryBody::Commit{tx,checksum} if tx==h.tx && checksum==h.chain)
++        })
++    {
++        return None;
++    }
++    if let Some(catalog) = d.catalog {
++        world.catalog = catalog;
++    }
++    d.tables.apply(&mut world.indexes);
++    d.auxiliary.apply(world);
++    world.indexes.tick_history.extend(d.history);
++    world.journal.entries.extend(d.entries);
++    world.journal.set_latest_tx(h.tx);
++    Some(log::ChainTip {
++        tx: h.tx,
++        end: h.end,
++        offset: h.offset,
++        checksum: h.chain,
++    })
++}
+diff --git a/crates/kala-core/tests/checkpoint.rs b/crates/kala-core/tests/checkpoint.rs
+index 27b0318..a7964a8 100644
+--- a/crates/kala-core/tests/checkpoint.rs
++++ b/crates/kala-core/tests/checkpoint.rs
+@@ -353,3 +353,145 @@ fn active_neighbors_from_checkpoint_follow_journal_tail_and_older_canon() {
+     assert_eq!(replayed.replayed_commits(), writer.latest_tx().0);
+     verify(&replayed);
+ }
++
++#[test]
++fn cumulative_delta_matches_replay_and_falls_back() {
++    use std::process::Command;
++    const CHILD: &str = "KALA_RESEARCH_CHECKPOINT_CASE";
++    if let Some(dir) = std::env::var_os(CHILD) {
++        let path = std::path::PathBuf::from(dir).join("world.kala");
++        let action = std::env::var("KALA_RESEARCH_ACTION").unwrap();
++        if action == "damaged-journal" {
++            assert!(World::open_read_only(&path).is_err());
++            return;
++        }
++        let world = World::open_read_only(&path).unwrap();
++        match action.as_str() {
++            "save" => {
++                world.checkpoint().unwrap();
++            }
++            action => {
++                let expected: u64 = action.parse().unwrap();
++                assert_eq!(world.replayed_commits(), expected);
++                let copy = path.with_extension("reference");
++                fs::copy(&path, &copy).unwrap();
++                let reference = World::open_read_only(&copy).unwrap();
++                assert_eq!(world.index_dump(), reference.index_dump());
++                assert_eq!(
++                    world.entries().collect::<Vec<_>>(),
++                    reference.entries().collect::<Vec<_>>()
++                );
++                let a = world.entity_by_handle("a").unwrap();
++                for n in 0..=reference.latest_tx().0 {
++                    let canon = TxId(n);
++                    assert_eq!(
++                        world.at_canon(canon).latest_tick(),
++                        reference.at_canon(canon).latest_tick()
++                    );
++                    if canon == TxId(0) {
++                        assert!(matches!(
++                            world.at_canon(canon).as_of(a, "name", Tick(0)),
++                            Err(kala_core::Error::UnknownEntity(_))
++                        ));
++                        continue;
++                    }
++                    for tick in [-45, 0, 100] {
++                        assert_eq!(
++                            world.at_canon(canon).as_of(a, "name", Tick(tick)).unwrap(),
++                            reference
++                                .at_canon(canon)
++                                .as_of(a, "name", Tick(tick))
++                                .unwrap()
++                        );
++                    }
++                }
++                // Re-encode every section, including planner counts, as a full
++                // checkpoint. Doctor compares the result with semantic replay.
++                if expected <= 1 {
++                    world.checkpoint().unwrap();
++                    assert!(World::invalid_checkpoints(&path).unwrap().is_empty());
++                    let flat = path.with_extension("kala.checkpoint.1");
++                    let saved = path.with_extension("first-full");
++                    if !saved.exists() {
++                        fs::copy(&flat, &saved).unwrap();
++                    }
++                    fs::remove_file(flat).unwrap();
++                }
++            }
++        }
++        return;
++    }
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("world.kala");
++    let run = |action: &str| {
++        let mut cmd = Command::new(std::env::current_exe().unwrap());
++        let mode = if action == "save" {
++            "KALA_EXPERIMENT_DELTA_WRITE"
++        } else {
++            "KALA_EXPERIMENT_DELTA_READ"
++        };
++        let status = cmd
++            .args(["--exact", "cumulative_delta_matches_replay_and_falls_back"])
++            .env(CHILD, dir.path())
++            .env("KALA_RESEARCH_ACTION", action)
++            .env(mode, "1")
++            .status()
++            .unwrap();
++        assert!(status.success());
++    };
++    let mut world = load_fixture_to(SEED, &path).unwrap();
++    let a = world.entity_by_handle("a").unwrap();
++    let b = world.entity_by_handle("b").unwrap();
++    let old = world
++        .assert(a, "name", Value::Str("Peak".into()), Some(Tick(250)))
++        .unwrap()
++        .entries[0];
++    world.checkpoint().unwrap();
++    let base = world.latest_tx();
++    world.correct(old, Correction::Delete).unwrap();
++    let after_delete = fs::metadata(&path).unwrap().len() as usize;
++    world
++        .retract(a, "knows", Value::Ref(b), Some(Tick(10)))
++        .unwrap();
++    run("save");
++    run("0");
++    let c = world.create_entity("PERSON", Some("c")).unwrap();
++    world
++        .assert(a, "knows", Value::Ref(c), Some(Tick(20)))
++        .unwrap();
++    world
++        .assert(
++            a,
++            "note",
++            Value::Str("new unindexed value".into()),
++            Some(Tick(30)),
++        )
++        .unwrap();
++    run("save");
++    run("0");
++    world
++        .assert(a, "name", Value::Str("Tail".into()), Some(Tick(60)))
++        .unwrap();
++    run("1");
++    // Damage a committed record covered by the delta, after the good base.
++    let journal = fs::read(&path).unwrap();
++    let mut damaged = journal.clone();
++    damaged[after_delete - 1] ^= 1;
++    fs::write(&path, damaged).unwrap();
++    run("damaged-journal");
++    fs::write(&path, journal).unwrap();
++    let delta = path.with_extension("kala.research-delta");
++    let good = fs::read(&delta).unwrap();
++    fs::write(&delta, &good[..good.len() - 1]).unwrap();
++    run(&(world.latest_tx().0 - base.0).to_string());
++    fs::write(&delta, good).unwrap();
++    // Replace the base with a different verified full snapshot of the same
++    // journal. The old cumulative delta cannot apply to this new anchor.
++    let slot = path.with_extension("kala.checkpoint.0");
++    fs::rename(path.with_extension("first-full"), &slot).unwrap();
++    run(&(world.latest_tx().0 - base.0 - 2).to_string());
++    run("save");
++    run("0");
++    fs::remove_file(slot).unwrap();
++    run(&world.latest_tx().0.to_string());
++}
