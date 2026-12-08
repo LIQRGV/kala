@@ -1,100 +1,317 @@
-//! Periodic derived-index maintenance for writable account servers.
-use crate::{log::logln, registry::Registry, server::ServerConfig};
+//! Commit signals and a periodic check for out-of-process changes. Each world
+//! has at most one active snapshot builder; clean worlds cost no idle thread.
+use crate::{
+    log::logln,
+    registry::{Database, Registry},
+    server::ServerConfig,
+};
 use kala_core::World;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, atomic::Ordering, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+enum Event {
+    Check(Arc<Database>),
+    Finished(Arc<Database>),
+    Stop,
+}
+
+#[derive(Clone)]
+pub(crate) struct Signals(mpsc::Sender<Event>);
+impl Signals {
+    pub(crate) fn check(&self, db: &Arc<Database>) {
+        let _ = self.0.send(Event::Check(db.clone()));
+    }
+}
+
+// Each builder holds a second world in memory. Allow different worlds to
+// progress concurrently while bounding aggregate open handles.
+const MAX_BUILDERS: usize = 2;
+
 struct Schedule {
     size: u64,
     interval: Duration,
-    dirty: HashMap<PathBuf, Dirty>,
+    percent: u8,
+    dirty: HashMap<PathBuf, Instant>,
+    retry: HashMap<PathBuf, Instant>,
+    running: HashMap<PathBuf, JoinHandle<Result<bool, kala_core::Error>>>,
+    signals: Signals,
+    queue: VecDeque<Arc<Database>>,
+    queued: HashSet<PathBuf>,
 }
 
-struct Dirty {
-    since: Instant,
-    retry_after: Instant,
+fn save(path: &Path, percent: u8) -> Result<u64, kala_core::Error> {
+    World::open_read_only(path)?.checkpoint_incremental(percent)
 }
 
 impl Schedule {
-    fn check(&mut self, path: &Path, shutdown: bool) {
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            return;
-        };
-        if !meta.is_file() {
-            return;
+    fn due(&mut self, db: &Database, shutdown: bool) -> Option<u64> {
+        let path = &db.path;
+        if self.running.contains_key(path)
+            || self.queued.contains(path)
+            || (!shutdown && self.retry.get(path).is_some_and(|at| Instant::now() < *at))
+        {
+            return None;
+        }
+        if !fs::symlink_metadata(path).ok()?.is_file() {
+            return None;
         }
         let covered = World::checkpoint_offset(path).unwrap_or(0);
-        if covered == meta.len() {
+        let threshold = covered.saturating_add(self.size);
+        db.checkpoint_due.store(threshold, Ordering::Relaxed);
+        // Arm before observing the length. A simultaneous crossing is either
+        // in this sample or sends a new signal.
+        let len = fs::symlink_metadata(path).ok()?.len();
+        if covered == len {
             self.dirty.remove(path);
+            return None;
+        }
+        let since = self.dirty.entry(path.clone()).or_insert_with(Instant::now);
+        (shutdown || len >= threshold || since.elapsed() >= self.interval).then_some(covered)
+    }
+
+    fn check(&mut self, db: Arc<Database>) {
+        let Some(start) = self.due(&db, false) else {
+            return;
+        };
+        db.checkpoint_due.store(u64::MAX, Ordering::Relaxed);
+        if self.running.len() >= MAX_BUILDERS {
+            self.queued.insert(db.path.clone());
+            self.queue.push_back(db);
             return;
         }
-        let now = Instant::now();
-        let dirty = self.dirty.entry(path.to_owned()).or_insert(Dirty {
-            since: now,
-            retry_after: now,
-        });
-        if !shutdown
-            && (now < dirty.retry_after
-                || (meta.len().saturating_sub(covered) < self.size
-                    && dirty.since.elapsed() < self.interval))
-        {
-            return;
-        }
-        match World::open_read_only(path).and_then(|w| w.checkpoint()) {
-            Ok(_) => {
-                self.dirty.remove(path);
+        let signals = self.signals.clone();
+        let path = db.path.clone();
+        let percent = self.percent;
+        // Notify on unwind too, so a failed builder releases its world slot.
+        struct Done(Arc<Database>, Signals);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                let _ = self.1.0.send(Event::Finished(self.0.clone()));
             }
-            Err(_) => {
-                logln!("event=checkpoint_failed world={:?}", path.file_name());
-                dirty.retry_after = Instant::now() + Duration::from_secs(60);
+        }
+        match thread::Builder::new()
+            .name("kala-world-checkpoint".into())
+            .spawn(move || {
+                let done = Done(db, signals);
+                save(&done.0.path, percent).map(|end| end > start)
+            }) {
+            Ok(job) => {
+                self.running.insert(path, job);
+            }
+            Err(_) => self.failed(&path),
+        }
+    }
+
+    fn failed(&mut self, path: &Path) {
+        logln!("event=checkpoint_failed world={:?}", path.file_name());
+        self.retry
+            .insert(path.to_owned(), Instant::now() + Duration::from_secs(60));
+    }
+
+    fn finish(&mut self, path: &Path) {
+        if let Some(job) = self.running.remove(path) {
+            match job.join() {
+                Ok(Ok(true)) => {
+                    self.dirty.remove(path);
+                    self.retry.remove(path);
+                }
+                // Uncommitted or torn bytes can keep the file above the size
+                // threshold without moving its durable tip. Avoid a tight loop.
+                Ok(Ok(false)) | Ok(Err(kala_core::Error::LogDiverged)) => {
+                    self.retry
+                        .insert(path.to_owned(), Instant::now() + Duration::from_secs(1));
+                }
+                _ => self.failed(path),
             }
         }
     }
 }
 
 pub(crate) struct Worker {
-    stop: mpsc::Sender<()>,
-    thread: JoinHandle<()>,
+    signals: Signals,
+    thread: Option<JoinHandle<()>>,
 }
-
 impl Worker {
     pub fn start(registry: Arc<Registry>, config: &ServerConfig) -> io::Result<Self> {
-        let (stop, signal) = mpsc::channel();
+        Self::with_sweep(registry, config, Duration::from_secs(1))
+    }
+
+    fn with_sweep(
+        registry: Arc<Registry>,
+        config: &ServerConfig,
+        sweep_period: Duration,
+    ) -> io::Result<Self> {
+        let (send, receive) = mpsc::channel();
+        let signals = Signals(send);
         let mut schedule = Schedule {
             size: config.checkpoint_log_size,
             interval: config.checkpoint_interval,
+            percent: config.checkpoint_delta_percent,
             dirty: HashMap::new(),
+            retry: HashMap::new(),
+            running: HashMap::new(),
+            queue: VecDeque::new(),
+            queued: HashSet::new(),
+            signals: signals.clone(),
         };
         let flush = config.checkpoint_on_shutdown;
         let thread = thread::Builder::new()
             .name("kala-checkpoint".into())
             .spawn(move || {
-                while let Err(mpsc::RecvTimeoutError::Timeout) =
-                    signal.recv_timeout(Duration::from_secs(1))
-                {
-                    for path in registry.checkpoint_paths() {
-                        schedule.check(&path, false);
+                *registry
+                    .checkpoints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(schedule.signals.clone());
+                let mut sweep = Instant::now();
+                loop {
+                    if Instant::now() >= sweep {
+                        for db in registry.checkpoint_databases() {
+                            schedule.check(db);
+                        }
+                        sweep = Instant::now() + sweep_period;
+                    }
+                    match receive.recv_timeout(sweep.saturating_duration_since(Instant::now())) {
+                        Ok(Event::Check(db)) => schedule.check(db),
+                        Ok(Event::Finished(db)) => {
+                            schedule.finish(&db.path);
+                            while schedule.running.len() < MAX_BUILDERS
+                                && let Some(next) = schedule.queue.pop_front()
+                            {
+                                schedule.queued.remove(&next.path);
+                                schedule.check(next);
+                            }
+                            schedule.check(db);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                *registry
+                    .checkpoints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                for path in schedule.running.keys().cloned().collect::<Vec<_>>() {
+                    schedule.finish(&path);
+                }
+                schedule.queued.clear();
                 if flush {
-                    for path in registry.checkpoint_paths() {
-                        schedule.check(&path, true);
+                    for db in registry.checkpoint_databases() {
+                        if schedule.due(&db, true).is_some()
+                            && save(&db.path, schedule.percent).is_err()
+                        {
+                            schedule.failed(&db.path);
+                        }
                     }
                 }
             })?;
-        Ok(Self { stop, thread })
+        Ok(Self {
+            signals,
+            thread: Some(thread),
+        })
     }
 
-    pub fn finish(self) -> io::Result<()> {
-        let _ = self.stop.send(());
-        self.thread
+    pub fn finish(mut self) -> io::Result<()> {
+        self.stop()
+    }
+    fn stop(&mut self) -> io::Result<()> {
+        let Some(thread) = self.thread.take() else {
+            return Ok(());
+        };
+        let _ = self.signals.0.send(Event::Stop);
+        thread
             .join()
-            .map_err(|_| io::Error::other("checkpoint worker panicked"))
+            .map_err(|_| io::Error::other("checkpoint scheduler panicked"))
     }
 }
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::SystemDb;
+    use kala_core::{Tick, Value};
+    use kala_fixture::load_fixture_to;
+
+    const SEED: &str = include_str!("../../kala-core/tests/fixtures/varrow.yaml");
+
+    fn wait_for(mut condition: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < until, "checkpoint deadline exceeded");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn commit_signals_only_on_crossing_and_another_world_can_checkpoint_while_one_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("varrow.kala");
+        let blocked = dir.path().join("blocked.kala");
+        let w = load_fixture_to(SEED, &path).unwrap();
+        let base = w.checkpoint().unwrap();
+        let lock = load_fixture_to(SEED, &blocked)
+            .unwrap()
+            .into_locked_transaction()
+            .unwrap();
+        let registry = Arc::new(Registry::open(dir.path(), None, SystemDb::Serve).unwrap());
+        let config = ServerConfig {
+            checkpoint_log_size: 512,
+            checkpoint_on_shutdown: false,
+            ..ServerConfig::default()
+        };
+        // After the startup sweep only a commit signal can schedule new work
+        // within this test's deadline.
+        let worker =
+            Worker::with_sweep(registry.clone(), &config, Duration::from_secs(3600)).unwrap();
+        let db = registry
+            .checkpoint_databases()
+            .into_iter()
+            .find(|db| db.path == path)
+            .unwrap();
+        wait_for(|| db.checkpoint_due.load(Ordering::Relaxed) == base + 512);
+        let mut writes = 0;
+        let end = loop {
+            writes += 1;
+            let end = registry
+                .write("varrow", Duration::from_secs(2), 0, |w| {
+                    let greg = w.entity_by_handle("greg").unwrap();
+                    w.assert(
+                        greg,
+                        "alias",
+                        Value::Str(format!("test-{writes}")),
+                        Some(Tick(900 + writes)),
+                    )
+                    .unwrap();
+                    Ok(w.chain_tip().unwrap().end)
+                })
+                .unwrap();
+            if end >= base + 512 {
+                break end;
+            }
+            assert_eq!(World::checkpoint_offset(&path), Some(base));
+        };
+        wait_for(|| World::checkpoint_offset(&path) == Some(end));
+        assert_eq!(
+            &fs::read(path.with_extension("kala.checkpoint.1")).unwrap()[..8],
+            b"KALADL01"
+        );
+        assert_eq!(World::checkpoint_offset(&blocked), None);
+        drop(lock);
+        worker.finish().unwrap();
+        assert!(World::checkpoint_offset(&blocked).is_some());
+    }
+}
+
+#[cfg(test)]
+mod publication_benchmark;

@@ -1054,7 +1054,8 @@ and explicit flags.
 
 | Setting | Default | Unit or accepted values |
 | --- | --- | --- |
-| `checkpoint-log-size` | 67108864 | Positive byte count of journal growth |
+| `checkpoint-log-size` | 67108864 | Positive byte count of growth since the latest checkpoint |
+| `checkpoint-delta-percent` | 25 | Maximum cumulative delta file size as a percentage of its full base, 1–100 |
 | `checkpoint-interval` | 900 | Positive number of seconds while a world has new data |
 | `checkpoint-on-shutdown` | true | true or false |
 | `max-write-rows` | 10000 | Rows per write statement |
@@ -1064,8 +1065,13 @@ and explicit flags.
 | `replication` | none | none or async-standby |
 
 Write limits can be lowered to any positive value up to the default.
-A writable accounts server checks for journal growth in the background. It also
-checks dirty worlds after closing client sessions on graceful shutdown. The two
+A writable accounts server signals a background worker when a commit crosses
+the growth threshold. External writes and the dirty-world interval are checked
+periodically. Each world can have one active builder, with two active across
+the server. Additional worlds wait in arrival order. Saving a small cumulative
+delta reuses the last full base. Exceeding the percentage limit rotates to a
+new full base. The server also checks dirty worlds after closing client
+sessions on graceful shutdown when configured to flush. The two
 checkpoint files beside each journal are disposable. Keep the journal for
 history and recovery. A cold open still validates the journal bytes.
 

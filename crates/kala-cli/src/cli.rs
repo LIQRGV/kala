@@ -300,6 +300,9 @@ pub struct ServeArgs {
     /// Journal growth in bytes to trigger a checkpoint.
     #[arg(long)]
     pub checkpoint_log_size: Option<u64>,
+    /// Maximum cumulative delta as a percentage of the full checkpoint.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+    pub checkpoint_delta_percent: Option<u8>,
     /// Checkpoint interval in seconds for dirty worlds.
     #[arg(long)]
     pub checkpoint_interval: Option<u64>,

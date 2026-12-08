@@ -43,6 +43,9 @@ pub fn run(args: &ServeArgs) -> Result<String, CliError> {
         max_transaction_bytes: args
             .max_transaction_bytes
             .unwrap_or(settings.max_transaction_bytes),
+        checkpoint_delta_percent: args
+            .checkpoint_delta_percent
+            .unwrap_or(settings.checkpoint_delta_percent),
         checkpoint_log_size: args
             .checkpoint_log_size
             .unwrap_or(settings.checkpoint_log_size),
