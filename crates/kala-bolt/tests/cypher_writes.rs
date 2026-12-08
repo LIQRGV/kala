@@ -1878,3 +1878,20 @@ fn id_shaped_handles_through_bolt_preserve_the_world() {
         refused(&mut client, &query, params, "CHARACTER#99");
     }
 }
+
+#[test]
+fn indexed_property_endpoints_see_staged_writes_and_commit_one_edge() {
+    let server = writable_server();
+    let mut client = Client::ready(&server);
+    begin(&mut client);
+    client.query("CREATE (:CHARACTER {kala_handle:'seek_a', name:'Source'})");
+    client.query("CREATE (:CHARACTER {kala_handle:'seek_b', name:'Target'})");
+    client.query("MATCH (a:CHARACTER {name:'Source'}), (b:CHARACTER {name:'Target'}) CREATE (a)-[:present]->(b)");
+    let read = "MATCH (a:CHARACTER {name:'Source'})-[:present]->(b) RETURN b.name";
+    assert_eq!(client.query(read), vec![vec![string("Target")]]);
+    commit(&mut client);
+    assert_eq!(
+        Client::ready(&server).query(read),
+        vec![vec![string("Target")]]
+    );
+}

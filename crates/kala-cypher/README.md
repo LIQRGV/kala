@@ -141,6 +141,18 @@ put the handle in the property map. `handle` is ordinary data. Unknown labels/ty
 including names not yet defined at the requested canon. Name resolution uses
 the latest name table, as elsewhere in Kala.
 
+For a mandatory MATCH, an equality on an indexed, cardinality-one scalar
+property can bind the starting node before a traversal. A map such as
+`(p:Person {id: $id})` or an equality such as `WHERE p.id = $id` uses the
+existing value index. A later pattern can probe it once per incoming row:
+`MATCH (a:Person), (c:City) WHERE a.cityId = c.id RETURN a, c`.
+EXPLAIN shows `Row seek ?c.id via value index = ?a.cityId@latest @latest`;
+the two times are the source property's binding tick and the target lookup
+tick. Nonunique values return each matching node. The executor checks the
+actual property value at the pinned canon, including overlaps. Keys such
+as lists or mixed numeric types that require Cypher comparison take a scan
+path. OPTIONAL MATCH retains its existing evaluation order.
+
 ## Results and NULL
 
 | Behavior | Cypher | Datalog |

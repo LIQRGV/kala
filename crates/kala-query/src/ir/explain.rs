@@ -227,6 +227,22 @@ fn row_text(action: &crate::RowAction, world: &World, out: &mut String) {
                 bag_aggregate_text(a.function, a.distinct, a.argument.as_ref(), world, out);
             }
         }
+        RowAction::NodeByProperty {
+            var,
+            key,
+            value,
+            tick,
+            ..
+        } => {
+            out.push_str("seek ");
+            out.push_str(&var_text(var));
+            out.push('.');
+            push_name(out, key);
+            out.push_str(" via value index = ");
+            expr_text(value, world, 0, out);
+            out.push_str(" @");
+            out.push_str(&tick_text(tick));
+        }
         RowAction::NodeByHandle { var, handle } => {
             out.push_str("seek ");
             out.push_str(&var_text(var));

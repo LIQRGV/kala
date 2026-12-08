@@ -1,4 +1,5 @@
 //! Bind names and per-clause ticks, then emit the shared logical operators.
+mod property_seek;
 use crate::{CypherError, ErrorKind, ast::*};
 use kala_core::{Tick, Value, ValueType, World};
 use kala_query::{
@@ -280,6 +281,40 @@ impl Compiler<'_> {
         }
         Ok(())
     }
+    /// Infer binding types the same way for an index probe and a residual comparison.
+    fn property_input(&mut self, key: &str, value: &Expr<String>) -> Result<Expr, CypherError> {
+        let parameter = match value {
+            Expr::Param(p) => Some(p.clone()),
+            Expr::Var(v) => self.unwind_params.get(v).cloned(),
+            _ => None,
+        };
+        if let Some(p) = parameter {
+            let kind = if key == "kala_handle" {
+                ParamKind::Value(ValueType::Str)
+            } else {
+                self.world
+                    .attribute(key)
+                    .map_or(ParamKind::Scalar, |d| ParamKind::Value(d.value_type))
+            };
+            self.param(&p, kind)?;
+        }
+        if let Expr::RowField {
+            parameter,
+            key: field,
+            ..
+        } = value
+        {
+            let ty = if key == "kala_handle" {
+                Some(ValueType::Str)
+            } else {
+                self.world.attribute(key).map(|d| d.value_type)
+            };
+            if let Some(ty) = ty {
+                self.field(parameter, field, ty)?;
+            }
+        }
+        self.expr(value)
+    }
     fn property_map(
         &mut self,
         var: &Var,
@@ -287,37 +322,7 @@ impl Compiler<'_> {
         props: &[(String, Expr<String>)],
     ) -> Result<(), CypherError> {
         for (key, value) in props {
-            let parameter = match value {
-                Expr::Param(p) => Some(p.clone()),
-                Expr::Var(v) => self.unwind_params.get(v).cloned(),
-                _ => None,
-            };
-            if let Some(p) = parameter {
-                let kind = if key == "kala_handle" {
-                    ParamKind::Value(ValueType::Str)
-                } else {
-                    self.world
-                        .attribute(key)
-                        .map_or(ParamKind::Scalar, |d| ParamKind::Value(d.value_type))
-                };
-                self.param(&p, kind)?;
-            }
-            if let Expr::RowField {
-                parameter,
-                key: field,
-                ..
-            } = value
-            {
-                let ty = if key == "kala_handle" {
-                    Some(ValueType::Str)
-                } else {
-                    self.world.attribute(key).map(|d| d.value_type)
-                };
-                if let Some(ty) = ty {
-                    self.field(parameter, field, ty)?;
-                }
-            }
-            let rhs = self.expr(value)?;
+            let rhs = self.property_input(key, value)?;
             self.row(RowAction::Select(Expr::Compare(
                 CmpOp::Eq,
                 Box::new(Expr::Property {
@@ -650,8 +655,9 @@ impl Compiler<'_> {
             },
             previous_edges: Vec::new(),
         };
+        let predicate = m.predicate.as_ref().filter(|e| self.seekable_where(m, e));
         for path in &m.paths {
-            self.path(path, &mut scope)?;
+            self.path(path, &mut scope, m.optional, predicate)?;
         }
         if let Some(e) = &m.predicate {
             let e = self.expr(e)?;
@@ -785,16 +791,52 @@ impl Compiler<'_> {
             _ => Ok(None),
         }
     }
-    /// One path: bind its node variables, seek nodes named by handle, expand
+    /// One path: bind its node variables, choose an index when possible, expand
     /// each edge, then scan and filter the nodes.
-    fn path(&mut self, path: &Path, scope: &mut MatchScope) -> Result<(), CypherError> {
+    fn path(
+        &mut self,
+        path: &Path,
+        scope: &mut MatchScope,
+        optional: bool,
+        predicate: Option<&Expr<String>>,
+    ) -> Result<(), CypherError> {
         let vars = path
             .nodes
             .iter()
             .map(|n| self.bind_name(&n.name, &scope.tick, false))
             .collect::<Result<Vec<_>, _>>()?;
-        let checked = self.loose_node_checks(path, &vars, &scope.tick);
-        let handles = self.handle_lookups(path, &vars)?;
+        let mut checked = self.loose_node_checks(path, &vars, &scope.tick);
+        let mut consumed = self.handle_lookups(path, &vars)?;
+        if !optional {
+            if let Some((pos, map_index)) =
+                self.property_seek(path, &vars, &scope.tick, predicate)?
+            {
+                checked.insert(pos);
+                if let Some(i) = map_index {
+                    consumed.insert((pos, i));
+                }
+            }
+            // Only push filters on nodes already bound before the first hop.
+            // A property referring to a later variable stays after expansion.
+            for (pos, (node, var)) in path.nodes.iter().zip(&vars).enumerate() {
+                if !self.bound.contains(var) {
+                    continue;
+                }
+                if !node.labels.is_empty() && checked.insert(pos) {
+                    self.row(RowAction::Nodes {
+                        var: var.clone(),
+                        labels: node.labels.clone(),
+                        tick: scope.tick.clone(),
+                    });
+                }
+                for (i, prop) in node.props.iter().enumerate() {
+                    if !consumed.contains(&(pos, i)) && self.lookup_input(&prop.1) {
+                        self.property_map(var, &scope.tick, std::slice::from_ref(prop))?;
+                        consumed.insert((pos, i));
+                    }
+                }
+            }
+        }
         let mut segments = Vec::new();
         for (i, edge) in path.edges.iter().enumerate() {
             if let Some((min, max)) = edge.bounds {
@@ -854,7 +896,7 @@ impl Compiler<'_> {
                 segments.push(r);
             }
         }
-        self.node_filters(path, &vars, &handles, &checked, &scope.tick)?;
+        self.node_filters(path, &vars, &consumed, &checked, &scope.tick)?;
         if let Some(name) = &path.name {
             if self.bindings.contains_key(name) {
                 return Err(self.error("path variable already declared"));

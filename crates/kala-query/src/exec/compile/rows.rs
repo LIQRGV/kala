@@ -169,6 +169,30 @@ impl Compiler<'_, '_> {
                     .collect();
                 RowAction::Group { keys, aggregates }
             }
+            RowAction::NodeByProperty {
+                var,
+                key,
+                value,
+                labels,
+                tick,
+                allow_edges,
+            } => {
+                let value = self.row_expr(value, &bound, 0)?;
+                let var = self.slots.slot(var);
+                if !bound.insert(var) {
+                    return Err(QueryError::Plan(
+                        "property seek needs a new variable".into(),
+                    ));
+                }
+                RowAction::NodeByProperty {
+                    var,
+                    key: key.clone(),
+                    value,
+                    labels: labels.clone(),
+                    tick: self.row_tick(tick)?,
+                    allow_edges: *allow_edges,
+                }
+            }
             RowAction::NodeByHandle { var, handle } => {
                 let handle = match self.slots.get(handle) {
                     Some(s) if bound.contains(&s) => s,

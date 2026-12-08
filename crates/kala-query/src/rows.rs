@@ -161,6 +161,16 @@ pub enum RowAction<V = Var, C = Value> {
         keys: Vec<V>,
         aggregates: Vec<BagAggregate<V, C>>,
     },
+    /// Seek a previously unbound pattern variable by Cypher property equality.
+    /// A fixed relationship endpoint can itself be an edge when unlabelled.
+    NodeByProperty {
+        var: V,
+        key: String,
+        value: Expr<V, C>,
+        labels: Vec<String>,
+        tick: TickSource,
+        allow_edges: bool,
+    },
     /// Seek the node whose handle is the bound value `handle`. NULL, a
     /// non-string or a string that is nobody's handle matches nothing; a
     /// `var` that is already bound must be that node.
@@ -222,6 +232,15 @@ impl<V, C> RowAction<V, C> {
                     if let Some(e) = &a.argument {
                         e.attributes(out);
                     }
+                }
+            }
+            Self::NodeByProperty {
+                key, value, labels, ..
+            } => {
+                out.push(key);
+                value.attributes(out);
+                if !labels.is_empty() {
+                    out.push("label");
                 }
             }
             Self::Nodes { labels, .. } => {

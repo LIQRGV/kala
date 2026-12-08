@@ -204,6 +204,16 @@ impl Exec<'_, '_> {
     /// Every entity whose `name` is the (non-ref) value `v` at `t`, paired
     /// with it (one `lookup` read, memoized).
     fn entities_with_value(&mut self, v: &Val, name: &str, t: Tick) -> Result<Pairs, QueryError> {
+        let ids = self.value_holders(v, name, t)?;
+        Ok(ids.iter().map(|&x| (x, v.clone())).collect())
+    }
+
+    pub(super) fn value_holders(
+        &mut self,
+        v: &Val,
+        name: &str,
+        t: Tick,
+    ) -> Result<Rc<[EntityId]>, QueryError> {
         let key = (v.clone(), t);
         let memo = self.budget.memo(name);
         let found = match memo.and_then(|m| m.lookup.get(&key)) {
@@ -222,7 +232,7 @@ impl Exec<'_, '_> {
                 found
             }
         };
-        Ok(found.iter().map(|&x| (x, v.clone())).collect())
+        Ok(found)
     }
 
     /// The pairs of the scan of `name` at `t` (`scanned`, else the query's

@@ -35,7 +35,7 @@ impl Reads {
                     ..
                 } => reads.definitions = true,
                 Op::Row { action, .. } => match action {
-                    RowAction::Nodes { labels, .. } => {
+                    RowAction::Nodes { labels, .. } | RowAction::NodeByProperty { labels, .. } => {
                         let types: Vec<_> = labels
                             .iter()
                             .filter(|l| world.node_types().any(|t| t == l.as_str()))

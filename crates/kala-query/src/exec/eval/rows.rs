@@ -265,6 +265,60 @@ impl Exec<'_, '_> {
                         self.budget.emit(&mut out, row)?;
                     }
                 }
+                RowAction::NodeByProperty {
+                    var,
+                    key,
+                    value,
+                    labels,
+                    tick: t,
+                    allow_edges,
+                } => {
+                    let t = tick(t);
+                    let schema = self.world.at_canon(self.view.canon());
+                    let Ok((def, inverse)) = schema.resolve_attribute(key) else {
+                        continue;
+                    };
+                    let wanted = self.expression(value, &row)?;
+                    if matches!(wanted, Val::Null) {
+                        continue;
+                    }
+
+                    let mut candidate = |this: &mut Self, id: EntityId| -> Result<(), QueryError> {
+                        this.budget.step(1)?;
+                        if !(*allow_edges && labels.is_empty() && id.is_edge())
+                            && !this.node_labels(id, labels, t)?
+                        {
+                            return Ok(());
+                        }
+                        // Index membership alone doesn't prove scalar equality: an
+                        // overlapping assertion can make the Cypher property a list.
+                        let stored = this.property(id, key, t)?;
+                        if equal(&stored, &wanted, &mut this.budget)? == Some(true) {
+                            let mut r = row.clone();
+                            r[*var] = Some(Val::Ref(id));
+                            this.budget.emit(&mut out, r)?;
+                        }
+                        Ok(())
+                    };
+                    if !inverse
+                        && def.indexed
+                        && def.value_type != ValueType::Ref
+                        && wanted.kind() == crate::exec::val::ValKind::Value(def.value_type)
+                        && !matches!(wanted, Val::F64(f) if f.is_nan())
+                    {
+                        for &id in self.value_holders(&wanted, key, t)?.iter() {
+                            candidate(self, id)?;
+                        }
+                    } else {
+                        // Whole-list equality and cross-type numeric comparisons use
+                        // Cypher's ordinary property value. Absent properties are NULL.
+                        let facts = self.scan(key, t)?;
+                        for group in facts.chunk_by(|a, b| a.0 == b.0) {
+                            self.budget.step(group.len() as u64)?;
+                            candidate(self, group[0].0)?;
+                        }
+                    }
+                }
                 RowAction::Nodes {
                     var,
                     labels,
