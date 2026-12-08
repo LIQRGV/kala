@@ -12,7 +12,18 @@
 /docs
 
 CLAUDE.md
+/AGENTS.md
 
 # Optional Python driver E2E environment and bytecode
 /e2e/.venv/
 __pycache__/
+
+# Machine-local access records
+/.agent-private/
+
+# Project-local role definitions and registrations
+/agent-roles/
+/agent-role-adapters.json
+/.claude/agents
+/.openclaude/agents
+/.codex/agents/
