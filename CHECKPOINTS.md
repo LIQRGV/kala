@@ -62,3 +62,13 @@ In the paced run on the same host, all ten checkpoints succeeded. These are medi
 The campaign windows contain few writes, so their p95 values are effectively sample maxima. The large-world comparison shows nearly twice the peak process memory with the worker active.
 
 With unpaced writes, all ten recorded checkpoint samples completed. The median worker window was 4.17 s for the campaign and 3.14 s for the large world. The large-world windows ranged from 1.90 to 7.39 s. An initial unpaced pilot stopped with `WorldLocked`, which prompted adding the status column. These runs associate writer saturation with slow checkpoint completion. The current timings group shared-lock and publication-lock waits together with the work done by `World::checkpoint`.
+
+## Full checkpoint and cumulative delta experiment
+
+The native baseline measures the first full snapshot, then compares publishing a new full generation with keeping the base and replaying 20 or 2,000 commits.
+
+```sh
+cargo run --release --locked -p kala-core --example cold_open -- --checkpoint-baseline
+```
+
+A research build persisted the derived index changes since a fixed base. On the 2,000-commit tail it wrote 0.61 MB in 50 ms, compared with 61.67 MB in 163 ms for a new full generation. Both opened in about 143 ms. The report includes the base-only control, writer measurements and the reproducible prototype. [Cumulative delta experiment](research/checkpoint-delta/README.md)
