@@ -112,14 +112,16 @@ fn sample(path: &Path, size: &str, run: &str) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let large = match args.as_slice() {
-        [flag] if flag == "--checkpoint-baseline" => return comparison::run(),
+        [flag] if flag == "--checkpoint-baseline" => return comparison::run(false),
+        [flag] if flag == "--checkpoint-comparison" => return comparison::run(true),
         [flag, mode, path, tail] if flag == "--checkpoint-sample" => {
             return comparison::sample(mode, Path::new(path), tail.parse()?);
         }
+        [flag] if flag == "--under-writes-delta" => return checkpoint_load::run(5, true),
         [] => false,
         [flag] if flag == "--large" => true,
-        [flag] if flag == "--under-writes" => return checkpoint_load::run(5),
-        [flag] if flag == "--under-writes-unpaced" => return checkpoint_load::run(0),
+        [flag] if flag == "--under-writes" => return checkpoint_load::run(5, false),
+        [flag] if flag == "--under-writes-unpaced" => return checkpoint_load::run(0, false),
         [flag, path, size, run] if flag == "--sample" => {
             return sample(Path::new(path), size, run);
         }
@@ -128,7 +130,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "use --large, --checkpoint-baseline, --under-writes, --under-writes-unpaced or no arguments".into(),
+                "use --large, --checkpoint-baseline, --checkpoint-comparison, --under-writes, --under-writes-delta, --under-writes-unpaced or no arguments".into(),
             );
         }
     };

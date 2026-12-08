@@ -34,7 +34,7 @@ fn name_at_tip(tail: usize) -> Result<&'static str> {
     match tail {
         0 => Ok("Captain"),
         20 => Ok("Admiral"),
-        2000 => Ok("Navigator"),
+        2000 | 2001 => Ok("Navigator"),
         _ => Err("unknown fixture stage".into()),
     }
 }
@@ -45,19 +45,35 @@ pub(super) fn sample(mode: &str, path: &Path, tail: usize) -> Result<()> {
     let open = start.elapsed().as_micros();
     let start = Instant::now();
     let saving = matches!(mode, "save-base" | "save-full");
+    if mode == "save-delta" {
+        world.checkpoint_incremental(25)?;
+    }
     if saving {
         world.checkpoint()?;
     }
-    let save = if saving {
+    let save = if saving || mode == "save-delta" {
         start.elapsed().as_micros()
     } else {
         0
     };
     let bytes = match mode {
         "save-base" => fs::metadata(cache(path, ".checkpoint.0"))?.len(),
-        "save-full" => fs::metadata(cache(path, ".checkpoint.1"))?.len(),
+        "save-full" | "save-delta" => fs::metadata(cache(path, ".checkpoint.1"))?.len(),
         _ => 0,
     };
+    if mode == "save-delta" {
+        use std::io::Read;
+        let mut magic = [0; 8];
+        fs::File::open(cache(path, ".checkpoint.1"))?.read_exact(&mut magic)?;
+        assert_eq!(
+            &magic,
+            if tail == 2001 {
+                b"KALACK04"
+            } else {
+                b"KALADL01"
+            }
+        );
+    }
     let guide = world.entity_by_handle("guide").ok_or("missing guide")?;
     let start = Instant::now();
     assert_eq!(
@@ -105,7 +121,7 @@ fn advance(path: &Path, from: usize, to: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run() -> Result<()> {
+pub(super) fn run(compare: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("large.kala");
     let base = generate(&path, LARGE.1, LARGE.2)?;
@@ -120,13 +136,37 @@ pub(super) fn run() -> Result<()> {
         }
     }
     let full = cache(&path, ".checkpoint.1");
-    for (from, to) in [(0, 20), (20, 2000)] {
-        advance(&path, from, to)?;
+    for (from, to) in [(0, 20), (20, 2000), (2000, 2001)] {
+        if to == 2001 {
+            if !compare {
+                break;
+            }
+            let mut writer = World::open(&path)?;
+            let guide = writer.entity_by_handle("guide").ok_or("missing guide")?;
+            writer.assert(
+                guide,
+                "note",
+                Value::Str("x".repeat(8 << 20)),
+                Some(Tick(150_000)),
+            )?;
+        } else {
+            advance(&path, from, to)?;
+        }
         for trial in 1..=5 {
             child(&path, "base-replay", to, trial, to as u64)?;
-            child(&path, "save-full", to, trial, to as u64)?;
-            child(&path, "open-full", to, trial, 0)?;
-            fs::remove_file(&full)?;
+            let order = if trial % 2 == 1 {
+                ["full", "delta"]
+            } else {
+                ["delta", "full"]
+            };
+            for kind in order {
+                if kind == "delta" && !compare {
+                    continue;
+                }
+                child(&path, &format!("save-{kind}"), to, trial, to as u64)?;
+                child(&path, &format!("open-{kind}"), to, trial, 0)?;
+                fs::remove_file(&full)?;
+            }
         }
     }
     Ok(())
