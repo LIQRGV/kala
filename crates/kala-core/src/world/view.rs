@@ -510,6 +510,92 @@ impl View<'_> {
         found
     }
 
+    /// Sorted, distinct holders of indexed scalar values in the given range.
+    /// Bounds compare stored values; `t` and this view's canon select visibility.
+    pub fn lookup_range(
+        &self,
+        attr: &str,
+        lower: Bound<&Value>,
+        upper: Bound<&Value>,
+        t: Tick,
+    ) -> Result<Vec<EntityId>, Error> {
+        let mut ids = std::collections::BTreeSet::new();
+        self.visit_range_holders(attr, lower, upper, t, |id| -> Result<(), Error> {
+            ids.insert(id);
+            Ok(())
+        })?;
+        Ok(ids.into_iter().collect())
+    }
+
+    pub(super) fn visit_range_holders<E: From<Error>>(
+        &self,
+        attr: &str,
+        lower: Bound<&Value>,
+        upper: Bound<&Value>,
+        t: Tick,
+        mut visit: impl FnMut(EntityId) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let id = *self
+            .world
+            .catalog
+            .attr_by_name
+            .get(attr)
+            .ok_or_else(|| Error::UnknownAttribute(attr.into()))?;
+        let def = self.require_definition(id)?;
+        if !def.indexed || def.value_type == ValueType::Ref {
+            return Err(Error::NotIndexed(attr.into()).into());
+        }
+        let prefix = key::v_value_prefix(id, &[]);
+        // Full V keys end in entity, inverted tick and inverted tx (24 bytes).
+        // Appending the maximum suffix places a bound after every holder of that value.
+        let boundary = |v: &Value, after: bool| -> Result<Vec<u8>, Error> {
+            check_type(attr, def, v)?;
+            let mut k = key::v_value_prefix(id, &v.encode()?);
+            if after {
+                k.extend_from_slice(&[0xff; 24]);
+            }
+            Ok(k)
+        };
+        let mut from = match lower {
+            Bound::Included(v) => Bound::Included(boundary(v, false)?),
+            Bound::Excluded(v) => Bound::Excluded(boundary(v, true)?),
+            Bound::Unbounded => Bound::Included(prefix.clone()),
+        };
+        let end = match upper {
+            Bound::Included(v) => Some(boundary(v, true)?),
+            Bound::Excluded(v) => Some(boundary(v, false)?),
+            Bound::Unbounded => None,
+        };
+        let ix = &self.world.indexes;
+        loop {
+            let start = from.as_ref().map(Vec::as_slice);
+            let next = if self.latest {
+                ix.v_latest.scan(start).next().map(|(k, _)| (k, 8))
+            } else {
+                ix.v_index.scan(start).next().map(|(k, _)| (k, 16))
+            };
+            let Some((k, suffix)) = next else { break };
+            if !self.work.add(1)
+                || !k.starts_with(&prefix)
+                || end.as_ref().is_some_and(|end| k > end.as_slice())
+            {
+                break;
+            }
+            let mut history = k[..k.len() - suffix].to_vec();
+            from = Bound::Excluded(key::past_value(&history));
+            let visible = if self.latest {
+                holds_latest(&ix.v_latest, &mut history, t, self.work)
+            } else {
+                holds(&[&ix.v_index], &mut history, t, self.canon, self.work)
+            };
+            if visible {
+                visit(key::v_prefix_entity(&history).expect("V history has entity"))?;
+            }
+        }
+        self.work.finish(Ok(()))?;
+        Ok(())
+    }
+
     /// Every entity for which `attr = v` holds at tick `t` in this canon,
     /// ascending by [`EntityId`], each once: "the entity named Edwin".
     ///

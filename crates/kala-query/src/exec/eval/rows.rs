@@ -94,6 +94,22 @@ fn compare(a: &Val, b: &Val, work: &mut crate::exec::val::CmpWork) -> Option<std
         _ => compare_scalar(a, b, work),
     }
 }
+fn ordered_predicate(
+    op: CmpOp,
+    a: &Val,
+    b: &Val,
+    budget: &mut Budget<'_>,
+) -> Result<Option<bool>, QueryError> {
+    let ordering = compare(a, b, &mut budget.cmp);
+    budget.charge_cmp()?;
+    Ok(ordering.map(|o| match op {
+        CmpOp::Lt => o.is_lt(),
+        CmpOp::Le => o.is_le(),
+        CmpOp::Gt => o.is_gt(),
+        CmpOp::Ge => o.is_ge(),
+        CmpOp::Eq | CmpOp::Ne => unreachable!("ordering predicate required"),
+    }))
+}
 fn compare_scalar(
     a: &Val,
     b: &Val,
@@ -266,6 +282,7 @@ impl Exec<'_, '_> {
                     }
                 }
                 RowAction::NodeByProperty {
+                    comparison,
                     var,
                     key,
                     value,
@@ -290,10 +307,14 @@ impl Exec<'_, '_> {
                         {
                             return Ok(());
                         }
-                        // Index membership alone doesn't prove scalar equality: an
-                        // overlapping assertion can make the Cypher property a list.
+                        // Overlapping assertions can make the actual property a list.
                         let stored = this.property(id, key, t)?;
-                        if equal(&stored, &wanted, &mut this.budget)? == Some(true) {
+                        let matches = if *comparison == CmpOp::Eq {
+                            equal(&stored, &wanted, &mut this.budget)?
+                        } else {
+                            ordered_predicate(*comparison, &stored, &wanted, &mut this.budget)?
+                        };
+                        if matches == Some(true) {
                             let mut r = row.clone();
                             r[*var] = Some(Val::Ref(id));
                             this.budget.emit(&mut out, r)?;
@@ -306,8 +327,48 @@ impl Exec<'_, '_> {
                         && wanted.kind() == crate::exec::val::ValKind::Value(def.value_type)
                         && !matches!(wanted, Val::F64(f) if f.is_nan())
                     {
-                        for &id in self.value_holders(&wanted, key, t)?.iter() {
-                            candidate(self, id)?;
+                        if *comparison == CmpOp::Eq {
+                            for &id in self.value_holders(&wanted, key, t)?.iter() {
+                                candidate(self, id)?;
+                            }
+                        } else {
+                            use std::ops::Bound::{Excluded, Included, Unbounded};
+                            let per_key = self.charge_bound_value(&wanted)?;
+                            let bound = value_of(&wanted);
+                            let (lo, hi) = match comparison {
+                                CmpOp::Lt => (Unbounded, Excluded(&bound)),
+                                CmpOp::Le => (Unbounded, Included(&bound)),
+                                CmpOp::Gt => (Excluded(&bound), Unbounded),
+                                CmpOp::Ge => (Included(&bound), Unbounded),
+                                _ => {
+                                    return Err(QueryError::Plan(
+                                        "invalid range comparison".into(),
+                                    ));
+                                }
+                            };
+                            // The sorted set preserves node scan order across distinct values.
+                            let mut ids = std::collections::BTreeSet::new();
+                            self.read_view();
+                            let view = *self.view;
+                            view.visit_range_holders(
+                                key,
+                                lo,
+                                hi,
+                                t,
+                                |id| -> Result<(), QueryError> {
+                                    if !ids.contains(&id) {
+                                        self.budget.charge_bytes(64)?;
+                                        ids.insert(id);
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                            self.charge_bound_read(per_key)?;
+                            let bytes = ids.len().saturating_mul(64);
+                            for id in ids {
+                                candidate(self, id)?;
+                            }
+                            self.budget.release_bytes(bytes);
                         }
                     } else {
                         // Whole-list equality and cross-type numeric comparisons use
@@ -347,10 +408,14 @@ impl Exec<'_, '_> {
                         let required_type = labels
                             .iter()
                             .find(|label| schema.entities_of_type(label).is_ok());
-                        for (name, _, _) in schema.node_type_definitions() {
-                            if required_type.is_some_and(|label| label != name) {
-                                continue;
-                            }
+                        let mut one = required_type.map(String::as_str).into_iter();
+                        let mut all = schema.node_type_definitions().map(|(name, _, _)| name);
+                        let names: &mut dyn Iterator<Item = &str> = if required_type.is_some() {
+                            &mut one
+                        } else {
+                            &mut all
+                        };
+                        for name in names {
                             self.budget.step(1)?;
                             for e in view.entities_of_type(name)? {
                                 let e = e?;
@@ -783,15 +848,7 @@ impl Exec<'_, '_> {
                             equal.map(|v| if *op == CmpOp::Ne { !v } else { v }),
                         ));
                     }
-                    let o = compare(&a, &b, &mut self.budget.cmp);
-                    self.budget.charge_cmp()?;
-                    bool_value(o.map(|o| match op {
-                        CmpOp::Lt => o.is_lt(),
-                        CmpOp::Le => o.is_le(),
-                        CmpOp::Gt => o.is_gt(),
-                        CmpOp::Ge => o.is_ge(),
-                        CmpOp::Eq | CmpOp::Ne => unreachable!("equality returned above"),
-                    }))
+                    bool_value(ordered_predicate(*op, &a, &b, &mut self.budget)?)
                 }
             }
         })

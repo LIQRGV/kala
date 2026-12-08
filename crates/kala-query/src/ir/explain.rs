@@ -228,6 +228,7 @@ fn row_text(action: &crate::RowAction, world: &World, out: &mut String) {
             }
         }
         RowAction::NodeByProperty {
+            comparison,
             var,
             key,
             value,
@@ -238,7 +239,9 @@ fn row_text(action: &crate::RowAction, world: &World, out: &mut String) {
             out.push_str(&var_text(var));
             out.push('.');
             push_name(out, key);
-            out.push_str(" via value index = ");
+            out.push_str(" via value index ");
+            out.push_str(comparison.symbol());
+            out.push(' ');
             expr_text(value, world, 0, out);
             out.push_str(" @");
             out.push_str(&tick_text(tick));

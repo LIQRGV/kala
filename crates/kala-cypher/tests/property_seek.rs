@@ -225,6 +225,20 @@ transactions:
     let expected = vec![vec![Datum::from(Value::Str("b".into()))]];
     assert_eq!(rows(&w, q, 100).unwrap(), expected);
     assert_eq!(rows(&w, scan, 100).unwrap(), expected);
+    assert!(
+        rows(&w, "MATCH (n) WHERE n.id <= 7 RETURN n", 100)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "MATCH (n)<-[:points]-(p) WHERE n.id <= 7 RETURN p.kala_handle",
+            100
+        )
+        .unwrap(),
+        expected
+    );
 }
 
 #[test]
@@ -254,5 +268,143 @@ fn declared_type_scan_skips_unrelated_nodes_under_budget() {
         .rows
         .len(),
         1
+    );
+}
+
+#[test]
+fn range_seek_matches_scan_at_historical_ticks_and_canons() {
+    let mut w = load_fixture(HISTORY).unwrap();
+    for _ in 0..24 {
+        w.create_entity("Person", None).unwrap();
+    }
+    for pred in [
+        "p.id < 8",
+        "8 > p.id",
+        "p.id <= $id",
+        "p.id >= 7",
+        "7 < p.id",
+        "p.id < 7.5",
+        "p.id <= 's'",
+        "p.id >= 0 AND p.id <= 7",
+    ] {
+        for at in [" AT TICK 0 CANON 2", " AT TICK 5", " AT TICK 0"] {
+            let q = format!("MATCH (p:Person){at} WHERE {pred} RETURN p");
+            // An equivalent double negation keeps the ordinary scan.
+            let scan = format!("MATCH (p:Person){at} WHERE NOT (NOT ({pred})) RETURN p");
+            assert_eq!(
+                rows(&w, &q, 100).unwrap(),
+                rows(&w, &scan, 100).unwrap(),
+                "{q}"
+            );
+        }
+    }
+    let fast = kala_cypher::prepare(
+        &w,
+        "MATCH (p) AT TICK 5 CANON 2 WHERE p.id <= $bound RETURN p",
+    )
+    .unwrap();
+    let ordinary = kala_cypher::prepare(
+        &w,
+        "MATCH (p) AT TICK 5 CANON 2 WHERE NOT (NOT (p.id <= $bound)) RETURN p",
+    )
+    .unwrap();
+    assert!(fast.plan.explain(&w).contains("via value index <="));
+    for bound in [
+        Datum::Null,
+        Datum::from(Value::I64(7)),
+        Datum::from(Value::F64(7.5)),
+        Datum::List(vec![Datum::from(Value::I64(8))]),
+    ] {
+        let mut params = kala_query::QueryParams::new();
+        params.insert("bound".into(), bound);
+        assert_eq!(
+            run(&w, &fast.plan, &params, &Limits::default())
+                .unwrap()
+                .rows,
+            run(&w, &ordinary.plan, &params, &Limits::default())
+                .unwrap()
+                .rows
+        );
+    }
+    let optimized = kala_cypher::prepare(&w, "MATCH (p:Person) WHERE p.id <= 7 RETURN p").unwrap();
+    assert!(optimized.plan.explain(&w).contains("via value index <= "));
+}
+
+#[test]
+fn empty_range_tracks_concurrent_attribute_insert() {
+    use kala_core::{AttrDef, Cardinality, Kind, Schema, Tick, ValueType};
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("range.kala");
+    let mut w = World::create(
+        &path,
+        Schema::new().node_type("P").attribute(AttrDef::new(
+            "score",
+            ValueType::I64,
+            Kind::State,
+            Cardinality::One,
+        )),
+    )
+    .unwrap();
+    let id = w.create_entity("P", None).unwrap();
+    let q = kala_cypher::prepare(&w, "MATCH (p:P) WHERE p.score < 7 RETURN p").unwrap();
+    assert!(q.plan.explain(&w).contains("via value index <"));
+    assert!(
+        run(&w, &q.plan, &Params::new(), &Limits::default())
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    let reads = kala_query::reads::Reads::plan(&q.plan, &w);
+    let mut other = World::open(&path).unwrap();
+    let mut tx = w.begin();
+    reads.note(&tx);
+    tx.create_entity("P", None).unwrap();
+    other
+        .assert(id, "score", Value::I64(5), Some(Tick(0)))
+        .unwrap();
+    assert!(matches!(tx.commit(), Err(kala_core::Error::Conflict(_))));
+}
+
+#[test]
+fn historical_type_label_falls_back_to_stored_label() {
+    use kala_core::{AttrDef, Cardinality, Kind, Schema, Tick, ValueType};
+    let mut w = World::in_memory(Schema::new().node_type("Thing").attribute(AttrDef::new(
+        "label",
+        ValueType::Str,
+        Kind::State,
+        Cardinality::Many,
+    )))
+    .unwrap();
+    let id = w.create_entity("Thing", None).unwrap();
+    w.assert(id, "label", Value::Str("Person".into()), Some(Tick(1)))
+        .unwrap();
+    let before = w.latest_tx().0;
+    let mut tx = w.begin();
+    tx.declare_node_type("Person").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        rows(
+            &w,
+            &format!("MATCH (p:Thing:Person) AT TICK 1 CANON {before} RETURN p"),
+            10
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    assert_eq!(
+        rows(
+            &w,
+            &format!("MATCH (p:Person) AT TICK 1 CANON {before} RETURN p"),
+            10
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    assert!(
+        rows(&w, "MATCH (p:Person) RETURN p", 10)
+            .unwrap()
+            .is_empty()
     );
 }

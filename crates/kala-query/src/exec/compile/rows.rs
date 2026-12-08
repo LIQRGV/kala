@@ -170,6 +170,7 @@ impl Compiler<'_, '_> {
                 RowAction::Group { keys, aggregates }
             }
             RowAction::NodeByProperty {
+                comparison,
                 var,
                 key,
                 value,
@@ -177,6 +178,11 @@ impl Compiler<'_, '_> {
                 tick,
                 allow_edges,
             } => {
+                if *comparison == crate::CmpOp::Ne {
+                    return Err(QueryError::Plan(
+                        "inequality cannot anchor a property seek".into(),
+                    ));
+                }
                 let value = self.row_expr(value, &bound, 0)?;
                 let var = self.slots.slot(var);
                 if !bound.insert(var) {
@@ -185,6 +191,7 @@ impl Compiler<'_, '_> {
                     ));
                 }
                 RowAction::NodeByProperty {
+                    comparison: *comparison,
                     var,
                     key: key.clone(),
                     value,

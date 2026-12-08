@@ -336,6 +336,32 @@ impl MeteredView<'_> {
         self.view.work.finish(self.view.lookup(attr, value, t))
     }
 
+    /// Interruptible [`View::lookup_range`].
+    pub fn lookup_range(
+        &self,
+        attr: &str,
+        lower: Bound<&Value>,
+        upper: Bound<&Value>,
+        t: Tick,
+    ) -> Result<Vec<EntityId>, Error> {
+        self.view
+            .work
+            .finish(self.view.lookup_range(attr, lower, upper, t))
+    }
+
+    /// Visit visible (value, entity) histories in value order. An entity may
+    /// occur for multiple values. Callers can budget each ID before retaining it.
+    pub fn visit_range_holders<E: From<Error>>(
+        &self,
+        attr: &str,
+        lower: Bound<&Value>,
+        upper: Bound<&Value>,
+        t: Tick,
+        visit: impl FnMut(EntityId) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.view.visit_range_holders(attr, lower, upper, t, visit)
+    }
+
     /// Interruptible [`View::lookup_ci`].
     pub fn lookup_ci(&self, attr: &str, text: &str, t: Tick) -> Result<Vec<EntityId>, Error> {
         self.view.work.finish(self.view.lookup_ci(attr, text, t))

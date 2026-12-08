@@ -164,6 +164,7 @@ pub enum RowAction<V = Var, C = Value> {
     /// Seek a previously unbound pattern variable by Cypher property equality.
     /// A fixed relationship endpoint can itself be an edge when unlabelled.
     NodeByProperty {
+        comparison: CmpOp,
         var: V,
         key: String,
         value: Expr<V, C>,

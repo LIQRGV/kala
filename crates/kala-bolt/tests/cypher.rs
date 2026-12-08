@@ -230,3 +230,12 @@ fn cypher_f64_integer_parameter_beyond_2_pow_53_is_a_type_error() {
         c.reset();
     }
 }
+
+#[test]
+fn historical_property_range_over_bolt() {
+    let server = Running::start();
+    let mut c = Client::ready(&server);
+    let rows =
+        c.query("MATCH (p) AT TICK -400 WHERE p.name <= 'Ashford' RETURN p.name ORDER BY p.name");
+    assert_eq!(rows, vec![vec![string("Ashford")]]);
+}
