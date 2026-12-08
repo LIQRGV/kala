@@ -1,6 +1,12 @@
 //! Run with `cargo run --locked --release -p kala-core --example cold_open`.
 //! Each measurement starts a new process with an empty Kala cache. The OS
 //! page cache is left alone. Generation and child startup are outside timers.
+//! Pass `--large` to include a 120,000-event world or `--under-writes` to
+//! measure the background checkpoint path and a matched writer-only baseline.
+//! `--under-writes-unpaced` runs the same comparison at writer saturation.
+#[path = "cold_open/checkpoint_load.rs"]
+mod checkpoint_load;
+
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -68,12 +74,12 @@ fn generate(path: &Path, entities: usize, events: usize) -> Result<()> {
     Ok(())
 }
 
-fn peak_rss_kib() -> Option<u64> {
+fn rss_kib(field: &str) -> Option<u64> {
     fs::read_to_string("/proc/self/status")
         .ok()?
         .lines()
         .find_map(|line| {
-            let mut fields = line.strip_prefix("VmHWM:")?.split_whitespace();
+            let mut fields = line.strip_prefix(field)?.split_whitespace();
             let kib = fields.next()?.parse().ok()?;
             (fields.next() == Some("kB")).then_some(kib)
         })
@@ -91,7 +97,7 @@ fn sample(path: &Path, size: &str, run: &str) -> Result<()> {
     if answer != [Value::Str("Scout".into())] {
         return Err("first historical query returned an unexpected answer".into());
     }
-    let rss = peak_rss_kib().map_or_else(|| "NA".into(), |n| n.to_string());
+    let rss = rss_kib("VmHWM:").map_or_else(|| "NA".into(), |n| n.to_string());
     println!(
         "{size},{run},{bytes},{},{},{open_us},{query_us},{rss}",
         world.latest_tx().0,
@@ -102,20 +108,30 @@ fn sample(path: &Path, size: &str, run: &str) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if let [mode, path, size, run] = args.as_slice()
-        && mode == "--sample"
-    {
-        return sample(Path::new(path), size, run);
-    }
-    if !args.is_empty() {
-        return Err("run the example without arguments".into());
-    }
+    let large = match args.as_slice() {
+        [] => false,
+        [flag] if flag == "--large" => true,
+        [flag] if flag == "--under-writes" => return checkpoint_load::run(5),
+        [flag] if flag == "--under-writes-unpaced" => return checkpoint_load::run(0),
+        [flag, path, size, run] if flag == "--sample" => {
+            return sample(Path::new(path), size, run);
+        }
+        [flag, path, window, interval] if flag == "--write-sample" => {
+            return checkpoint_load::sample(Path::new(path), window, interval.parse()?);
+        }
+        _ => {
+            return Err(
+                "use --large, --under-writes, --under-writes-unpaced or no arguments".into(),
+            );
+        }
+    };
     let dir = tempfile::tempdir()?;
     let exe = std::env::current_exe()?;
     println!(
         "world,sample,log_bytes,committed_txns,replayed_txns,open_us,first_historical_query_us,peak_rss_kib"
     );
-    for (label, entities, events) in [("small", 24, 150), ("campaign", 416, 13_420)] {
+    let worlds = [("small", 24, 150), ("campaign", 416, 13_420), LARGE];
+    for (label, entities, events) in worlds.into_iter().take(if large { 3 } else { 2 }) {
         let path = dir.path().join(format!("{label}.kala"));
         generate(&path, entities, events)?;
         for mode in ["journal", "checkpoint"] {
@@ -137,3 +153,5 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+
+const LARGE: (&str, usize, usize) = ("large", 2000, 120_000);

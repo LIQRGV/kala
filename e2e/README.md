@@ -51,12 +51,34 @@ check native Node, Relationship and Path values, multi-statement commits,
 rollback, managed transaction retry after a conflicting write, and discovery of
 a world created while the server is running.
 
-## Compatibility evidence (neo4j 5.28.8)
+## Bolt driver compatibility matrix
 
-The first real-driver run rejected `server: "Kala/0.1.0"` with
-`UnsupportedServerProduct`. The driver's `_sync/io/_common.py` checks for a
-`Neo4j/` prefix. Kala therefore advertises `Neo4j/0.1.0`: the required prefix and
-Kala's crate version.
+Kala implements plain Bolt negotiation for versions 5.0–5.4. The matrix records
+loopback coverage with the pins in `requirements.txt` and `go/go.mod`. A dash
+indicates a gap in that driver's loopback coverage.
+
+| Operation | Python `neo4j` 5.28.8 | Go `neo4j-go-driver/v5` 5.28.6 |
+| --- | --- | --- |
+| Connectivity and direct `bolt://` | Verified connectivity and captured Bolt 5.4 handshake | Verified connectivity and queries |
+| Routed `neo4j://` | Default and named databases, advertised address | — |
+| CA-verified direct TLS `bolt+s://` | Custom test CA and IP/DNS hostname verification | Custom test CA and verified query |
+| Self-signed TLS and routed TLS | `bolt+ssc://` and `neo4j+ssc://`, certificate rotation on Unix | — |
+| Authentication and database access | Trust and basic credentials, grants and revocation | Trust and basic credentials, database grants |
+| Cypher and Datalog | Reads, writes, parameters, and historical canon | Reads, writes, parameters, and historical canon |
+| Explicit and managed transactions | Commit, rollback, snapshot reads, conflict retry, and bookmarks | Multi-statement commit, rollback, and managed conflict retry |
+| Graph value decoding | Node, Relationship, and Path | Node, Relationship, and Path |
+| Result consumption | Fetch size, `DISCARD`, and summaries | Collection through the native driver |
+| Database lifecycle | External CLI commits become visible | A newly created world becomes discoverable |
+
+Use the strict command above to verify both columns. The separate systemd
+harness covers service lifecycle and verified remote TLS. Each driver version
+or client added to the support matrix needs its own test evidence.
+
+### Python handshake evidence
+
+The Python driver checks for a `Neo4j/` product prefix. Kala advertises
+`Neo4j/5.0.0` as the compatibility identifier and sends its own version in
+`kala_version`.
 
 The observed handshake was:
 

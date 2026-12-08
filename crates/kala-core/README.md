@@ -11,6 +11,40 @@ normal), the **tx** is author time (the position in the log). Truth at a tick
 follows tick order, never tx order, and nothing is overwritten: a state ends
 with an explicit `retract`, a retcon is a `correct`.
 
+## Older-canon benchmark
+
+```sh
+cargo run --release --locked -p kala-core --example older_canon
+```
+
+The harness builds in-memory worlds with 0, 32, 256 or 4,096 later transactions.
+One workload changes the precision of a single fact repeatedly at the same
+tick. The other alternates assertions and retractions at distinct ticks below
+the world's existing latest tick. It probes the first, middle and latest
+canons, using the same two story ticks at each canon. It checks the point and
+history answers before timing them.
+
+The CSV reports keys examined in a metered read and the median of five batches
+of 500 unmetered reads. Timings include result construction and destruction.
+These are native API reads on synthetic hot histories, with world construction
+outside the timer. On Linux x86-64 with an Intel i7-13650HX and Rust 1.100.0,
+the 4,096-transaction cases produced the following results.
+
+| Workload and read | Canon | Index keys | Median |
+| --- | --- | ---: | ---: |
+| Same-tick revisions, point read | Oldest | 4,097 | 14.4 µs |
+| Same-tick revisions, point read | Middle | 2,049 | 8.2 µs |
+| Same-tick revisions, point read | Latest | 1 | 0.062 µs |
+| Same-tick revisions, history | Oldest | 4,098 | 19.7 µs |
+| Backdated changes, first-tick point read | Oldest | 1 | 0.106 µs |
+| Backdated changes, last-tick point read | Oldest | 4,097 | 19.7 µs |
+| Backdated changes, history | Oldest | 4,098 | 22.6 µs |
+
+The first-tick probe in the backdated workload starts below the later story
+ticks, so it sees one key even at the oldest canon. The last-tick probe starts
+above those changes and walks past them. The same-tick case isolates the cost
+of skipping newer transactions within one tick.
+
 ## Edwin's allies, by hand
 
 ```rust

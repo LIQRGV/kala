@@ -439,9 +439,11 @@ and routing `neo4j://` URIs, `verify_connectivity()` and auto-commit
 `session.run`, with explicit and default databases. Tests cover aggregates,
 OPTIONAL MATCH NULLs, UNWIND list parameters, Path hydration and stored edge
 directions, all four procedures below, database visibility and protected
-system attributes. Other official drivers and TCP tools such as `cypher-shell`
-and JDBC tools are expected to use these Bolt operations; they have not been
-run and compatibility is not claimed as tested. Explicit transactions, `execute_query`, `execute_read` and `execute_write` are covered by the driver suite.
+system attributes. The Go suite covers direct connections, verified TLS, graph
+values and transactions. Explicit transactions, `execute_query`, `execute_read`
+and `execute_write` are covered by the Python suite. See the
+[driver compatibility matrix](../../e2e/README.md#bolt-driver-compatibility-matrix)
+for pinned versions and coverage by operation.
 
 | Request | Answer |
 | --- | --- |
