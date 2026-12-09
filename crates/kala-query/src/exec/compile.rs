@@ -538,6 +538,7 @@ impl Compiler<'_, '_> {
             Some(ValKind::Value(ValueType::Ref)),
         );
         let step = Step::NodeScan {
+            tick: self.default_tick,
             slot,
             bound: was,
             node_type: node_type.to_owned(),
@@ -597,6 +598,7 @@ impl Compiler<'_, '_> {
             Some(ValKind::Value(ValueType::Ref)),
         );
         let step = Step::NodeSeek {
+            tick: self.default_tick,
             slot,
             bound: was,
             entity,
@@ -642,6 +644,15 @@ impl Compiler<'_, '_> {
         let v = value_pos(value, value_type, params, interner, slots, &bound)?;
         note_kind(&mut self.kinds, &e, Some(ValKind::Value(ValueType::Ref)));
         note_kind(&mut self.kinds, &v, Some(ValKind::Value(value_type)));
+        let tick = match tick {
+            TickSource::Default => TickPos::Const(default_tick),
+            TickSource::Const(t) => TickPos::Const(*t),
+            TickSource::Param(name) => TickPos::Const(tick_param(params, name)?),
+            TickSource::Var(var) => match slots.get(var) {
+                Some(s) if bound.contains(&s) => TickPos::Var(s),
+                _ => return Err(QueryError::TickNotBound(var.0.clone())),
+            },
+        };
         Ok(match attr {
             None => {
                 if !e.is_bound() && !v.is_bound() {
@@ -652,6 +663,7 @@ impl Compiler<'_, '_> {
                 bind_free(&mut bound, &e, &v);
                 (
                     Step::Handle {
+                        tick,
                         entity: e,
                         value: v,
                     },
@@ -660,15 +672,6 @@ impl Compiler<'_, '_> {
             }
             Some(attr) => {
                 check_access(*access, &attr, &e, &v)?;
-                let tick = match tick {
-                    TickSource::Default => TickPos::Const(default_tick),
-                    TickSource::Const(t) => TickPos::Const(*t),
-                    TickSource::Param(name) => TickPos::Const(tick_param(params, name)?),
-                    TickSource::Var(var) => match slots.get(var) {
-                        Some(s) if bound.contains(&s) => TickPos::Var(s),
-                        _ => return Err(QueryError::TickNotBound(var.0.clone())),
-                    },
-                };
                 bind_free(&mut bound, &e, &v);
                 let step = Step::Expand {
                     entity: e,

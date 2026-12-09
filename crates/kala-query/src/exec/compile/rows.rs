@@ -200,7 +200,7 @@ impl Compiler<'_, '_> {
                     allow_edges: *allow_edges,
                 }
             }
-            RowAction::NodeByHandle { var, handle } => {
+            RowAction::NodeByHandle { var, handle, tick } => {
                 let handle = match self.slots.get(handle) {
                     Some(s) if bound.contains(&s) => s,
                     _ => {
@@ -212,9 +212,18 @@ impl Compiler<'_, '_> {
                 };
                 let var = self.slots.slot(var);
                 bound.insert(var);
-                RowAction::NodeByHandle { var, handle }
+                RowAction::NodeByHandle {
+                    var,
+                    handle,
+                    tick: self.row_tick(tick)?,
+                }
             }
-            RowAction::NodeById { var, id, edges } => {
+            RowAction::NodeById {
+                var,
+                id,
+                edges,
+                tick,
+            } => {
                 let id = match self.slots.get(id) {
                     Some(s) if bound.contains(&s) => s,
                     _ => {
@@ -230,6 +239,7 @@ impl Compiler<'_, '_> {
                     var,
                     id,
                     edges: *edges,
+                    tick: self.row_tick(tick)?,
                 }
             }
             RowAction::Nodes { var, labels, tick } => {

@@ -17,6 +17,7 @@ use super::*;
 #[derive(Clone, Copy, Debug)]
 pub struct View<'w> {
     pub(super) world: &'w World,
+    pub(super) retirement_attr: Option<AttrId>,
     /// The newest tx visible; never past the world's latest tx.
     pub(super) canon: TxId,
     /// Read the latest-revision indexes (`canon` is the latest tx) instead
@@ -49,17 +50,29 @@ impl<'w> View<'w> {
         }
     }
 
-    /// Every entity of node type `node_type` defined in this canon (its
-    /// `DEFINE` in a transaction `<=` the view's canon), ascending by
-    /// sequence number (so by [`EntityId`]): `NodeScan` by type. Never an
-    /// entity of another type, never an edge; an entity with no facts is
-    /// listed. Node type names are exact (case-sensitive).
-    ///
-    /// Answered from the ID tables, not the facts: finding the canon's
-    /// entities is one binary search, then the iterator yields each ID
-    /// lazily. Fails with [`Error::UnknownNodeType`] for a type the schema
-    /// doesn't declare; a declared type with no entities is empty.
+    /// Visible members of a type at this canon's latest tick.
     pub fn entities_of_type(
+        &self,
+        node_type: &str,
+    ) -> Result<impl Iterator<Item = EntityId> + use<'w>, Error> {
+        self.entities_of_type_at(node_type, self.latest_tick())
+    }
+
+    /// Visible members of a node type at both the selected tick and pinned canon.
+    pub fn entities_of_type_at(
+        &self,
+        node_type: &str,
+        tick: Tick,
+    ) -> Result<impl Iterator<Item = EntityId> + use<'w>, Error> {
+        let view = *self;
+        Ok(self
+            .defined_entities_of_type(node_type)?
+            .filter(move |&id| !view.retired(id, tick)))
+    }
+
+    /// Permanent identities defined by this canon, including retired nodes.
+    /// The iterator's exact size hint supplies the planner's type population.
+    pub fn defined_entities_of_type(
         &self,
         node_type: &str,
     ) -> Result<impl Iterator<Item = EntityId> + use<'w>, Error> {
@@ -94,6 +107,24 @@ impl View<'_> {
     /// world never defined. Constant time (one lookup in the ID tables).
     pub fn is_defined(&self, id: EntityId) -> bool {
         self.id_visible(id)
+    }
+
+    /// Whether this identity is defined in this canon and visible at this story tick.
+    pub fn is_visible_at(&self, id: EntityId, t: Tick) -> bool {
+        self.id_visible(id) && !self.retired(id, t)
+    }
+
+    pub(super) fn retired(&self, id: EntityId, t: Tick) -> bool {
+        let Some(marker) = self.retirement_attr else {
+            return false;
+        };
+        self.world
+            .catalog
+            .find_node_endpoint(id, None, self.work, |node| {
+                self.holds_e(&mut delete::retirement_prefix(node, marker), t)
+                    .then_some(())
+            })
+            .is_some()
     }
 
     /// [`View::is_defined`].
@@ -210,6 +241,9 @@ impl View<'_> {
         let world = self.world;
         let (attr_id, def) = self.resolve(entity, attr)?;
         check_type(attr, def, v)?;
+        if self.retired(entity, t) || matches!(v, Value::Ref(target) if self.retired(*target,t)) {
+            return Ok(false);
+        }
         // A bidirectional pair is stored once, normalised: look it up there.
         let mut prefix = match v {
             Value::Ref(target) if world.catalog.is_bidirectional(attr_id) => {
@@ -380,11 +414,17 @@ impl View<'_> {
         t: Tick,
     ) -> Result<Vec<Change>, Error> {
         let (attr_id, _) = self.resolve(entity, attr)?;
+        if self.retired(entity, t) {
+            return Ok(Vec::new());
+        }
         // (value encoding, change), sorted by the encoding at the end.
         let mut out: Vec<(Vec<u8>, Change)> = Vec::new();
         self.stored_details(entity, attr_id, t, &mut out);
         if self.world.catalog.is_bidirectional(attr_id) {
             self.mirrored_details(entity, attr_id, t, &mut out);
+        }
+        if self.retirement_attr.is_some() {
+            out.retain(|(_, c)| !matches!(c.value, Value::Ref(id) if self.retired(id, t)));
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out.dedup_by(|a, b| a.0 == b.0);
@@ -588,8 +628,9 @@ impl View<'_> {
             } else {
                 holds(&[&ix.v_index], &mut history, t, self.canon, self.work)
             };
-            if visible {
-                visit(key::v_prefix_entity(&history).expect("V history has entity"))?;
+            let entity = key::v_prefix_entity(&history).expect("V history has entity");
+            if visible && !self.retired(entity, t) {
+                visit(entity)?;
             }
         }
         self.work.finish(Ok(()))?;
@@ -738,8 +779,10 @@ impl View<'_> {
         mut f: impl FnMut(EntityId),
     ) {
         let f = |p: &[u8]| {
-            f(key::v_prefix_entity(p)
-                .expect("invariant: a value index history prefix ends in its entity"))
+            let entity = key::v_prefix_entity(p).expect("value history has entity");
+            if !self.retired(entity, t) {
+                f(entity);
+            }
         };
         let work = self.work;
         if self.latest {
@@ -771,6 +814,14 @@ impl View<'_> {
         t: Tick,
         mut f: impl FnMut(EntityId),
     ) {
+        if self.retired(entity, t) {
+            return;
+        }
+        let mut f = |partner| {
+            if !self.retired(partner, t) {
+                f(partner);
+            }
+        };
         if out {
             let world = self.world;
             self.for_each_e_value_holding(entity, attr, t, |value| {
@@ -822,9 +873,20 @@ impl View<'_> {
         t: Tick,
         mut f: impl FnMut(&[u8]),
     ) {
-        if self.world.catalog.attributes[attr.0 as usize].value_type == ValueType::Ref
-            && self.use_active_refs(t)
-        {
+        if self.retired(entity, t) {
+            return;
+        }
+        let refs = self.world.catalog.attributes[attr.0 as usize].value_type == ValueType::Ref;
+        let mut f = |bytes: &[u8]| {
+            if refs
+                && self.retirement_attr.is_some()
+                && matches!(Value::decode(bytes), Ok(Value::Ref(id)) if self.retired(id,t))
+            {
+                return;
+            }
+            f(bytes);
+        };
+        if refs && self.use_active_refs(t) {
             let prefix = key::e_attr_prefix(entity, attr);
             for (key, ()) in under(&self.world.indexes.active_refs, &prefix, self.work) {
                 f(&key[prefix.len()..]);
@@ -1058,8 +1120,11 @@ impl View<'_> {
         t: Tick,
         node_type: &str,
     ) -> Result<Vec<EntityId>, Error> {
-        let candidates = self.entities_of_type(node_type)?;
+        let candidates = self.defined_entities_of_type(node_type)?;
         let (attr, dir) = self.neighbor_direction(entity, attr, dir)?;
+        if self.retired(entity, t) {
+            return Ok(Vec::new());
+        }
         let mut neighbors = HashSet::new();
         self.for_each_partner_holding(
             entity,
@@ -1077,7 +1142,8 @@ impl View<'_> {
             if !self.work.id() {
                 break;
             }
-            if candidate != entity && !neighbors.contains(&candidate) {
+            if candidate != entity && !neighbors.contains(&candidate) && !self.retired(candidate, t)
+            {
                 result.push(candidate);
             }
         }
@@ -1163,7 +1229,7 @@ impl View<'_> {
     /// [`View::history`] changes whose value is `value`. For a
     /// bidirectional attribute the pair is read from either side.
     ///
-    /// Cost: one [`View::history`] read. Fails with
+    /// Intervals end when either endpoint retires. Fails with
     /// [`Error::UnknownAttribute`] or [`Error::UnknownEntity`], as
     /// [`View::history`] does.
     pub fn holds_during(
@@ -1178,7 +1244,37 @@ impl View<'_> {
             .into_iter()
             .filter(|c| &c.value == value)
             .map(|c| (c.tick, c.op, c.precision));
-        Ok(IntervalSet::from_facts(points))
+        let mut until = None;
+        if let Some(marker) = self.retirement_attr {
+            let indexes = &self.world.indexes;
+            let target = match value {
+                Value::Ref(id) => Some(*id),
+                _ => None,
+            };
+            for subject in std::iter::once(entity).chain(target) {
+                self.world
+                    .catalog
+                    .find_node_endpoint(subject, None, self.work, |node| {
+                        let mut prefix = delete::retirement_prefix(node, marker);
+                        if let Some((k, _)) = self.entry_at(
+                            &indexes.e_index,
+                            &indexes.e_latest,
+                            &mut prefix,
+                            Tick(i64::MAX),
+                        ) {
+                            let end = tick_after(k, prefix.len());
+                            until = Some(until.map_or(end, |t: Tick| t.min(end)));
+                        }
+                        None::<()>
+                    });
+            }
+        }
+        let end = until.map(|t| (t, Op::Retract, Precision::Exact));
+        Ok(IntervalSet::from_facts(
+            points
+                .filter(|(t, _, _)| until.is_none_or(|end| *t < end))
+                .chain(end),
+        ))
     }
 
     /// [`View::history`] of a resolved attribute.

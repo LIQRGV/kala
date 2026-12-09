@@ -219,6 +219,11 @@ impl MeteredView<'_> {
         self.view.is_defined(id)
     }
 
+    /// Test story-time visibility in the pinned canon.
+    pub fn is_visible_at(&self, id: EntityId, tick: Tick) -> Result<bool, Error> {
+        self.view.work.finish(Ok(self.view.is_visible_at(id, tick)))
+    }
+
     /// Resolve an edge at the pinned canon (constant time).
     pub fn edge(&self, id: EdgeId) -> Option<(EntityId, String, EntityId)> {
         self.view.edge(id)
@@ -235,16 +240,31 @@ impl MeteredView<'_> {
         &self,
         node_type: &str,
     ) -> Result<impl Iterator<Item = Result<EntityId, Error>> + '_, Error> {
-        let ids = self.view.entities_of_type(node_type)?;
+        self.entities_of_type_at(node_type, self.latest_tick()?)
+    }
+
+    /// Enumerate visible members at the requested story tick. Charge each
+    /// candidate identity, including candidates discarded by the lifetime test.
+    pub fn entities_of_type_at(
+        &self,
+        node_type: &str,
+        tick: Tick,
+    ) -> Result<impl Iterator<Item = Result<EntityId, Error>> + '_, Error> {
+        let ids = self.view.defined_entities_of_type(node_type)?;
         self.view.work.finish(Ok(()))?;
         let mut done = false;
-        Ok(ids.scan((), move |_, id| {
-            if done {
-                return None;
-            }
-            done = !self.view.work.id();
-            Some(self.view.work.finish(Ok(id)))
-        }))
+        Ok(ids
+            .scan((), move |_, id| {
+                if done {
+                    return None;
+                }
+                done = !self.view.work.id();
+                let retired = self.view.retired(id, tick);
+                let result = self.view.work.finish(Ok(id));
+                done |= result.is_err();
+                Some((done || !retired).then_some(result))
+            })
+            .flatten())
     }
     /// Interruptible [`View::as_of`].
     pub fn as_of(&self, entity: EntityId, attr: &str, t: Tick) -> Result<Vec<Value>, Error> {

@@ -208,7 +208,21 @@ impl Catalog {
             return Err(Error::Schema("attribute ID is not the next ID".into()));
         }
         let old = self.attributes.get(index);
-        self.check_attr_name(id, old, def, migration)?;
+        if old.is_some_and(|d| d.name == crate::RETIRED_ATTRIBUTE)
+            || def.name == crate::RETIRED_ATTRIBUTE
+        {
+            if *def != crate::schema::retirement_definition()
+                || old.is_some_and(|d| d != def)
+                || self
+                    .attr_by_name
+                    .get(&def.name)
+                    .is_some_and(|other| *other != id)
+            {
+                return Err(Error::ReservedName(def.name.clone()));
+            }
+        } else {
+            self.check_attr_name(id, old, def, migration)?;
+        }
         self.check_inverse_name(id, old, def)?;
         match old {
             Some(old) => check_attr_redefinition(old, def, migration, has_facts),
@@ -962,7 +976,9 @@ impl Txn<'_> {
                 *id
             }
             None => {
-                check_new_name(&def.name)?;
+                if def.name != crate::RETIRED_ATTRIBUTE {
+                    check_new_name(&def.name)?;
+                }
                 AttrId(
                     u32::try_from(self.world.catalog.attributes.len())
                         .map_err(|_| Error::InvalidName(def.name.clone()))?,

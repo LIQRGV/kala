@@ -372,8 +372,8 @@ variables. Here `g` is Greg, `a` is Ashford and `r` is their `located_in` edge.
 | `SET g:Scout` / `REMOVE g:Scout` | `[:assert :greg :label "Scout"]` / `[:retract :greg :label "Scout"]` |
 | `REMOVE g.alias` or `SET g.alias = NULL` | `[:set :greg :alias []]` |
 | `DELETE r AT TICK 226` | `[:retract :greg :located_in :ashford :at 226]` |
-| `DELETE n` | One `[:retract …]` per held state. The node must have no active relationships. |
-| `DETACH DELETE n` | The same state retracts plus one `[:retract …]` per active state relationship in either direction. |
+| `DELETE n` | Retract each held mutable state and assert the node’s retirement. Active mutable state relationships block this operation. |
+| `DETACH DELETE n` | Also retract each active mutable state relationship in either direction, then retire the node. |
 | `MERGE (:CHARACTER {kala_handle:'s'})` | `[:create :CHARACTER :s :if-missing]` |
 | `MERGE (g)-[:located_in]->(a)` | `[:assert :greg :located_in :ashford]` |
 
@@ -401,14 +401,15 @@ stored edge, and inverse names select the stored edge with reversed endpoints,
 whether written as a relationship (`CREATE (c)-[:child_of]->(p)`), in SET
 (`SET c.child_of = p`) or in a CREATE property map (`{child_of: p}`).
 
-DELETE preserves node identity, handle, history and events. Events never
-block a plain DELETE and are never retracted, by DELETE or DETACH DELETE.
-The values of deprecated attributes (including the `name@old` a
-`[:migrate]` leaves behind) are left as they are: a deprecated attribute
-accepts no retract, so its values neither end nor count as relationships. A detached
-relationship's own properties keep their history too. `kala doctor` can
-warn about a property held on an inactive edge. Summaries count retracted
-relationships and omit a nodes-deleted counter.
+Node deletion takes effect at the write tick. At that tick and later the
+node disappears from matches and traversal. Earlier ticks and older canons
+keep their original answers. The handle remains reserved and the history
+stays in the journal. Events, deprecated attributes and properties of
+detached edges retain their history. A later surviving fact involving the
+node, including an incoming reference or an incident edge property, makes
+a backdated deletion fail atomically. Correct the conflicting fact or pick
+a later deletion tick. New facts involving a retired node must precede its
+retirement. Each retired node adds one `kala_retired` event.
 
 A read-side `AT TICK` takes one integer literal or parameter. After the
 write clauses, `AT TICK` takes one of: an integer literal, a parameter, a

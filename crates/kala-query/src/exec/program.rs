@@ -83,11 +83,13 @@ pub(super) enum Step {
     Row(crate::RowAction<usize, Val>),
     Unit,
     NodeScan {
+        tick: Tick,
         slot: usize,
         bound: bool,
         node_type: String,
     },
     NodeSeek {
+        tick: Tick,
         slot: usize,
         bound: bool,
         entity: Pos,
@@ -100,6 +102,7 @@ pub(super) enum Step {
         access: Access,
     },
     Handle {
+        tick: TickPos,
         entity: Pos,
         value: Pos,
     },

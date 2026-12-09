@@ -1,8 +1,30 @@
-//! Enumerate the facts a temporal node deletion would retract. The caller
-//! stages ordinary retracts, preserving history, handles and entity identity.
+//! Node lifetime validation and the incident facts retracted by Cypher DELETE.
 use super::*;
 
 impl Txn<'_> {
+    pub(super) fn validate_lifetime(&self, fact: &FactDef) -> Result<(), Error> {
+        let meter = self
+            .deadline()
+            .map(|deadline| WorkMeter::new().with_deadline(Some(deadline)));
+        self.world
+            .validate_lifetime(fact, Some(&self.s), Work(meter.as_ref()))
+    }
+
+    /// End this node's visibility from the specified tick. Its definition
+    /// and all earlier canon remain available. DELETE uses this after
+    /// staging the permitted state retractions.
+    pub fn retire_node(&mut self, entity: EntityId, tick: Tick) -> Result<WriteResult, Error> {
+        if self.attribute(crate::RETIRED_ATTRIBUTE).is_none() {
+            self.declare_attribute(crate::schema::retirement_definition())?;
+        }
+        self.assert(
+            entity,
+            crate::RETIRED_ATTRIBUTE,
+            Value::Bool(true),
+            Some(tick),
+        )
+    }
+
     /// The node's state at a tick, including earlier staged writes, in
     /// deterministic stored-key order. Ref states are returned in their stored
     /// orientation, including incoming references. Events are retained, and
@@ -29,6 +51,8 @@ impl Txn<'_> {
         self.note_read_entity(entity);
         let work = Work(Some(meter));
         let layers = [&self.world.indexes.e_index, &self.s.staged];
+        self.world
+            .check_retirement(entity, tick, Some(&self.s), &layers, work)?;
         let mut facts = BTreeMap::new();
         let mut bytes = crate::MAX_ENTRY_BYTES;
         // Every source of candidate histories (E, R, and staged incoming
@@ -79,10 +103,32 @@ impl Txn<'_> {
             );
             Ok(())
         };
+        self.world.visit_incident(
+            entity,
+            &layers,
+            self.s.incoming.get(&entity),
+            work,
+            &mut visit,
+        )?;
+        meter.check()?;
+        Ok(facts.into_values().collect())
+    }
+}
+
+impl World {
+    /// Walk committed and staged histories in the same orientation as E.
+    fn visit_incident(
+        &self,
+        entity: EntityId,
+        layers: &[&Index],
+        staged_incoming: Option<&std::collections::BTreeSet<(EntityId, AttrId)>>,
+        work: Work<'_>,
+        mut visit: impl FnMut(EntityId, AttrId, &mut Vec<u8>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let outgoing = key::e_attr_prefix(entity, AttrId(0));
         for index in layers {
             index::try_for_each_history(
-                index,
+                *index,
                 &outgoing[..key::ENTITY_PREFIX_LEN],
                 |k| key::E_ATTR_PREFIX_LEN + key::e_value_bytes(k).map_or(0, |v| v.len()),
                 work,
@@ -103,7 +149,7 @@ impl Txn<'_> {
         };
         let reverse = key::r_attr_prefix(entity, AttrId(0));
         index::try_for_each_history(
-            &self.world.indexes.r_index,
+            &self.indexes.r_index,
             &reverse[..key::ENTITY_PREFIX_LEN],
             |_| key::R_SOURCE_PREFIX_LEN,
             work,
@@ -120,13 +166,134 @@ impl Txn<'_> {
         // entries are staged), so the cost is theirs, not the size of the
         // transaction. They include corrections and retractions, so consult
         // holds for each.
-        for (source, attr) in self.s.incoming.get(&entity).into_iter().flatten() {
+        for (source, attr) in staged_incoming.into_iter().flatten() {
             if !work.add(1) {
                 break;
             }
             incoming(*source, *attr)?;
         }
-        meter.check()?;
-        Ok(facts.into_values().collect())
+        work.finish(Ok(()))
     }
+
+    pub(super) fn validate_lifetime(
+        &self,
+        fact: &FactDef,
+        staged: Option<&TxnState>,
+        work: Work<'_>,
+    ) -> Result<(), Error> {
+        let Some(&marker) = self.catalog.attr_by_name.get(crate::RETIRED_ATTRIBUTE) else {
+            return Ok(());
+        };
+        let indexes = [
+            &self.indexes.e_index,
+            staged.map_or(&self.indexes.e_index, |s| &s.staged),
+        ];
+        let layers = &indexes[..if staged.is_some() { 2 } else { 1 }];
+        if fact.attr == marker {
+            if fact.entity.is_edge()
+                || fact.op != Op::Assert
+                || fact.value != Value::Bool(true).encode()?
+            {
+                return Err(Error::Schema(
+                    "node retirement requires a true assertion on a node".into(),
+                ));
+            }
+            self.check_retirement(fact.entity, fact.tick, staged, layers, work)?;
+        } else {
+            for subject in std::iter::once(fact.entity).chain(fact.target) {
+                let conflict = self.catalog.find_node_endpoint(
+                    subject,
+                    staged.map(|s| &s.ids),
+                    work,
+                    |entity| {
+                        let prefix = retirement_prefix(entity, marker);
+                        let (key, _) =
+                            index::seek_entry(layers, &prefix, &prefix, TxId(u64::MAX), work)?;
+                        let retirement = tick_after(key, prefix.len());
+                        (retirement <= fact.tick).then_some(Error::RetirementConflict {
+                            entity,
+                            retirement,
+                            fact: fact.tick,
+                        })
+                    },
+                );
+                if let Some(error) = conflict {
+                    return Err(error);
+                }
+            }
+        }
+        work.finish(Ok(()))
+    }
+
+    /// A fact on an edge (including a nested edge property) also depends on
+    /// its endpoints. Walk those edge identities, never the neighboring nodes.
+    fn check_retirement(
+        &self,
+        entity: EntityId,
+        tick: Tick,
+        staged: Option<&TxnState>,
+        layers: &[&Index],
+        work: Work<'_>,
+    ) -> Result<(), Error> {
+        let maximum = self
+            .indexes
+            .latest_tick()
+            .max(staged.map_or(Tick(i64::MIN), |s| s.current_tick()));
+        if tick >= maximum {
+            return Ok(());
+        }
+        let empty = StagedIds::default();
+        let ids = staged.map_or(&empty, |s| &s.ids);
+        let mut pending = vec![entity];
+        let mut seen = HashSet::from([entity]);
+        while let Some(subject) = pending.pop() {
+            self.visit_incident(
+                subject,
+                layers,
+                staged.and_then(|s| s.incoming.get(&subject)),
+                work,
+                |source, attr, prefix| {
+                    check_later_fact(entity, tick, layers, prefix, work)?;
+                    if self.catalog.attributes[attr.0 as usize].value_type == ValueType::Ref
+                        && let Ok(Value::Ref(target)) =
+                            Value::decode(&prefix[key::E_ATTR_PREFIX_LEN..])
+                        && let Some(edge) = self.catalog.edge_of(ids, source, attr, target)
+                        && seen.insert(EntityId::from(edge))
+                    {
+                        pending.push(edge.into());
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        work.finish(Ok(()))
+    }
+}
+
+fn check_later_fact(
+    entity: EntityId,
+    retirement: Tick,
+    layers: &[&Index],
+    prefix: &[u8],
+    work: Work<'_>,
+) -> Result<(), Error> {
+    if let Some((key, _)) = index::seek_entry(layers, prefix, prefix, TxId(u64::MAX), work) {
+        let fact = tick_after(key, prefix.len());
+        if fact > retirement {
+            return Err(Error::RetirementConflict {
+                entity,
+                retirement,
+                fact,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn retirement_prefix(entity: EntityId, attr: AttrId) -> Vec<u8> {
+    key::e_value_prefix(
+        entity,
+        attr,
+        &Value::Bool(true).encode().expect("boolean encoding"),
+    )
 }

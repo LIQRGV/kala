@@ -171,7 +171,11 @@ impl Reads {
         if self.definitions {
             tx.note_entity_definitions();
         }
-        for attr in &self.attributes {
+        // A retirement can change a type scan, handle seek, or relationship
+        // result even if none of the query's named attributes changed.
+        let lifetime = (self.definitions || !self.types.is_empty() || !self.attributes.is_empty())
+            .then_some(kala_core::RETIRED_ATTRIBUTE);
+        for attr in self.attributes.iter().map(String::as_str).chain(lifetime) {
             if let Err(error) = tx.note_read_attribute(attr)
                 && !matches!(error, kala_core::Error::UnknownAttribute(_))
             {

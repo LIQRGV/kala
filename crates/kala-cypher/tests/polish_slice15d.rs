@@ -112,15 +112,16 @@ fn a_node_with_deprecated_values_can_still_be_deleted() {
         &mut world,
         "MATCH (p {kala_handle:'lonely'}) DELETE p AT TICK 900",
     );
-    assert_eq!(report.changed, 0);
-    // Osric holds deprecated aliases: they stay, everything else ends.
+    assert_eq!(report.changed, 1);
+    // Frozen aliases remain in history and disappear from current node reads.
     ok(
         &mut world,
         "MATCH (o {kala_handle:'osric'}) DETACH DELETE o AT TICK 900",
     );
     let osric = world.entity_by_handle("osric").unwrap();
     assert!(world.as_of(osric, "name", Tick(900)).unwrap().is_empty());
-    assert_eq!(world.as_of(osric, "alias", Tick(900)).unwrap().len(), 2);
+    assert!(world.as_of(osric, "alias", Tick(900)).unwrap().is_empty());
+    assert_eq!(world.as_of(osric, "alias", Tick(899)).unwrap().len(), 2);
 }
 
 #[test]
@@ -163,8 +164,9 @@ fn events_stay_and_never_block_a_plain_delete() {
         "MATCH (e {kala_handle:'edwin'}) DELETE e AT TICK 901",
     );
     assert_eq!(report.changed, 0);
-    assert_eq!(world.as_of(edwin, "born_in", Tick(901)).unwrap(), born);
-    assert!(world.as_of(edwin, "bought", Tick(901)).unwrap().len() == 1);
+    assert_eq!(world.as_of(edwin, "born_in", Tick(899)).unwrap(), born);
+    assert!(world.as_of(edwin, "bought", Tick(901)).unwrap().is_empty());
+    assert!(!world.history(edwin, "bought").unwrap().is_empty());
 }
 
 /// `count` characters, each with a name, eight earlier hp values (none held
@@ -208,8 +210,8 @@ fn crowd(count: usize) -> World {
 fn detach_delete_of_every_character_stays_within_the_statement_limits() {
     let mut world = crowd(600);
     let report = ok(&mut world, "MATCH (c:CHARACTER) DETACH DELETE c AT TICK 50");
-    // name and home for each, and each alliance once.
-    assert_eq!(report.changed, 600 * 2 + 599);
+    // Name, home and lifetime for each, and each alliance once.
+    assert_eq!(report.changed, 600 * 3 + 599);
     let report = ok(&mut world, "MATCH (c:CHARACTER) DELETE c AT TICK 51");
     assert_eq!(report.changed, 0);
 }
@@ -236,8 +238,8 @@ fn deleting_nodes_after_thousands_of_staged_entries_is_not_quadratic() {
             stage(&mut tx, &statement, input, &params).unwrap_or_else(|e| panic!("{text}: {e}"));
         changed = staged.staged.ops.iter().map(|op| op.changed).sum();
     }
-    assert_eq!(changed, 20 * 2 + 19);
-    assert_eq!(tx.staged_entry_count(), 5_000 + 20 * 2 + 19);
+    assert_eq!(changed, 20 * 3 + 19);
+    assert_eq!(tx.staged_entry_count(), 5_000 + 20 * 3 + 19);
     tx.commit().unwrap();
 }
 
@@ -386,11 +388,6 @@ fn a_same_tick_conflict_from_any_clause_names_the_entry_to_correct() {
             "MATCH (g {kala_handle:'greg'}), (v {kala_handle:'varrow'}) MERGE (g)-[:located_in]->(v) AT TICK 250",
             "was retracted at that tick by entry#",
             false,
-        ),
-        (
-            "MATCH (g {kala_handle:'greg'}) DETACH DELETE g AT TICK 200",
-            "was asserted at that tick by entry#",
-            true,
         ),
     ] {
         let message = run(&mut world, text).unwrap_err().to_string();

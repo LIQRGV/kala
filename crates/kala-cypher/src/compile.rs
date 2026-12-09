@@ -640,7 +640,7 @@ impl Compiler<'_> {
             (self.loose.clone(), self.untyped.clone(), known)
         });
         if !m.optional {
-            self.id_seeks(m)?;
+            self.id_seeks(m, &tick)?;
         }
         let mut scope = MatchScope {
             tick,
@@ -681,7 +681,7 @@ impl Compiler<'_> {
     /// before the paths bind them. Only equality is seekable, only under
     /// conjunction, and only a node variable this clause introduces once.
     /// The predicate itself stays in the `Select` below.
-    fn id_seeks(&mut self, m: &Match) -> Result<(), CypherError> {
+    fn id_seeks(&mut self, m: &Match, tick: &TickSource) -> Result<(), CypherError> {
         let Some(predicate) = &m.predicate else {
             return Ok(());
         };
@@ -739,6 +739,7 @@ impl Compiler<'_> {
                 var: var.clone(),
                 id,
                 edges: edge_vars.contains(name),
+                tick: tick.clone(),
             });
             self.bound.insert(var);
         }
@@ -806,7 +807,7 @@ impl Compiler<'_> {
             .map(|n| self.bind_name(&n.name, &scope.tick, false))
             .collect::<Result<Vec<_>, _>>()?;
         let mut checked = self.loose_node_checks(path, &vars, &scope.tick);
-        let mut consumed = self.handle_lookups(path, &vars)?;
+        let mut consumed = self.handle_lookups(path, &vars, &scope.tick)?;
         if !optional {
             if let Some((pos, map_index)) =
                 self.property_seek(path, &vars, &scope.tick, predicate)?
@@ -924,8 +925,22 @@ impl Compiler<'_> {
         tick: &TickSource,
     ) -> BTreeSet<usize> {
         let mut checked = BTreeSet::new();
+        // A matched edge already checks both endpoints at the clause's tick.
+        // A bare node or a zero-hop path can match without reading an edge.
+        let needs_lifetime_check = path.edges.is_empty()
+            || path
+                .edges
+                .iter()
+                .any(|edge| matches!(edge.bounds, Some((0, _))));
         for (position, (node, var)) in path.nodes.iter().zip(vars).enumerate() {
-            if self.bound.contains(var) && self.loose.remove(var) {
+            let different_tick = node
+                .name
+                .as_ref()
+                .and_then(|name| self.bindings.get(name))
+                .is_some_and(|(_, bound_tick, _)| bound_tick != tick);
+            if self.bound.contains(var)
+                && (self.loose.remove(var) || (needs_lifetime_check && different_tick))
+            {
                 self.untyped.remove(var);
                 self.row(RowAction::Nodes {
                     var: var.clone(),
@@ -943,8 +958,9 @@ impl Compiler<'_> {
         &mut self,
         path: &Path,
         vars: &[Var],
+        tick: &TickSource,
     ) -> Result<BTreeSet<(usize, usize)>, CypherError> {
-        // Handle lookup is selective, timeless and identical to Datalog's access.
+        // The handle is permanent. The seek checks node visibility at this tick.
         // Keyed by node position, not variable: a variable repeated in the path
         // keeps every other occurrence's property filters.
         let mut handles = BTreeSet::new();
@@ -977,6 +993,7 @@ impl Compiler<'_> {
                         self.row(RowAction::NodeByHandle {
                             var: v.clone(),
                             handle,
+                            tick: tick.clone(),
                         });
                         self.bound.insert(v.clone());
                         handles.insert((position, i));
@@ -995,6 +1012,7 @@ impl Compiler<'_> {
                         self.row(RowAction::NodeByHandle {
                             var: v.clone(),
                             handle,
+                            tick: tick.clone(),
                         });
                         self.bound.insert(v.clone());
                         handles.insert((position, i));
@@ -1007,7 +1025,7 @@ impl Compiler<'_> {
                     Term::Var(v.clone()),
                     AttrRef::Handle,
                     value,
-                    TickSource::Default,
+                    tick.clone(),
                     Access::Handle,
                 );
                 self.bound.insert(v.clone());

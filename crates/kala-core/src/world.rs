@@ -843,6 +843,11 @@ impl World {
         let canon = tx.min(self.latest_tx());
         View {
             world: self,
+            retirement_attr: self
+                .catalog
+                .attr_by_name
+                .get(crate::RETIRED_ATTRIBUTE)
+                .copied(),
             canon,
             latest: canon == self.latest_tx(),
             prepared: self.neighbor_snapshots.as_deref(),

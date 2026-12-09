@@ -47,6 +47,11 @@ impl World {
     pub fn at_canon_main(&self, tx: TxId) -> View<'_> {
         View {
             world: self,
+            retirement_attr: self
+                .catalog
+                .attr_by_name
+                .get(crate::RETIRED_ATTRIBUTE)
+                .copied(),
             canon: tx.min(self.latest_tx()),
             latest: false,
             prepared: None,

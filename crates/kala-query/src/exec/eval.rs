@@ -416,15 +416,17 @@ impl Exec<'_, '_> {
         match step {
             Step::Row(action) => return self.eval_row(action, rows),
             Step::NodeScan {
+                tick,
                 slot,
                 bound,
                 node_type,
-            } => return self.eval_node_scan(slot, bound, node_type, rows),
+            } => return self.eval_node_scan(slot, bound, node_type, *tick, rows),
             Step::NodeSeek {
+                tick,
                 slot,
                 bound,
                 entity,
-            } => return self.eval_node_seek(slot, bound, entity, rows),
+            } => return self.eval_node_seek(slot, bound, entity, *tick, rows),
             Step::Expand {
                 entity,
                 attr,
@@ -439,7 +441,11 @@ impl Exec<'_, '_> {
                 };
                 return self.eval_expand(read, tick, access, rows);
             }
-            Step::Handle { entity, value } => return self.eval_handle(entity, value, rows),
+            Step::Handle {
+                entity,
+                value,
+                tick,
+            } => return self.eval_handle(entity, value, tick, rows),
             Step::History {
                 entity,
                 attr,
@@ -514,13 +520,14 @@ impl Exec<'_, '_> {
         slot: &usize,
         bound: &bool,
         node_type: &str,
+        tick: Tick,
         rows: BTreeSet<Row>,
     ) -> Result<BTreeSet<Row>, QueryError> {
         let mut out = BTreeSet::new();
         self.budget.step(1)?;
         let all: Vec<EntityId> = self
             .read_view()
-            .entities_of_type(node_type)?
+            .entities_of_type_at(node_type, tick)?
             .collect::<Result<_, _>>()?;
         self.charge_index_work()?;
         for row in rows {
@@ -547,6 +554,7 @@ impl Exec<'_, '_> {
         slot: &usize,
         bound: &bool,
         entity: &Pos,
+        tick: Tick,
         rows: BTreeSet<Row>,
     ) -> Result<BTreeSet<Row>, QueryError> {
         let mut out = BTreeSet::new();
@@ -556,7 +564,7 @@ impl Exec<'_, '_> {
                 Some(other) => return Err(not_an_entity(other)),
                 None => unreachable!("invariant: compile checked NodeSeek's entity"),
             };
-            if !self.defined_at_canon(e)? {
+            if !self.defined_at_canon(e)? || !self.view.is_visible_at(e, tick)? {
                 continue;
             }
             if *bound {
@@ -630,6 +638,7 @@ impl Exec<'_, '_> {
         &mut self,
         entity: &Pos,
         value: &Pos,
+        tick: &TickPos,
         rows: BTreeSet<Row>,
     ) -> Result<BTreeSet<Row>, QueryError> {
         let mut out = BTreeSet::new();
@@ -660,7 +669,12 @@ impl Exec<'_, '_> {
                 }
                 (None, None) => unreachable!("invariant: compile checked handle access"),
             };
+            let t = match tick {
+                TickPos::Const(t) => *t,
+                TickPos::Var(s) => tick_of(&row, *s)?,
+            };
             if let Some((e, v)) = pair
+                && self.view.is_visible_at(e, t)?
                 && let Some(r) = bind(&row, entity, value, Val::Ref(e), v)
             {
                 self.budget.emit(&mut out, r)?;
