@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// Private world at completion and the result for its transaction.
+pub type OwnedCommit = (World, Result<CommitResult, Error>);
+
 /// A write transaction that owns the [`World`] handle it works on, started
 /// with [`World::into_transaction`].
 ///
@@ -180,6 +183,13 @@ impl OwnedTxn {
         &self.world
     }
 
+    /// Set the journal lock wait on this transaction's private world handle.
+    /// A server that already waited for local admission can pass the remaining
+    /// budget to the writer. The setting also applies to the returned handle.
+    pub fn set_busy_timeout(&mut self, timeout: std::time::Duration) {
+        self.world.set_busy_timeout(timeout);
+    }
+
     /// The private query view. The first read after staging materializes the
     /// base once, costing memory proportional to the committed world. Each
     /// subsequent read indexes just the newly staged entries.
@@ -237,7 +247,11 @@ impl OwnedTxn {
     /// [`Error::RecoveryRequired`] it refuses writes as [`World::catch_up`]
     /// and [`Txn::commit`] describe (reopen it, or acknowledge the
     /// recovery).
-    pub fn commit(mut self) -> (World, Result<CommitResult, Error>) {
+    pub fn commit(self) -> OwnedCommit {
+        self.commit_under(None)
+    }
+
+    fn commit_under(mut self, lock: Option<WriterLock>) -> OwnedCommit {
         drop(self.view.take());
         let stand_in = self.world.new_txn_state();
         let result = resume(
@@ -246,8 +260,77 @@ impl OwnedTxn {
             &mut self.parked_types,
             stand_in,
         )
-        .commit();
+        .commit_under(true, lock);
         (self.world, result)
+    }
+
+    /// Maximum number of private journal frames prepared in one writer turn.
+    pub const MAX_GROUP_SIZE: usize = 8;
+
+    /// Commit independent handles in request order. Optimistic writes to the
+    /// same journal can share one sync. Each accepted edit retains its own
+    /// canon. Conflicts and store-rule errors occupy their original position.
+    /// A shared storage failure discards every private handle and returns an
+    /// outer error, so callers cannot publish a speculative view or bookmark.
+    pub fn commit_group(transactions: Vec<Self>) -> Result<Vec<OwnedCommit>, Error> {
+        let serial =
+            |transactions: Vec<Self>| Ok(transactions.into_iter().map(Self::commit).collect());
+        if !(2..=Self::MAX_GROUP_SIZE).contains(&transactions.len())
+            || transactions.iter().any(|tx| {
+                tx.state.held.is_some()
+                    || tx.state.order.is_empty()
+                    || tx.world.journal.log.is_none()
+                    || tx.state.concurrency != Concurrency::Optimistic
+            })
+        {
+            return serial(transactions);
+        }
+        let writer = transactions[0].world.journal.log.as_ref().unwrap();
+        if transactions[1..]
+            .iter()
+            .any(|tx| !writer.shares_journal(tx.world.journal.log.as_ref().unwrap()))
+        {
+            return serial(transactions);
+        }
+        // Writers opening private handles and checkpoint publishers also take
+        // journal turns. Wait behind them without splitting a ready batch.
+        let started = std::time::Instant::now();
+        let wait = transactions
+            .iter()
+            .map(|tx| {
+                let busy = tx.world.busy_timeout();
+                tx.state
+                    .deadline
+                    .map_or(busy, |at| busy.min(at.saturating_duration_since(started)))
+            })
+            .min()
+            .unwrap();
+        let group = match log::PreparedGroup::begin(writer, wait) {
+            Ok(group) => group,
+            // The shortest budget ran out. Each edit can still try the normal
+            // lock with its own remaining budget. Restore its handle setting.
+            Err(Error::WorldLocked) => {
+                return Ok(transactions
+                    .into_iter()
+                    .map(|mut tx| {
+                        let busy = tx.world.busy_timeout();
+                        tx.world
+                            .set_busy_timeout(busy.saturating_sub(started.elapsed()));
+                        let (mut world, result) = tx.commit();
+                        world.set_busy_timeout(busy);
+                        (world, result)
+                    })
+                    .collect());
+            }
+            Err(e) => return Err(e),
+        };
+        let mut results = Vec::with_capacity(transactions.len());
+        for tx in transactions {
+            let lock = group.member(tx.world.journal.log.as_ref().unwrap())?;
+            results.push(tx.commit_under(Some(lock)));
+        }
+        group.flush()?;
+        Ok(results)
     }
 
     /// Discards the transaction and gives the handle back: nothing was

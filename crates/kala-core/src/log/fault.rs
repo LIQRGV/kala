@@ -42,6 +42,11 @@ pub(super) struct ArmedFaults {
 }
 
 impl ArmedFaults {
+    pub(super) fn collect_append_faults(&mut self, writer: &mut Self) {
+        self.fail_next_write |= std::mem::take(&mut writer.fail_next_write);
+        self.fail_next_sync |= std::mem::take(&mut writer.fail_next_sync);
+    }
+
     /// Called before an append's write: `Err` (once) if a write fault is
     /// armed.
     pub(super) fn before_write(&mut self) -> std::io::Result<()> {

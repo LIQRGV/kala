@@ -1,4 +1,5 @@
 //! Lazily cached world handles, bookmark waits and write-transaction slots.
+mod commit_queue;
 mod discovery;
 
 use crate::error::{DATABASE, Failure, escape};
@@ -14,6 +15,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 pub(crate) struct Database {
+    commits: commit_queue::CommitQueue,
     pub(crate) path: PathBuf,
     pub(crate) checkpoint_due: AtomicU64,
     cached: Mutex<Option<(Stamp, Arc<World>)>>,
@@ -43,6 +45,7 @@ pub(crate) struct Database {
 impl Database {
     fn new(path: PathBuf, verified: bool) -> Self {
         Self {
+            commits: Default::default(),
             path,
             checkpoint_due: AtomicU64::new(0),
             cached: Mutex::new(None),
@@ -330,6 +333,18 @@ impl Registry {
                 }
             }
         }
+    }
+    pub(crate) fn group_commit(
+        &self,
+        name: &str,
+        tx: kala_core::OwnedTxn,
+        deadline: Instant,
+        read: bool,
+    ) -> Result<kala_core::OwnedCommit, Failure> {
+        self.database(name)?
+            .commits
+            .submit(tx, deadline)
+            .map_err(|e| crate::write::store_error(e, read))
     }
     pub fn open_writer(&self, name: &str, busy: Duration) -> Result<World, Failure> {
         let db = self.database(name)?;
