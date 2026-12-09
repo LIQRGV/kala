@@ -2,7 +2,9 @@
 
 ## Decision
 
-Keep the existing optimistic commit path. Group commit helped concurrent Bolt authors substantially on this disk. The prototype missed the single-writer latency budget in the paired trials, and the timing variation prevents a confident rollout. The implementation and its probes are archived as patches. There is no new lock, setting or transaction syntax in the engine.
+The December 8 experiment kept the existing optimistic commit path and archived the prototype and its probes as patches. Group commit helped concurrent Bolt authors substantially on this disk. The prototype missed the single-writer latency budget in those paired trials.
+
+The December 9 retry passed the original criteria. Eight-writer throughput rose 69%, single-writer full-save p95 fell 2.6% in the paired trials, and a second test alternating paths on one connection found a 0.7% reduction. Group commit merits engineering review for explicit optimistic Bolt writes. Production still uses the existing commit path. [Retry measurements and reproduction](retry/README.md)
 
 ## Workload
 
