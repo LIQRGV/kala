@@ -386,24 +386,28 @@ fn conformance_message_size_and_depth_limits() {
 #[test]
 fn conformance_handshake_idle_partial_chunk_and_noop_deadlines() {
     for kind in KINDS {
+        // TLS negotiation shares the Bolt handshake deadline. Allow the client
+        // and server to be scheduled under load, within the 5s client read timeout.
+        let timeout = Duration::from_secs(2);
         let server = Running::start(
             kind,
             ServerConfig {
-                handshake_timeout: Duration::from_millis(80),
-                idle_timeout: Duration::from_millis(80),
+                handshake_timeout: timeout,
+                idle_timeout: timeout,
                 ..ServerConfig::default()
             },
         );
         let mut incomplete = server.stream(0);
         incomplete.write_all(&[0x60]).unwrap();
-        incomplete.assert_interrupted();
         let mut idle = server.ready(0);
-        idle.stream.assert_interrupted();
         let mut partial = server.ready(0);
         partial.stream.write_all(&[0, 10, 0xb1]).unwrap();
-        partial.stream.assert_interrupted();
         let mut noop = server.ready(0);
         noop.stream.write_all(&[0, 0, 0, 0]).unwrap();
+        // Start all four waits before observing their individual disconnects.
+        incomplete.assert_interrupted();
+        idle.stream.assert_interrupted();
+        partial.stream.assert_interrupted();
         noop.stream.assert_interrupted();
     }
 }
