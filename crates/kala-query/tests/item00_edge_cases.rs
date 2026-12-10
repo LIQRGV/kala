@@ -42,7 +42,10 @@ fn world_with_older_canon() -> (World, u64) {
     let mut t = w.begin();
     let mut last = None;
     for _ in 0..5_000 {
-        last = Some(t.create_entity("CHARACTER", None).unwrap());
+        let entity = t.create_entity("CHARACTER", None).unwrap();
+        t.assert(entity, "year", Value::I64(0), Some(Tick(0)))
+            .unwrap();
+        last = Some(entity);
     }
     t.assert(last.unwrap(), "rare", Value::I64(7), Some(Tick(0)))
         .unwrap();
@@ -55,19 +58,27 @@ fn world_with_older_canon() -> (World, u64) {
 }
 
 #[test]
-fn attr_scan_at_an_older_canon_exhausts_a_small_step_budget() {
+fn historical_scan_budget_tracks_attribute_carriers() {
     let (w, older) = world_with_older_canon();
-    let mut p = plan(
-        &["e", "v"],
-        expand(tv("e"), "rare", tv("v"), at(0), Access::Scan),
-    );
-    p.canon = CanonSource::Const(older);
-    match run(&w, &p, &Params::new(), &limits(1_000, 1 << 30)) {
-        Err(QueryError::StepBudget { limit: 1_000 }) => {}
-        other => panic!("expected StepBudget, got {:?}", other.map(|r| r.rows)),
-    }
-    let rs = run(&w, &p, &Params::new(), &limits(10_000_000, 1 << 30)).expect("fits");
-    assert_eq!(rs.rows.len(), 1);
+    let scan = |attr| {
+        let mut p = plan(
+            &["e", "v"],
+            expand(tv("e"), attr, tv("v"), at(5), Access::Scan),
+        );
+        p.canon = CanonSource::Const(older);
+        p
+    };
+    let budget = limits(1_000, 1 << 30);
+    let rare = run(&w, &scan("rare"), &Params::new(), &budget).expect("sparse scan fits");
+    assert_eq!(rare.rows.len(), 1);
+    assert_eq!(rare.rows[0][1], kala_query::Datum::Value(Value::I64(7)));
+    let dense = scan("year");
+    assert!(matches!(
+        run(&w, &dense, &Params::new(), &budget),
+        Err(QueryError::StepBudget { limit: 1_000 })
+    ));
+    let all = run(&w, &dense, &Params::new(), &Limits::default()).unwrap();
+    assert_eq!(all.rows.len(), 5_000);
 }
 
 #[test]
