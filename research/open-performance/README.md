@@ -2,6 +2,20 @@
 
 These six items share a baseline. The thresholds below are proposed acceptance criteria. The starting figures come from the repository research runs. Repeat timings in release mode on the same host, alternating baseline and candidate order. Check answers against ordinary reads at both current and older canons. Use deterministic work counters for regression tests.
 
+## Known performance limits
+
+Three items remain open after the WSL2 and Ubuntu runs on ext4. The reports linked below include the raw trials and commands for evaluating a future fix.
+
+| Open item | When it affects a user | Measured failure and criterion for closure |
+| --- | --- | --- |
+| **6. Overlap warnings** | The warning cache holds the history for one subject and relationship side. Switching back and forth between two characters rebuilds that history on every edit. | Increasing the history from 256 to 4,096 visits increased the first cache-miss cost **20.5–22.6×** (limit **2×**). At 4,096 visits, alternating characters cost **616–670×** the equivalent cardinality-many write (limit **3×**). Consecutive edits to one character and bulk loading met their targets on both hosts. [Warning workload and authoring trace](warnings/README.md) |
+| **7.2. Checkpoint memory** | When a world has only a writer, the checkpoint worker opens another handle with its own decoded state. Two worlds can incur that cost at the same time. | Peak process memory during checkpointing reached **1.97×** the writer-alone baseline for one world and **1.98×** for two concurrent worlds. Both must fit **1.25×** their respective baselines. When a current reader already existed, reusing it kept the increase below 0.4% on both hosts. [Peak proportional set size measurements](memory/README.md) |
+| **7.3. Writer latency** | A writer committing while a delta checkpoint runs can experience a latency spike. The cause of the observed spike is still unknown. | In one large-world WSL2 pair, commit p95 rose from **2.331 ms** alone to **8.438 ms** with the worker (**3.62×**, limit **1.5×**). The other 27 pairs passed, including all 14 on Ubuntu. All 1,681 operational delta publications succeeded. A separate forced-lock test reproduced a five-second preflight timeout. [Paired writer trials and lock diagnostic](writer/README.md) |
+
+**7.1. Verified startup passed** for the 120,000-event fixture with warm and evicted file pages. The 95 ms allowance covers work beyond digest verification on the benchmark host. [Startup measurements and scope](startup/README.md)
+
+## Acceptance criteria
+
 | Item | Workload and proposed acceptance criterion |
 | --- | --- |
 | 1. Same-tick revisions | Run the kala-core older_canon example. At 4,096 revisions, reduce old and middle point reads from 4,097 and 2,049 examined keys to at most ten. Preserve one latest-canon probe and the short-history path. Distinct backdated ticks are a separate workload. |
