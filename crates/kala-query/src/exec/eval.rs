@@ -12,6 +12,7 @@ use crate::ir::{Access, CmpOp, Func};
 use super::QueryError;
 use super::budget::Budget;
 use super::program::{Pos, Step, TickPos, pop};
+use super::range::ValueRange;
 use super::val::{
     CMP_BYTES_PER_STEP, Interner, PAIR_BYTES, Pairs, Points, Row, STRING_OVERHEAD_BYTES, Sets, Val,
     compare, index_entry_bytes, tuple_bytes,
@@ -46,6 +47,8 @@ pub(super) struct Exec<'a, 'w> {
     /// per-row tick's scan lives only while its rows expand (see
     /// `Step::Expand`). Keyed by name first so a lookup needn't allocate.
     pub(super) scans: HashMap<String, HashMap<Tick, Rc<Pairs>>>,
+    /// Bounded value-index reads by range and tick, kept like `scans`.
+    pub(super) ranges: HashMap<(usize, Tick), Rc<Pairs>>,
     /// `history_scan` results by attribute name, read once per query and
     /// charged to the byte budget while held (until the query ends).
     pub(super) history_scans: HashMap<String, Rc<Points>>,
@@ -83,6 +86,7 @@ impl<'a, 'w> Exec<'a, 'w> {
             neighbor_probe: None,
             provisional_element_ids: HashSet::new(),
             scans: HashMap::new(),
+            ranges: HashMap::new(),
             history_scans: HashMap::new(),
             during_scans: HashMap::new(),
             checked_types: HashSet::new(),
@@ -495,13 +499,15 @@ impl Exec<'_, '_> {
                 value,
                 tick,
                 access,
+                range,
             } => {
                 let read = Triple {
                     entity,
                     attr,
                     value,
                 };
-                return self.eval_expand(read, tick, access, rows);
+                let range = range.as_ref().filter(|r| r.narrow);
+                return self.eval_expand(read, tick, access, range, rows);
             }
             Step::Handle {
                 entity,
@@ -647,6 +653,7 @@ impl Exec<'_, '_> {
         read: Triple<'_>,
         tick: &TickPos,
         access: &Access,
+        range: Option<&ValueRange>,
         rows: BTreeSet<Row>,
     ) -> Result<BTreeSet<Row>, QueryError> {
         let mut out = BTreeSet::new();
@@ -662,7 +669,10 @@ impl Exec<'_, '_> {
                     by_tick.entry(t).or_default().push(row);
                 }
                 for (t, rows) in by_tick {
-                    let (all, fresh) = self.scan_once(&read.attr.name, t)?;
+                    let (all, fresh) = match range {
+                        Some(r) => (self.read_range(&read.attr.name, t, r)?, true),
+                        None => self.scan_once(&read.attr.name, t)?,
+                    };
                     for row in rows {
                         let pairs = self.expand_row(&row, read, t, *access, Some(&all))?;
                         for (e, v) in pairs {
@@ -683,7 +693,11 @@ impl Exec<'_, '_> {
                         TickPos::Const(t) => *t,
                         TickPos::Var(s) => tick_of(&row, *s)?,
                     };
-                    let pairs = self.expand_row(&row, read, t, *access, None)?;
+                    let ranged = match range {
+                        Some(r) => Some(self.range_scan(&read.attr.name, t, r)?),
+                        None => None,
+                    };
+                    let pairs = self.expand_row(&row, read, t, *access, ranged.as_deref())?;
                     for (e, v) in pairs {
                         if let Some(r) = bind(&row, read.entity, read.value, Val::Ref(e), v) {
                             self.budget.emit(&mut out, r)?;

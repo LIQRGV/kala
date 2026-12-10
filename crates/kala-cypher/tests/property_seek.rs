@@ -424,3 +424,25 @@ fn dense_attribute_uses_value_seek_only_for_a_narrow_literal_range() {
         );
     }
 }
+
+#[test]
+fn datalog_narrow_and_broad_ranges_return_the_cypher_rows() {
+    let w = ring();
+    let steps = |q: &str| {
+        let plan = kala_datalog::prepare(&w, q).unwrap().plan;
+        let (rows, usage) =
+            kala_query::run_with(&w, &plan, &Params::new(), Default::default()).unwrap();
+        (rows.rows, usage.steps)
+    };
+    let mut cost = Vec::new();
+    for bound in [2, 63] {
+        let cypher = format!("MATCH (p:Person) WHERE p.id <= {bound} RETURN p");
+        let datalog = format!("[:find ?p :where [?p :id ?v] [(<= ?v {bound})]]");
+        let (found, used) = steps(&datalog);
+        assert_eq!(found, rows(&w, &cypher, 100).unwrap(), "{datalog}");
+        assert_eq!(found.len(), bound + 1);
+        cost.push(used);
+    }
+    // The narrow range reads three values; the broad one scans all 64.
+    assert!(cost[0] * 4 < cost[1], "{cost:?}");
+}

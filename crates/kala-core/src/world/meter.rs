@@ -382,6 +382,19 @@ impl MeteredView<'_> {
         self.view.visit_range_holders(attr, lower, upper, t, visit)
     }
 
+    /// Visit visible `(entity, value)` pairs in value order: the pairs an
+    /// attribute scan would return whose value lies between the bounds.
+    pub fn visit_range_pairs<E: From<Error>>(
+        &self,
+        attr: &str,
+        lower: Bound<&Value>,
+        upper: Bound<&Value>,
+        t: Tick,
+        visit: impl FnMut(EntityId, Value) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.view.visit_range_pairs(attr, lower, upper, t, visit)
+    }
+
     /// Interruptible [`View::lookup_ci`].
     pub fn lookup_ci(&self, attr: &str, text: &str, t: Tick) -> Result<Vec<EntityId>, Error> {
         self.view.work.finish(self.view.lookup_ci(attr, text, t))

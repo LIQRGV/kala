@@ -107,12 +107,7 @@ impl Compiler<'_> {
                             _ => return true,
                         };
                         // Cap compile-time work even on broad or heavily revised ranges.
-                        let meter = kala_core::WorkMeter::bounded((n / 4).min(64) as u64, None);
-                        view.metered(&meter)
-                            .visit_range_holders(key, lo, hi, kala_core::Tick(i64::MAX), |_| {
-                                Ok::<(), kala_core::Error>(())
-                            })
-                            .is_err()
+                        !kala_query::range_is_narrow(&view, key, lo, hi, n)
                     }) {
                         continue;
                     }

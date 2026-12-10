@@ -68,9 +68,11 @@ mod compile;
 mod error;
 mod eval;
 mod program;
+mod range;
 mod val;
 
 pub use error::QueryError;
+pub use range::range_is_narrow;
 
 /// The most operators a plan may nest on one root-to-leaf path (the root
 /// and the `Unit` leaf included). Deeper plans are refused with

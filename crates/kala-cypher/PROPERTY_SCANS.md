@@ -81,7 +81,18 @@ concurrent application load.
 On the six-item performance branch, a literal range on a dense attribute gets
 a bounded value-index probe at preparation time (at most 64 keys). The narrow
 fixture now takes 141 executor steps at both canons. The broad fixture keeps
-the type scan. Datalog's corresponding narrow query takes 14,013 steps because
+the type scan. Datalog's corresponding narrow query took 14,013 steps because
 its comparison follows the attribute scan. Pass `--datalog` to the example to
-compare both languages on the same world. Native scans enumerate carriers and
+compare both languages on the same world.
+
+The executor now gives a Datalog attribute scan the bounds of the comparisons
+that directly follow it, when the compared value is a constant or parameter of
+the attribute's type and the same 64-key probe finds the range narrow. The
+plan and its explain text are unchanged and the comparison still runs. The
+narrow Datalog query takes 51 steps at both canons, and the `revisions`
+fixture falls from 151 to 43 steps at the latest canon and from 3,151 to 46 at
+the older one. The broad query keeps the scan (17,999 steps). A NaN or zero
+bound, a reference attribute, an unindexed attribute and an inverse name keep
+the scan. Verify with `cargo test --locked -p kala-datalog --test range_seek`,
+which compares every range with an unindexed twin attribute. Native scans enumerate carriers and
 reference targets from the existing per-attribute statistics.
