@@ -296,19 +296,19 @@ impl NewAttrRead {
     /// stored under the attribute matter, where the transaction read
     /// "nothing here": on an entity (or target) it read, or anywhere if it
     /// read the whole attribute.
-    fn conflict(
+    fn conflict<'e>(
         &self,
         name: &str,
         id: AttrId,
         committed: &AttrDef,
-        tail: &[StoredEntry],
+        mut tail: impl Iterator<Item = &'e StoredEntry>,
     ) -> Option<ConflictKey> {
         if self.def.as_ref() != Some(committed) {
             return Some(ConflictKey::Undeclared {
                 name: name.to_owned(),
             });
         }
-        tail.iter().find_map(|entry| {
+        tail.find_map(|entry| {
             let (entity, attr, value, ..) = as_fact_or_marker(&entry.body)?;
             if attr != id {
                 return None;
@@ -497,8 +497,8 @@ impl ReadSet {
         }
         let name = |attr: AttrId| world.catalog.attr_name(attr).unwrap_or_default().to_owned();
         let entries = world.journal.entries();
-        let tail = &entries[entries.partition_point(|e| e.tx < first)..];
-        for entry in tail {
+        let tail = entries.iter_from(entries.partition_point(|e| e.tx < first));
+        for entry in tail.clone() {
             match &entry.body {
                 EntryBody::Fact {
                     entity,
@@ -617,7 +617,7 @@ impl ReadSet {
             let key = match world.catalog.attr_by_name.get(attr) {
                 Some(id) => {
                     let committed = &world.catalog.attributes[id.0 as usize];
-                    read.conflict(attr, *id, committed, tail)
+                    read.conflict(attr, *id, committed, tail.clone())
                 }
                 // Taken as another attribute's inverse name.
                 None if world.catalog.inverse_by_name.contains_key(attr) => {

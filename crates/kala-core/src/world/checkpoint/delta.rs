@@ -49,12 +49,15 @@ struct Auxiliary<B: Ord> {
 }
 
 impl<'a> Auxiliary<&'a [u8]> {
-    fn collect(world: &'a World, entries: &[StoredEntry]) -> io::Result<Self> {
+    fn collect(
+        world: &'a World,
+        entries: impl Iterator<Item = &'a StoredEntry>,
+    ) -> io::Result<Self> {
         let mut out = Self::default();
         let i = &world.indexes;
         for (key, mark) in overlay(&i.e_index)?.1 {
             let (entity, attr, part, tick, _) = key::decode_e_key(key).map_err(io::Error::other)?;
-            out.ticks.insert(tick, i.tick_counts.get(&tick).copied());
+            out.ticks.insert(tick, i.tick_counts.get(tick));
             if let Some(reference) = ValueRef::from_key_bytes(part) {
                 let value = i
                     .values
@@ -71,7 +74,7 @@ impl<'a> Auxiliary<&'a [u8]> {
                 out.pairs.insert((attr, entity, part, *ordinal));
             }
         }
-        for (id, _) in entries.iter().filter_map(|e| e.body.revision()) {
+        for (id, _) in entries.filter_map(|e| e.body.revision()) {
             let chain = world
                 .journal
                 .chains
@@ -87,14 +90,7 @@ impl Auxiliary<Vec<u8>> {
     fn apply(self, world: &mut World) {
         let i = &mut world.indexes;
         for (tick, count) in self.ticks {
-            match count {
-                Some(n) => {
-                    i.tick_counts.insert(tick, n);
-                }
-                None => {
-                    i.tick_counts.remove(&tick);
-                }
-            }
+            i.tick_counts.set(tick, count);
         }
         for (attr, entity, bytes, ordinal) in self.pairs {
             let counts = i.attr_counts.entry(attr).or_default();
@@ -110,13 +106,14 @@ impl Auxiliary<Vec<u8>> {
 }
 
 pub(super) fn write(world: &World, base: &Anchor, out: &mut impl Write) -> io::Result<()> {
-    let entries = world
-        .journal
-        .entries()
-        .get(base.entry_count as usize..)
+    let kept = world.journal.entries();
+    let covered = usize::try_from(base.entry_count)
+        .ok()
+        .filter(|n| *n <= kept.len())
         .ok_or_else(|| io::Error::other("base beyond worker tip"))?;
+    let entries = kept.iter_from(covered);
     base.payload_digest.serialize(out)?;
-    let catalog_changed = entries.iter().any(|e| {
+    let catalog_changed = entries.clone().any(|e| {
         matches!(
             e.body,
             EntryBody::Schema(_)
@@ -128,10 +125,11 @@ pub(super) fn write(world: &World, base: &Anchor, out: &mut impl Write) -> io::R
     });
     catalog_changed.then_some(&world.catalog).serialize(out)?;
     Tables::write(&world.indexes, out)?;
-    Auxiliary::collect(world, entries)?.serialize(out)?;
+    Auxiliary::collect(world, entries.clone())?.serialize(out)?;
     let history = &world.indexes.tick_history;
-    history[history.partition_point(|(tx, _)| *tx <= base.tx)..].serialize(out)?;
-    write_entries(out, base.entry_count, entries)
+    let from = history.partition_point(|(tx, _)| *tx <= base.tx);
+    crate::store::write_items(out, history.len() - from, history.iter_from(from))?;
+    write_entries(out, base.entry_count, kept.len() - covered, entries)
 }
 
 #[derive(BorshDeserialize)]
@@ -159,7 +157,7 @@ pub(super) fn load(
         return None;
     }
     let entries = read_entries(&mut source, base.entry_count, h.entry_count).ok()?;
-    if !h.matches_last_entry(&entries) {
+    if !h.matches_last_entry(entries.last()) {
         return None;
     }
     if let Some(catalog) = d.catalog {

@@ -2,22 +2,38 @@
 //! Opening a checkpoint hashes the covered journal bytes. Only transactions
 //! following a verified prefix need journal decoding and semantic replay.
 mod delta;
+mod shared;
 use super::*;
 use borsh::{BorshDeserialize, BorshSerialize};
 use ring::digest::{Context, SHA256};
+use shared::BaseKey;
+#[cfg(feature = "test-hooks")]
+pub use shared::BaseRegistry;
+pub(super) use shared::{BaseProvider, DecodedBase, Unshared, process_bases};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
 
 const MAGIC: [u8; 8] = *b"KALACK04";
 // The final field of both checkpoint payloads is the original Borsh
 // Vec<EntryInfo>. Stream it to/from compact rows without a second journal.
-fn write_entries(w: &mut impl Write, preceding: u64, entries: &[StoredEntry]) -> io::Result<()> {
-    u32::try_from(entries.len())
+fn write_entries<'a>(
+    w: &mut impl Write,
+    preceding: u64,
+    count: usize,
+    entries: impl Iterator<Item = &'a StoredEntry>,
+) -> io::Result<()> {
+    u32::try_from(count)
         .map_err(io::Error::other)?
         .serialize(w)?;
-    for (i, entry) in entries.iter().enumerate() {
+    let mut written = 0;
+    for (i, entry) in entries.enumerate() {
         EntryId(preceding + i as u64 + 1).serialize(w)?;
         entry.serialize(w)?;
+        written += 1;
+    }
+    if written != count {
+        return Err(io::Error::other("entry count changed while encoding"));
     }
     Ok(())
 }
@@ -92,8 +108,8 @@ struct Header {
 }
 
 impl Header {
-    fn matches_last_entry(&self, entries: &[StoredEntry]) -> bool {
-        entries.last().is_some_and(|e| {
+    fn matches_last_entry(&self, last: Option<&StoredEntry>) -> bool {
+        last.is_some_and(|e| {
             e.tx == self.tx && matches!(e.body, EntryBody::Commit { tx, checksum } if tx == self.tx && checksum == self.chain)
         })
     }
@@ -375,7 +391,8 @@ fn encode(
 impl World {
     fn write_snapshot(&self, w: &mut impl Write) -> io::Result<()> {
         (&self.catalog, &self.indexes, &self.journal.chains).serialize(w)?;
-        write_entries(w, 0, self.journal.entries())
+        let entries = self.journal.entries();
+        write_entries(w, 0, entries.len(), entries.iter())
     }
 
     fn snapshot_digest(&self, h: &Header) -> io::Result<[u8; 32]> {
@@ -577,7 +594,8 @@ impl World {
                     let reference_digest = reference.snapshot_digest(&h).ok()?;
                     let other = cache_paths(path).into_iter().find(|p| p != &slot)?;
                     let (b, f) = header(&other, log.file())?;
-                    let mut world = Self::load_base(&b, f, log.file())?;
+                    // Check the file's own bytes, not a copy another handle decoded.
+                    let mut world = Self::load_base(&b, f, log.file(), &Unshared)?;
                     delta::load(&h, cache, log.file(), &b, &mut world)?;
                     let actual = world.snapshot_digest(&h).ok()?;
                     (actual == reference_digest).then_some(())
@@ -592,7 +610,14 @@ impl World {
 
     /// Load the newest snapshot whose exact source prefix and complete native
     /// payload verify. A miss leaves the ordinary whole-journal path available.
-    pub(super) fn verified_checkpoint(path: &Path, file: &File) -> Option<(Self, log::ChainTip)> {
+    ///
+    /// `bases` may supply the decoded form of a full generation whose file
+    /// has just verified, so handles on one file hold it once.
+    pub(super) fn verified_checkpoint(
+        path: &Path,
+        file: &File,
+        bases: &dyn BaseProvider,
+    ) -> Option<(Self, log::ChainTip)> {
         let mut candidates: Vec<_> = cache_paths(path)
             .iter()
             .filter_map(|p| header(p, file))
@@ -604,7 +629,7 @@ impl World {
                 pending = Some((h, f));
                 continue;
             }
-            if let Some(mut world) = Self::load_base(&h, f, file) {
+            if let Some(mut world) = Self::load_base(&h, f, file, bases) {
                 let tip = pending
                     .take()
                     .and_then(|(d, f)| delta::load(&d, f, file, &h, &mut world))
@@ -620,18 +645,45 @@ impl World {
         None
     }
 
-    fn load_base(h: &Header, f: File, file: &File) -> Option<Self> {
+    fn load_base(h: &Header, f: File, file: &File, bases: &dyn BaseProvider) -> Option<Self> {
         if h.format.magic != MAGIC {
             return None;
         }
         let bytes = f.metadata().ok()?.len();
+        // Both digests of this file are checked here on every load, before
+        // any base is looked up: a file that fails never reaches `bases`.
         let mut source = verified_payload(f, h, file).ok()?;
-        let (catalog, indexes, chains) = BorshDeserialize::deserialize_reader(&mut source).ok()?;
-        let entries = read_entries(&mut source, 0, h.entry_count).ok()?;
-        if !h.matches_last_entry(&entries) {
+        let catalog = Catalog::deserialize_reader(&mut source).ok()?;
+        // The payload digest covers the header fields and every payload
+        // byte. A live base under the same digest was decoded from these
+        // exact bytes, so decoding them again would only build a second
+        // copy of the same tables.
+        let key = BaseKey::new(h.identity, h.payload_digest);
+        let base = match bases.lookup(&key) {
+            Some(base) => base,
+            None => {
+                let (indexes, chains) = BorshDeserialize::deserialize_reader(&mut source).ok()?;
+                let entries = read_entries(&mut source, 0, h.entry_count).ok()?;
+                bases.offer(
+                    key,
+                    Arc::new(DecodedBase {
+                        indexes,
+                        chains,
+                        entries: PrefixVec::over(entries),
+                    }),
+                )
+            }
+        };
+        if u64::try_from(base.entries.len()).ok() != Some(h.entry_count)
+            || !h.matches_last_entry(base.entries.last())
+        {
             return None;
         }
         let mut journal = Journal::in_memory();
+        // Clones share the base's immutable tables; the overlays start empty.
+        journal.chains = base.chains.clone();
+        journal.entries = base.entries.clone();
+        let indexes = base.indexes.clone();
         journal.checkpoint_base = Some(Anchor {
             tx: h.tx,
             end: h.end,
@@ -639,8 +691,7 @@ impl World {
             payload_digest: h.payload_digest,
             bytes,
         });
-        journal.chains = chains;
-        journal.entries = entries;
+        journal.shared_base = Some(base);
         journal.set_latest_tx(h.tx);
         let world = Self {
             catalog,
@@ -676,7 +727,7 @@ mod tests {
             let bytes = borsh::to_vec(&legacy).unwrap();
             let compact = read_entries(&mut bytes.as_slice(), preceding, total).unwrap();
             let mut encoded = Vec::new();
-            write_entries(&mut encoded, preceding, &compact).unwrap();
+            write_entries(&mut encoded, preceding, compact.len(), compact.iter()).unwrap();
             assert_eq!(encoded, bytes);
             assert_eq!(
                 borsh::from_slice::<Vec<EntryInfo>>(&encoded).unwrap(),

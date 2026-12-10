@@ -269,6 +269,14 @@ impl<V: Clone> SnapshotMap<V> {
     pub(crate) fn keys(&self) -> impl Iterator<Item = &[u8]> {
         self.iter().map(|(k, _)| k)
     }
+
+    /// Whether both maps read the same immutable base table allocation.
+    pub(crate) fn shares_base_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Layered { base: a, .. }, Self::Layered { base: b, .. }) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -128,11 +128,12 @@ fn main() -> Result<()> {
             generate(Path::new(path), LARGE.1, LARGE.2)?;
             return Ok(());
         }
-        [flag, path] if flag == "--prepare-review-tail" => {
+        [flag, path, edits @ ..] if flag == "--prepare-review-tail" && edits.len() < 2 => {
+            let edits: usize = edits.first().map_or(Ok(1_000), |n| n.parse())?;
             World::open(Path::new(path))?.checkpoint()?;
             // Load the published anchor, then create a known incremental tail.
             let mut w = World::open(Path::new(path))?;
-            checkpoint_load::writes(&mut w, std::time::Duration::ZERO, |n| n < 1_000)?;
+            checkpoint_load::writes(&mut w, std::time::Duration::ZERO, |n| n < edits)?;
             return Ok(());
         }
         [flag, mode, paths @ ..] if flag == "--memory-review" => {

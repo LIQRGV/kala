@@ -236,8 +236,12 @@ struct OpenedPrefix {
 }
 
 impl OpenedPrefix {
-    fn read(path: &Path, file: &std::fs::File) -> Result<Self, Error> {
-        if let Some((mut world, base)) = World::verified_checkpoint(path, file) {
+    fn read(
+        path: &Path,
+        file: &std::fs::File,
+        bases: &dyn checkpoint::BaseProvider,
+    ) -> Result<Self, Error> {
+        if let Some((mut world, base)) = World::verified_checkpoint(path, file, bases) {
             // The cache can race a truncation or failed fsync. If its tip no
             // longer fits the file, let the regular scan rediscover its state.
             if let Ok(tail) = log::scan_after_checkpoint(file, &base, world.journal.next_entry().0)
@@ -367,7 +371,12 @@ impl World {
     /// Any other damage, in any transaction, is [`Error::Corrupt`] instead,
     /// with the file untouched.
     pub fn open(path: &Path) -> Result<World, Error> {
-        Self::open_with(path, true, log::DEFAULT_BUSY_TIMEOUT)
+        Self::open_with(
+            path,
+            true,
+            log::DEFAULT_BUSY_TIMEOUT,
+            checkpoint::process_bases(),
+        )
     }
 
     /// Like [`World::open`], but a *damaged* last transaction (see
@@ -380,7 +389,12 @@ impl World {
     /// and [`World::acknowledge_recovery`].
     /// Clean logs and torn tails open exactly as with [`World::open`].
     pub fn open_refusing_damaged(path: &Path) -> Result<World, Error> {
-        Self::open_with(path, false, log::DEFAULT_BUSY_TIMEOUT)
+        Self::open_with(
+            path,
+            false,
+            log::DEFAULT_BUSY_TIMEOUT,
+            checkpoint::process_bases(),
+        )
     }
 
     /// [`World::open`], waiting up to `busy_timeout` (instead of the default
@@ -388,7 +402,7 @@ impl World {
     /// world's commits then wait as long (see
     /// [`World::set_busy_timeout`]).
     pub fn open_waiting(path: &Path, busy_timeout: Duration) -> Result<World, Error> {
-        Self::open_with(path, true, busy_timeout)
+        Self::open_with(path, true, busy_timeout, checkpoint::process_bases())
     }
 
     /// [`World::open_refusing_damaged`] with [`World::open_waiting`]'s
@@ -397,19 +411,22 @@ impl World {
         path: &Path,
         busy_timeout: Duration,
     ) -> Result<World, Error> {
-        Self::open_with(path, false, busy_timeout)
+        Self::open_with(path, false, busy_timeout, checkpoint::process_bases())
     }
 
-    fn open_with(
+    /// Every open reads checkpoints through `bases`: the process-wide
+    /// registry for the public entry points, a caller's own for tests.
+    pub(super) fn open_with(
         path: &Path,
         report_damaged: bool,
         busy_timeout: Duration,
+        bases: &dyn checkpoint::BaseProvider,
     ) -> Result<World, Error> {
         // The path can come to name another file between opening it and
         // locking it (a `kala load --force` renames a new log over it):
         // then the open starts over on the file the path names now.
         for _ in 0..OPEN_ATTEMPTS {
-            if let Some(world) = Self::open_once(path, report_damaged, busy_timeout)? {
+            if let Some(world) = Self::open_once(path, report_damaged, busy_timeout, bases)? {
                 return Ok(world);
             }
         }
@@ -433,10 +450,12 @@ impl World {
         path: &Path,
         report_damaged: bool,
         busy_timeout: Duration,
+        bases: &dyn checkpoint::BaseProvider,
     ) -> Result<Option<World>, Error> {
         let mut writer = LogWriter::open_file(path, busy_timeout)?;
         // Errors of the lock-free look are not final: see below.
-        let first = OpenedPrefix::read(path, writer.file()).map(|state| (state.world, state.tip));
+        let first =
+            OpenedPrefix::read(path, writer.file(), bases).map(|state| (state.world, state.tip));
         #[cfg(feature = "test-hooks")]
         log::fire_hook(log::LogHook::OpenReplayed);
         let held = writer.lock()?;
@@ -453,11 +472,11 @@ impl World {
                         }
                         (world, tail.rest, tail.cause)
                     }),
-                    Err(Error::LogDiverged) => Self::scan_and_replay(&mut writer),
+                    Err(Error::LogDiverged) => Self::scan_and_replay(&mut writer, bases),
                     Err(e) => Err(e),
                 }
             }
-            _ => Self::scan_and_replay(&mut writer),
+            _ => Self::scan_and_replay(&mut writer, bases),
         };
         let (mut world, rest, cause) = settled?;
         // An in-memory buffer's length always fits a u64.
@@ -492,8 +511,9 @@ impl World {
     /// they are incomplete. Under the writer lock this is the file's state.
     fn scan_and_replay(
         writer: &mut LogWriter,
+        bases: &dyn checkpoint::BaseProvider,
     ) -> Result<(World, Vec<u8>, Option<CutCause>), Error> {
-        let state = OpenedPrefix::read(writer.path(), writer.file())?;
+        let state = OpenedPrefix::read(writer.path(), writer.file(), bases)?;
         writer.stand_at(state.tip);
         Ok((state.world, state.rest, state.cause))
     }
@@ -553,19 +573,23 @@ impl World {
     /// [`Error::UnsupportedVersion`] for a foreign header, or
     /// [`Error::Corrupt`] for any damage other than a torn or damaged tail.
     pub fn open_read_only(path: &Path) -> Result<World, Error> {
-        Self::open_reader(path, None)
+        Self::open_reader(path, None, checkpoint::process_bases())
     }
 
     /// Open a read-only snapshot confirmed against the journal under its shared
     /// lock. Backup callers must never export a writer's unflushed transaction.
     pub fn open_snapshot(path: &Path, timeout: std::time::Duration) -> Result<World, Error> {
-        Self::open_reader(path, Some(timeout))
+        Self::open_reader(path, Some(timeout), checkpoint::process_bases())
     }
 
-    fn open_reader(path: &Path, timeout: Option<std::time::Duration>) -> Result<World, Error> {
+    pub(super) fn open_reader(
+        path: &Path,
+        timeout: Option<std::time::Duration>,
+        bases: &dyn checkpoint::BaseProvider,
+    ) -> Result<World, Error> {
         let file = log::LogFile::open(path)?;
         let look = |file: &log::LogFile| {
-            let state = OpenedPrefix::read(path, file.file())?;
+            let state = OpenedPrefix::read(path, file.file(), bases)?;
             Ok::<_, Error>((state.world, state.tip, state.rest.len(), state.cause))
         };
         // First a look with no lock at all (the scan and the replay cost

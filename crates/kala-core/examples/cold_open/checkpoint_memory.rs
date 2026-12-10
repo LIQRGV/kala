@@ -21,7 +21,18 @@ fn pss() -> std::io::Result<u64> {
 }
 
 pub(super) fn sample(mode: &str, paths: &[String]) -> Result<()> {
-    if paths.is_empty() || !matches!(mode, "alone" | "worker" | "shared-alone" | "shared-worker") {
+    // full-worker publishes a full generation instead of a delta.
+    // rotated-worker publishes a delta right after such a rotation, while
+    // the writer still stands on the generation it was opened from.
+    let scenarios = [
+        "alone",
+        "worker",
+        "shared-alone",
+        "shared-worker",
+        "full-worker",
+        "rotated-worker",
+    ];
+    if paths.is_empty() || !scenarios.contains(&mode) {
         return Err("expected a memory scenario and at least one world".into());
     }
     let mut handles = Vec::new();
@@ -32,6 +43,9 @@ pub(super) fn sample(mode: &str, paths: &[String]) -> Result<()> {
         } else {
             None
         };
+        if mode == "rotated-worker" {
+            World::open_read_only(Path::new(path))?.checkpoint()?;
+        }
         handles.push((writer, reader));
     }
     let steady = pss()?;
@@ -59,7 +73,7 @@ pub(super) fn sample(mode: &str, paths: &[String]) -> Result<()> {
                         w,
                         Path::new(path),
                         pace,
-                        true,
+                        mode != "full-worker",
                         reader.as_ref(),
                     )
                     .map_err(|e| e.to_string())?;

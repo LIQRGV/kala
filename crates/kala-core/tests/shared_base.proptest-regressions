@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 08f750ae68e04d6184c0289acd133788e7f667977210786b0c564a5e86160d17 # shrinks to before = [], by_writer = [Note { who: 0, value: 0, tick: 0 }], by_second = [], after_delta = [], rotate = false
+cc ebf395ebe668e9926be87c4af34259dd5bce2dfa2199672285f87c04fa0695f3 # shrinks to before = [], by_writer = [], by_second = [Knows { who: 0, whom: 0, tick: 0, retract: false }], after_delta = [], rotate = false
+cc 34a0a2934c9e26745577b39c5fdc3cc4d5b0916fe6ba0089b3cbf363213a01d9 # shrinks to before = [], by_writer = [], by_second = [Create], after_delta = [], rotate = false

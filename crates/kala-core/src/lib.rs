@@ -42,6 +42,9 @@ pub use schema::{
 };
 pub use tick::{Precision, Tick};
 pub use value::{MAX_INDEXED_STRING_BYTES, Value, ValueError, ValueType, fold_for_search};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use world::BaseRegistry;
 pub use world::{
     AttrStats, Change, CommitResult, Concurrency, Correction, CutCause, Direction, EntryInfo,
     Finalized, FinalizedOp, HeldValues, IdMap, IndexDump, MAX_READ_KEYS, Mark, MeteredView, Op,

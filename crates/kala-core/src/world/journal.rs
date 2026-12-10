@@ -3,6 +3,7 @@
 //! file they are appended to.
 
 use super::*;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The in-memory row. A committed entry's ID is its one-based journal position.
@@ -32,7 +33,7 @@ impl StoredEntry {
 /// The correction state of one revision chain (keyed by its base entry in
 /// [`Journal::chains`]). A chain no correction has touched has none: see
 /// [`Chain::untouched`].
-#[derive(Clone, Copy, Debug, borsh::BorshSerialize, borsh::BorshDeserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, borsh::BorshSerialize, borsh::BorshDeserialize)]
 pub(super) struct Chain {
     /// The chain's last revision (0 = only the base entry).
     pub(super) rev: u32,
@@ -60,15 +61,24 @@ pub(super) struct Journal {
     /// The last committed transaction (0 = none yet).
     latest_tx: TxId,
     pub(super) checkpoint_base: Option<checkpoint::Anchor>,
+    /// The decoded checkpoint this handle's immutable tables come from, if
+    /// any. Never read through: holding it keeps the base registered for
+    /// other handles opened from the same file while these tables are in
+    /// use (see `checkpoint::shared`).
+    pub(super) shared_base: Option<Arc<checkpoint::DecodedBase>>,
     pub(super) transaction_context: Option<(TxId, Tick)>,
     /// The correction state of every revision chain a correction touched,
     /// by base entry. Derived from the log; maintained on commit and replay.
-    pub(super) chains: HashMap<EntryId, Chain>,
+    /// A checkpoint's chains are an immutable base shared by the handles on
+    /// it; this handle's later corrections are its own rows.
+    pub(super) chains: GrownMap<EntryId, Chain>,
     /// Every committed log entry, in log order: entry `i` has ID `i + 1`.
     /// Both kinds of world keep them (milestone 0), and an in-memory world
     /// numbers them exactly as a file-backed one, genesis included. Doctor
-    /// replays these for an in-memory world.
-    pub(super) entries: Vec<StoredEntry>,
+    /// replays these for an in-memory world. The entries a checkpoint
+    /// covers are an immutable prefix shared by the handles on it; what
+    /// this handle committed or replayed since is its own tail.
+    pub(super) entries: PrefixVec<StoredEntry>,
     /// Original IDs for a doctor rebuild that encountered a gap. Empty for
     /// dense journals, so normal opens and writes never allocate ID storage.
     survey_ids: Vec<EntryId>,
@@ -101,9 +111,10 @@ impl Journal {
         Journal {
             latest_tx: TxId(0),
             checkpoint_base: None,
+            shared_base: None,
             transaction_context: None,
-            chains: HashMap::new(),
-            entries: Vec::new(),
+            chains: GrownMap::default(),
+            entries: PrefixVec::default(),
             survey_ids: Vec::new(),
             log: None,
             reader: None,
@@ -117,6 +128,8 @@ impl Journal {
     pub(super) fn detached(&self) -> Self {
         Self {
             latest_tx: self.latest_tx,
+            // The copy reads the same base tables: keep them shareable.
+            shared_base: self.shared_base.clone(),
             chains: self.chains.clone(),
             entries: self.entries.clone(),
             survey_ids: self.survey_ids.clone(),
@@ -279,6 +292,9 @@ impl Journal {
     /// to a replay of a prefix of its entries.
     pub(super) fn restore_committed(&mut self, rebuilt: Journal) {
         self.checkpoint_base = rebuilt.checkpoint_base;
+        // With the rebuilt tables comes their base, or none: a replay has
+        // none, which releases the base the old tables stood on.
+        self.shared_base = rebuilt.shared_base;
         self.latest_tx = rebuilt.latest_tx;
         self.chains = rebuilt.chains;
         self.entries = rebuilt.entries;
@@ -333,7 +349,7 @@ impl Journal {
     }
 
     /// Every kept entry, in entry-ID order.
-    pub(super) fn entries(&self) -> &[StoredEntry] {
+    pub(super) fn entries(&self) -> &PrefixVec<StoredEntry> {
         &self.entries
     }
 

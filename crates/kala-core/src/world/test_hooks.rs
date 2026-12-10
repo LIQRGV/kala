@@ -99,6 +99,56 @@ impl World {
     }
 }
 
+impl World {
+    /// [`World::open`], sharing decoded checkpoint bases through `bases`
+    /// instead of the process-wide registry, so a test's handles share
+    /// only with each other. Not part of the supported API.
+    #[doc(hidden)]
+    pub fn open_with_bases(path: &Path, bases: &BaseRegistry) -> Result<World, Error> {
+        Self::open_with(path, true, log::DEFAULT_BUSY_TIMEOUT, bases)
+    }
+
+    /// [`World::open_read_only`], sharing through `bases` (see
+    /// [`World::open_with_bases`]). Not part of the supported API.
+    #[doc(hidden)]
+    pub fn open_read_only_with_bases(path: &Path, bases: &BaseRegistry) -> Result<World, Error> {
+        Self::open_reader(path, None, bases)
+    }
+
+    /// Whether this handle and `other` stand on one decoded checkpoint:
+    /// both hold the same registered base, and every immutable table under
+    /// their overlays is a single allocation. Not part of the supported API.
+    #[doc(hidden)]
+    pub fn shares_checkpoint_base_with(&self, other: &World) -> bool {
+        let (a, b) = (&self.journal, &other.journal);
+        matches!(
+            (&a.shared_base, &b.shared_base),
+            (Some(x), Some(y)) if std::sync::Arc::ptr_eq(x, y)
+        ) && a.entries.shares_prefix_with(&b.entries)
+            && a.chains.shares_base_with(&b.chains)
+            && self.indexes.shares_base_with(&other.indexes)
+    }
+}
+
+impl AttrCounts {
+    /// An attribute first written after the checkpoint has no base on
+    /// either handle: there is nothing to share.
+    fn shares_base_with(&self, other: &Self) -> bool {
+        let bases = [
+            self.entities.has_base(),
+            self.values.has_base(),
+            self.pairs.has_base(),
+            other.entities.has_base(),
+            other.values.has_base(),
+            other.pairs.has_base(),
+        ];
+        bases == [false; 6]
+            || self.entities.shares_base_with(&other.entities)
+                && self.values.shares_base_with(&other.values)
+                && self.pairs.shares_base_with(&other.pairs)
+    }
+}
+
 impl Journal {
     /// Takes the log file out, leaving an in-memory journal.
     pub(super) fn detach_log(&mut self) -> Option<LogWriter> {
@@ -114,6 +164,34 @@ impl Journal {
 }
 
 impl Indexes {
+    /// Whether every immutable table under these indexes is the one under
+    /// `other` (see [`World::shares_checkpoint_base_with`]).
+    fn shares_base_with(&self, other: &Self) -> bool {
+        let counts = self.attr_counts.iter().all(|(attr, mine)| {
+            other
+                .attr_counts
+                .get(attr)
+                .is_none_or(|theirs| mine.shares_base_with(theirs))
+        });
+        counts
+            && self.e_index.shares_base_with(&other.e_index)
+            && self.r_index.shares_base_with(&other.r_index)
+            && self.e_latest.shares_base_with(&other.e_latest)
+            && self.r_latest.shares_base_with(&other.r_latest)
+            && self.active_refs.shares_base_with(&other.active_refs)
+            && self.e_precision.shares_base_with(&other.e_precision)
+            && self
+                .e_latest_precision
+                .shares_base_with(&other.e_latest_precision)
+            && self.v_index.shares_base_with(&other.v_index)
+            && self.v_latest.shares_base_with(&other.v_latest)
+            && self.vfold_index.shares_base_with(&other.vfold_index)
+            && self.vfold_latest.shares_base_with(&other.vfold_latest)
+            && self.values.shares_base_with(&other.values)
+            && self.tick_counts.shares_base_with(&other.tick_counts)
+            && self.tick_history.shares_prefix_with(&other.tick_history)
+    }
+
     /// Damages one stored index (see [`World::tamper_index`]).
     fn tamper(&mut self, t: Tamper) {
         fn remove_nth<V: Clone>(index: &mut OrderedMap<V>, nth: usize) {
