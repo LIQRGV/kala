@@ -1,0 +1,257 @@
+diff --git a/crates/kala-bolt/src/lib.rs b/crates/kala-bolt/src/lib.rs
+index df0499a..4bccc1b 100644
+--- a/crates/kala-bolt/src/lib.rs
++++ b/crates/kala-bolt/src/lib.rs
+@@ -30,3 +30,5 @@ mod transaction;
+ mod write;
+
+ use kala_query::reads;
++
++pub static BENCH_GROUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+diff --git a/crates/kala-bolt/src/session.rs b/crates/kala-bolt/src/session.rs
+index 9a99c8f..ba8f930 100644
+--- a/crates/kala-bolt/src/session.rs
++++ b/crates/kala-bolt/src/session.rs
+@@ -675,12 +675,14 @@ impl Session<'_> {
+                 ]));
+             }
+             tx.with(|t| t.set_deadline(deadline));
+-            let (world, result) =
+-                if transaction.concurrency == crate::transaction::ConcurrencyMode::Optimistic {
+-                    self.registry.group_commit(&db, *tx, deadline, read)?
+-                } else {
+-                    tx.commit()
+-                };
++            let (world, result) = if transaction.concurrency
++                == crate::transaction::ConcurrencyMode::Optimistic
++                && crate::BENCH_GROUP.load(std::sync::atomic::Ordering::Relaxed)
++            {
++                self.registry.group_commit(&db, *tx, deadline, read)?
++            } else {
++                tx.commit()
++            };
+             let result = result.map_err(|e| {
+                 self.log_refused(&db, "conflict");
+                 write::commit_error(&world, e, &forms, read)
+diff --git a/crates/kala-bolt/tests/author_contention.rs b/crates/kala-bolt/tests/author_contention.rs
+new file mode 100644
+index 0000000..096cd66
+--- /dev/null
++++ b/crates/kala-bolt/tests/author_contention.rs
+@@ -0,0 +1,179 @@
++#[path = "common/client.rs"]
++mod client;
++mod common;
++
++use client::{Client, map, string};
++use common::{Running, VARROW};
++
++use kala_bolt::{Server, ServerConfig};
++use kala_core::{Tick, World};
++use std::sync::{Barrier, atomic::Ordering};
++use std::thread;
++use std::time::{Duration, Instant};
++
++const TOTAL: usize = 256;
++const READY: usize = 32;
++
++fn server() -> Running {
++    let dir = tempfile::tempdir().unwrap();
++    drop(kala_fixture::load_fixture_to(VARROW, &dir.path().join("varrow.kala")).unwrap());
++    let config = ServerConfig {
++        listen: vec!["127.0.0.1:0".parse().unwrap()],
++        default_db: Some("varrow".into()),
++        max_write_transactions: 2 * READY,
++        checkpoint_on_shutdown: false,
++        ..Default::default()
++    };
++    let server = Server::bind_accounts(dir.path(), config).unwrap();
++    Running::from_server(dir, server)
++}
++
++fn connect(server: &Running) -> Client {
++    let c = Client::ready(server);
++    c.stream.set_nodelay(true).unwrap();
++    c
++}
++
++fn begin(c: &mut Client, pessimistic: bool) {
++    let mode = if pessimistic {
++        "pessimistic"
++    } else {
++        "optimistic"
++    };
++    c.send(
++        0x11,
++        vec![map(&[(
++            "tx_metadata",
++            map(&[("concurrency_mode", string(mode))]),
++        )])],
++    );
++    c.success();
++}
++
++fn commit(c: &mut Client) {
++    c.send(0x12, vec![]);
++    c.success();
++}
++
++fn form(body: &str) -> String {
++    format!("// kala:datalog\n{body}")
++}
++
++fn world(s: &Running) -> World {
++    World::open_read_only(&s.dir.path().join("varrow.kala")).unwrap()
++}
++
++fn handles() -> Vec<String> {
++    let mut list: Vec<_> = (1..=24).map(|n| format!("v{n:02}")).collect();
++    list.extend(
++        [
++            "edwin", "greg", "mara", "lisa", "tomas", "hild", "osric", "wren",
++        ]
++        .map(str::to_owned),
++    );
++    list
++}
++
++fn p95(samples: &mut [u64]) -> u64 {
++    samples.sort_unstable();
++    samples[(samples.len() * 95).div_ceil(100) - 1]
++}
++
++fn independent(rep: usize, writers: usize, explicit: bool) {
++    let s = server();
++    let mut clients: Vec<_> = (0..writers).map(|_| connect(&s)).collect();
++    let names = handles();
++    let mut seed = String::from("[");
++    for name in &names {
++        for field in 0..TOTAL / names.len() {
++            seed.push_str(&format!("[:assert :{name} :draft_{field} 0 :at 0]"));
++        }
++    }
++    seed.push(']');
++    clients[0].query(&form(&seed));
++    clients[0].query(&form("[:find ?n :at 45 :where [:v01 :name ?n]]"));
++    let old = world(&s).latest_tx().0;
++    let gate = Barrier::new(writers + 1);
++    let before = kala_core::BENCH_SYNCS.load(Ordering::Relaxed);
++    let (elapsed, mut end_to_end, mut ack) = thread::scope(|scope| {
++        let mut jobs = Vec::new();
++        for (id, mut c) in clients.into_iter().enumerate() {
++            let gate = &gate;
++            let names = &names;
++            jobs.push(scope.spawn(move || {
++                let mut total = vec![];
++                let mut commit_only = vec![];
++                gate.wait();
++                for edit in (id..TOTAL).step_by(writers) {
++                    let name = &names[edit % names.len()];
++                    let field = edit / names.len();
++                    let op = form(&format!("[:set :{name} :draft_{field} 1 :at 45]"));
++                    let start = Instant::now();
++                    if explicit {
++                        begin(&mut c, false);
++                    }
++                    let write = Instant::now();
++                    c.run_empty(&op);
++                    let run_ack = write.elapsed();
++                    c.pull(-1);
++                    let acknowledged = if explicit {
++                        let committing = Instant::now();
++                        commit(&mut c);
++                        committing.elapsed()
++                    } else {
++                        run_ack
++                    };
++                    total.push(start.elapsed().as_micros() as u64);
++                    commit_only.push(acknowledged.as_micros() as u64);
++                }
++                (Instant::now(), total, commit_only)
++            }));
++        }
++        let started = Instant::now();
++        gate.wait();
++        let mut last = started;
++        let mut end_to_end = vec![];
++        let mut ack = vec![];
++        for j in jobs {
++            let (finished, times, commits) = j.join().unwrap();
++            last = last.max(finished);
++            end_to_end.extend(times);
++            ack.extend(commits);
++        }
++        (last - started, end_to_end, ack)
++    });
++    let syncs = kala_core::BENCH_SYNCS.load(Ordering::Relaxed) - before;
++    let reopened = world(&s);
++    assert_eq!(reopened.latest_tx().0 - old, TOTAL as u64);
++    for name in &names {
++        let entity = reopened.entity_by_handle(name).unwrap();
++        for field in 0..TOTAL / names.len() {
++            let values = reopened
++                .as_of(entity, &format!("draft_{field}"), Tick(45))
++                .unwrap();
++            assert_eq!(values, vec![kala_core::Value::I64(1)]);
++        }
++    }
++    let grouped = kala_bolt::BENCH_GROUP.load(Ordering::Relaxed);
++    if !grouped || writers == 1 {
++        assert_eq!(syncs, TOTAL as u64);
++    }
++    println!(
++        "sample,{rep},{grouped},{writers},{:.2},{},{},{syncs}",
++        TOTAL as f64 / elapsed.as_secs_f64(),
++        p95(&mut end_to_end),
++        p95(&mut ack)
++    );
++}
++#[test]
++#[ignore]
++fn compare() {
++    for rep in 1..=5 {
++        for n in [1, 8] {
++            for grouped in [rep % 2 == 0, rep % 2 == 1] {
++                kala_bolt::BENCH_GROUP.store(grouped, Ordering::Relaxed);
++                independent(rep, n, true);
++            }
++        }
++    }
++}
+diff --git a/crates/kala-core/src/lib.rs b/crates/kala-core/src/lib.rs
+index 2bc40c4..c028648 100644
+--- a/crates/kala-core/src/lib.rs
++++ b/crates/kala-core/src/lib.rs
+@@ -48,3 +48,5 @@ pub use world::{
+     OwnedCommit, OwnedTxn, RecoveryReport, TickMoved, TickOccupant, TxId, Txn, View, WorkMeter,
+     World, WriteResult,
+ };
++
++pub static BENCH_SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+diff --git a/crates/kala-core/src/log/writer.rs b/crates/kala-core/src/log/writer.rs
+index 52b9e4d..58f0066 100644
+--- a/crates/kala-core/src/log/writer.rs
++++ b/crates/kala-core/src/log/writer.rs
+@@ -950,6 +950,7 @@ impl LogWriter {
+                 .faults
+                 .before_sync()
+                 .and_then(|()| self.file.sync_data());
++            if synced.is_ok() { crate::BENCH_SYNCS.fetch_add(1,std::sync::atomic::Ordering::Relaxed); }
+             if synced.is_err() {
+                 // Best effort: if the cut fails too, the writer is failed
+                 // anyway and reopening judges whatever reached the disk.
+diff --git a/crates/kala-core/src/log/writer/group.rs b/crates/kala-core/src/log/writer/group.rs
+index f5d534a..a8af964 100644
+--- a/crates/kala-core/src/log/writer/group.rs
++++ b/crates/kala-core/src/log/writer/group.rs
+@@ -90,7 +90,9 @@ impl PreparedGroup {
+             #[cfg(feature = "test-hooks")]
+             super::super::fault::fire(super::super::fault::LogHook::BeforeSync);
+             pending.faults.before_sync()?;
+-            file.sync_data()
++            file.sync_data()?;
++            crate::BENCH_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            Ok(())
+         });
+         if result.is_err() {
+             rollback.truncate()?;

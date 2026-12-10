@@ -1339,7 +1339,15 @@ impl Txn<'_> {
 
     /// The body of [`Txn::commit`]; `warn` selects whether the overlap
     /// warnings diff is computed. Nothing else depends on it.
-    pub(super) fn commit_with(mut self, warn: bool) -> Result<CommitResult, Error> {
+    pub(super) fn commit_with(self, warn: bool) -> Result<CommitResult, Error> {
+        self.commit_under(warn, None)
+    }
+
+    pub(super) fn commit_under(
+        mut self,
+        warn: bool,
+        group_lock: Option<WriterLock>,
+    ) -> Result<CommitResult, Error> {
         if self.s.poisoned {
             return Err(Error::TransactionAborted);
         }
@@ -1367,14 +1375,20 @@ impl Txn<'_> {
         let held = match self.s.held.take() {
             Some(held) => Some(held),
             None => {
-                let busy = self.world.busy_timeout();
-                if let Some(deadline) = self.s.deadline {
-                    self.world.set_busy_timeout(
-                        busy.min(deadline.saturating_duration_since(std::time::Instant::now())),
-                    );
-                }
-                let locked = self.world.lock_log();
-                self.world.set_busy_timeout(busy);
+                let locked = if let Some(lock) = group_lock {
+                    self.world.journal.after_lock(&lock);
+                    Ok(Some(lock))
+                } else {
+                    let busy = self.world.busy_timeout();
+                    if let Some(deadline) = self.s.deadline {
+                        self.world.set_busy_timeout(
+                            busy.min(deadline.saturating_duration_since(std::time::Instant::now())),
+                        );
+                    }
+                    let locked = self.world.lock_log();
+                    self.world.set_busy_timeout(busy);
+                    locked
+                };
                 self.check_deadline()?;
                 match locked? {
                     Some(held) => {
@@ -1409,8 +1423,7 @@ impl Txn<'_> {
         let before = OverlapsBefore::capture(scope, self.world);
         self.check_deadline()?;
         self.world.journal.append(held.as_ref(), &encoded)?;
-        // Durable: other handles may commit while this one updates its
-        // own copy.
+        // A group holds its outer lock and keeps this copy private until sync.
         drop(held);
         let entries = self.apply(&encoded);
         self.world.finish_committed_tx(self.s.tx);

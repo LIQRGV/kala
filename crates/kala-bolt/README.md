@@ -674,6 +674,13 @@ the transaction's **first write form**, on the world as it is then:
   update selects all input rows before applying its writes. Other sessions
   see the changes after commit. Rollback discards them.
 
+**Group commit.** A lone explicit optimistic writer commits immediately. When
+several COMMIT requests are ready for the same database, up to eight can
+share a journal sync. Each writer validates against earlier accepted edits
+and receives its own transaction ID and bookmark after the sync succeeds.
+A conflicting edit receives the usual conflict response. Auto-commit, weak
+and pessimistic transactions continue to use their individual commit paths.
+
 An explicit `CANON` or `:canon` selects committed history. A number above
 the pinned committed canon is capped there. An explicit story tick can
 read staged facts at that point in story time.

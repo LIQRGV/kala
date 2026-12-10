@@ -675,7 +675,12 @@ impl Session<'_> {
                 ]));
             }
             tx.with(|t| t.set_deadline(deadline));
-            let (world, result) = tx.commit();
+            let (world, result) =
+                if transaction.concurrency == crate::transaction::ConcurrencyMode::Optimistic {
+                    self.registry.group_commit(&db, *tx, deadline, read)?
+                } else {
+                    tx.commit()
+                };
             let result = result.map_err(|e| {
                 self.log_refused(&db, "conflict");
                 write::commit_error(&world, e, &forms, read)

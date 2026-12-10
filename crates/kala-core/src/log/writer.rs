@@ -3,6 +3,9 @@
 //! transactions; and the reads of the file that handles sharing it make
 //! (a whole-file scan, the tail after a handle's last transaction).
 
+mod group;
+pub(crate) use group::PreparedGroup;
+
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -38,12 +41,27 @@ const MAX_LOCK_POLL: Duration = Duration::from_millis(20);
 /// that ignore it. It belongs to the open file, so it also ends when the
 /// process dies.
 #[derive(Debug)]
-pub(crate) struct WriterLock {
+pub(crate) enum WriterLock {
+    Single(FileLock),
+    Group(Arc<PreparedGroup>),
+}
+
+impl WriterLock {
+    fn file(&self) -> &File {
+        match self {
+            Self::Single(lock) => &lock.file,
+            Self::Group(group) => group.file(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FileLock {
     file: Arc<File>,
     _turn: Turn,
 }
 
-impl Drop for WriterLock {
+impl Drop for FileLock {
     fn drop(&mut self) {
         // Released explicitly, not by closing: a child process forked
         // meanwhile shares the open file until it execs, and closing our
@@ -62,14 +80,14 @@ fn lock(
     handoff: &Arc<Handoff>,
     kind: TurnKind,
     timeout: Duration,
-) -> Result<WriterLock, Error> {
+) -> Result<FileLock, Error> {
     let started = Instant::now();
     let turn = handoff.take(kind, timeout)?;
     let mut pause = Duration::from_millis(1);
     loop {
         match file.try_lock() {
             Ok(()) => {
-                return Ok(WriterLock {
+                return Ok(FileLock {
                     file: file.clone(),
                     _turn: turn,
                 });
@@ -783,15 +801,15 @@ impl LogWriter {
     /// (`cause`) and where it went.
     pub(crate) fn cut_tail(
         &mut self,
-        _held: &WriterLock,
+        held: &WriterLock,
         tail: &[u8],
         cause: CutCause,
     ) -> Result<RecoveryReport, Error> {
-        let quarantine = quarantine(&self.path, &self.file, self.len, tail)?;
+        let quarantine = quarantine(&self.path, held.file(), self.len, tail)?;
         // The size change is metadata: `sync_all` makes it durable. Appends
         // (O_APPEND) then start at the new end.
-        self.file.set_len(self.len)?;
-        self.file.sync_all()?;
+        held.file().set_len(self.len)?;
+        held.file().sync_all()?;
         Ok(RecoveryReport {
             // An in-memory buffer's length always fits a u64.
             bytes_cut: tail.len() as u64,
@@ -810,6 +828,7 @@ impl LogWriter {
             TurnKind::Write,
             self.busy_timeout,
         )
+        .map(WriterLock::Single)
     }
 
     /// How long [`LogWriter::lock`] waits.
@@ -844,11 +863,14 @@ impl LogWriter {
         if !self.path_is_this_file()? {
             return Err(Error::LogDiverged);
         }
-        // The lock passed in is this writer's own: it was taken on this
-        // very open file, so the shared lock must not be (it would replace
-        // the exclusive one).
-        debug_assert!(held.is_none_or(|h| Arc::ptr_eq(&h.file, &self.file)));
-        read_tail(&self.file, &tip, next_entry, held.is_some(), wait)
+        // Use the descriptor holding the OS lock, including for other members
+        // of a group on platforms with mandatory file locking.
+        let file = held.map_or(&*self.file, WriterLock::file);
+        let mut tail = read_tail(file, &tip, next_entry, held.is_some(), wait)?;
+        if let Some(WriterLock::Group(group)) = held {
+            group.extend_tail(&mut tail, tip)?;
+        }
+        Ok(tail)
     }
 
     /// Whether the writer's path still names the file it has open.
@@ -906,12 +928,15 @@ impl LogWriter {
     /// Before anything is written the file and this writer must agree (see
     /// [`LogWriter::continues_file`]); if they don't, nothing is written or
     /// cut, the writer is marked failed and this is [`Error::LogDiverged`].
-    pub(crate) fn append(&mut self, _held: &WriterLock, txn: &EncodedTxn) -> Result<(), Error> {
+    pub(crate) fn append(&mut self, held: &WriterLock, txn: &EncodedTxn) -> Result<(), Error> {
         self.check()?;
         #[cfg(feature = "test-hooks")]
         super::fault::fire(super::fault::LogHook::BeforeAppend);
+        if let WriterLock::Group(group) = held {
+            return group.stage(self, txn);
+        }
         let buf = &txn.bytes;
-        if !self.continues_file(txn)? {
+        if !self.continues_file(txn, self.file.metadata()?.len()) {
             return Err(self.refuse(Error::LogDiverged));
         }
         let res = self
@@ -973,13 +998,13 @@ impl LogWriter {
     /// program that ignores it may write the file, and a caller that caught
     /// a panic between an append and its bookkeeping would otherwise go on
     /// with a stale length.
-    fn continues_file(&self, txn: &EncodedTxn) -> Result<bool, Error> {
+    fn continues_file(&self, txn: &EncodedTxn, end: u64) -> bool {
         let Some(tip) = self.tip else {
-            return Ok(false);
+            return false;
         };
         let Some(super::EntryBody::Commit { tx, checksum }) = txn.entries.last().map(|e| &e.body)
         else {
-            return Ok(false);
+            return false;
         };
         let Some(covered) = txn
             .bytes
@@ -987,12 +1012,12 @@ impl LogWriter {
             .checked_sub(4)
             .and_then(|end| txn.bytes.get(BEGIN_LEN..end))
         else {
-            return Ok(false);
+            return false;
         };
-        Ok(self.len == tip.end
-            && self.file.metadata()?.len() == self.len
+        self.len == tip.end
+            && end == self.len
             && tip.tx.0.checked_add(1) == Some(tx.0)
-            && super::chained_checksum(tip.checksum, covered) == *checksum)
+            && super::chained_checksum(tip.checksum, covered) == *checksum
     }
 
     /// Marks the writer failed with `why` (nothing more is appended until

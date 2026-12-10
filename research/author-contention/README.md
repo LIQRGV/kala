@@ -4,7 +4,9 @@
 
 The December 8 experiment kept the existing optimistic commit path and archived the prototype and its probes as patches. Group commit helped concurrent Bolt authors substantially on this disk. The prototype missed the single-writer latency budget in those paired trials.
 
-The December 9 retry passed the original criteria. Eight-writer throughput rose 69%, single-writer full-save p95 fell 2.6% in the paired trials, and a second test alternating paths on one connection found a 0.7% reduction. Group commit merits engineering review for explicit optimistic Bolt writes. Production still uses the existing commit path. [Retry measurements and reproduction](retry/README.md)
+The December 9 retry passed the original criteria. Eight-writer throughput rose 69%, single-writer full-save p95 fell 2.6% in the paired trials, and a second test alternating paths on one connection found a 0.7% reduction. This qualified explicit optimistic Bolt writes for production implementation. [Retry measurements and reproduction](retry/README.md)
+
+The integrated Bolt path groups up to eight ready optimistic commits per world. Its five-pair release check found 78.1% higher eight-writer throughput and a 9.9% reduction in single-writer full-save p95. [Production measurements and durability tests](production/README.md)
 
 ## Workload
 

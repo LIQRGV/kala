@@ -24,6 +24,8 @@ kala-system = { path = "../kala-system" }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
 
 [dev-dependencies]
+# Exercise group sync and unwind deterministically at the journal boundary.
+kala-core = { path = "../kala-core", features = ["test-hooks"] }
 # Fresh self-signed certificates for the transport conformance suite.
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 # The crate's own tests use the test hooks.

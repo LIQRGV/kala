@@ -1,6 +1,6 @@
 # Group commit retry, December 9, 2026
 
-The archived prototype met all three original criteria on this retry. Eight-writer throughput rose 69%, the single-writer full-save p95 stayed within the 5% budget, and acknowledged edits recovered with distinct transaction IDs. This supports taking group commit forward for engineering review. The production commit path remains optimistic with one sync per commit.
+The archived prototype met all three original criteria on this retry. Eight-writer throughput rose 69%, the single-writer full-save p95 stayed within the 5% budget, and acknowledged edits recovered with distinct transaction IDs. This supports taking group commit forward for engineering review. Production at the time of this retry used one sync per commit. The subsequent implementation has its own [measurements and durability tests](../production/README.md).
 
 ## Paired replication
 
