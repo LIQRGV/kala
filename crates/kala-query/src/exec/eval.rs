@@ -124,6 +124,17 @@ impl Exec<'_, '_> {
         dir: kala_core::Direction,
         t: Tick,
     ) -> Result<Vec<(EntityId, EdgeId)>, CoreError> {
+        if self.budget.memo.neighbors.is_none()
+            && self
+                .budget
+                .limits
+                .max_bytes
+                .saturating_sub(self.budget.bytes)
+                >= BYTES
+            && let Some(scope) = self.view.cached_neighbor_snapshots(id, attr, dir)
+        {
+            self.budget.keep_neighbors(scope);
+        }
         let before = self.meter.keys();
         let result = self.read_view().neighbors(id, attr, dir, t)?;
         const BYTES: usize = kala_core::QueryNeighborSnapshots::MAX_BYTES;

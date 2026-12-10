@@ -611,7 +611,7 @@ impl World {
             indexes,
             neighbor_snapshots: None,
             warning_cache: None,
-            query_scope_busy: Default::default(),
+            query_scope: Default::default(),
             journal,
             gate: WriteGate::open(),
         };

@@ -47,6 +47,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 ("cypher", kala_cypher::prepare(&w, &cypher)?.plan),
                 ("datalog", kala_datalog::prepare(&w, &datalog)?.plan),
             ] {
+                // Advance the handle before each language so each first optimized
+                // execution starts cold, including when measuring a historical canon.
+                w.create_entity("N", None)?;
+                let mut cold = [0; 2];
                 let mut rows = None;
                 let mut times = [Vec::new(), Vec::new()];
                 let mut steps = [0; 2];
@@ -58,6 +62,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                         };
                         let start = Instant::now();
                         let (r, u) = run_with(&w, &plan, &Params::new(), RunOptions::new(limits))?;
+                        if round == 0 {
+                            cold[i] = start.elapsed().as_micros();
+                        }
                         if round > 0 {
                             times[i].push(start.elapsed().as_micros());
                         }
@@ -70,8 +77,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     samples.sort_unstable();
                 }
                 println!(
-                    "{lang},{partners},{historical},{},{},{},{}",
-                    times[0][4], times[1][4], steps[0], steps[1]
+                    "{lang},{partners},{historical},{},{},{},{},{},{}",
+                    cold[0], cold[1], times[0][4], times[1][4], steps[0], steps[1]
                 );
             }
         }

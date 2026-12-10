@@ -297,6 +297,10 @@ impl World {
     /// Release this handle's optional adjacency snapshots.
     pub fn clear_neighbor_snapshots(&mut self) {
         self.neighbor_snapshots = None;
+        *self
+            .query_scope
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -352,17 +356,13 @@ impl View<'_> {
 /// The ordinary neighbor reader handles retirements, direction and edge identity.
 pub struct QueryNeighborSnapshots<'w> {
     base: MeteredView<'w>,
-    scope: Prepared,
-    _lease: ScopeLease<'w>,
+    slot: std::sync::MutexGuard<'w, Option<CachedScope>>,
 }
 
-// One query may prepare adjacency per handle. Release on eviction, error or unwind.
-struct ScopeLease<'w>(&'w std::sync::atomic::AtomicBool);
-
-impl Drop for ScopeLease<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
-    }
+#[derive(Debug)]
+pub(super) struct CachedScope {
+    pub(super) canon: Option<TxId>,
+    scope: Prepared,
 }
 
 impl QueryNeighborSnapshots<'_> {
@@ -372,7 +372,7 @@ impl QueryNeighborSnapshots<'_> {
     pub fn view(&self) -> MeteredView<'_> {
         MeteredView {
             view: View {
-                prepared: Some(&self.scope),
+                prepared: self.slot.as_ref().map(|cached| &cached.scope),
                 ..self.base.view
             },
         }
@@ -380,6 +380,34 @@ impl QueryNeighborSnapshots<'_> {
 }
 
 impl<'w> MeteredView<'w> {
+    /// Borrow an already prepared scope for this world and canon. A concurrent
+    /// user keeps its scope; other queries continue on the ordinary indexes.
+    pub fn cached_neighbor_snapshots(
+        &self,
+        entity: EntityId,
+        name: &str,
+        dir: Direction,
+    ) -> Option<QueryNeighborSnapshots<'w>> {
+        let view = self.view;
+        if view.prepared.is_some() || view.world.journal.transaction_context.is_some() {
+            return None;
+        }
+        let slot = view.world.query_scope.try_lock().ok()?;
+        let cache = slot.as_ref()?;
+        let scope = &cache.scope;
+        if cache.canon != Some(view.canon) || scope.entity != entity {
+            return None;
+        }
+        let (attr, dir) = view.neighbor_direction(entity, name, dir).ok()?;
+        if attr != scope.attr
+            || (dir.reads_in() && scope.incoming.is_none())
+            || (dir.reads_out() && scope.out.is_none())
+        {
+            return None;
+        }
+        Some(QueryNeighborSnapshots { base: *self, slot })
+    }
+
     /// Prepare one repeatedly enumerated directed endpoint. Limit temporary and
     /// retained allocations even when its complete history would be very large.
     pub fn query_neighbor_snapshots(
@@ -394,15 +422,14 @@ impl<'w> MeteredView<'w> {
         if dir == Direction::Both || view.prepared.is_some() {
             return Ok(None);
         }
-        use std::sync::atomic::Ordering;
-        let busy = &view.world.query_scope_busy;
-        if busy
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        if view.world.journal.transaction_context.is_some() {
             return Ok(None);
         }
-        let lease = ScopeLease(busy);
+        let Ok(mut slot) = view.world.query_scope.try_lock() else {
+            return Ok(None);
+        };
+        // Drop the previous scope before allocating its replacement.
+        *slot = None;
         let ix = &view.world.indexes;
         let outgoing = dir == Direction::Out;
         let (index, prefix) = if outgoing {
@@ -434,8 +461,24 @@ impl<'w> MeteredView<'w> {
             return Ok(None);
         }
         facts.sort_unstable_by_key(|f| f.0);
-        let mut ticks: Vec<_> = (0..16)
-            .map(|i| facts[i * (facts.len() - 1) / 15].0)
+        let mut members = BTreeSet::new();
+        let mut peak_members = 0;
+        for &(_, partner, op) in &facts {
+            match op {
+                Op::Assert => {
+                    members.insert(partner);
+                }
+                Op::Retract => {
+                    members.remove(&partner);
+                }
+            }
+            peak_members = peak_members.max(members.len());
+        }
+        // Denser timelines need fewer anchors to respect the same space cap.
+        // Include per-anchor overhead even for empty or single-member sets.
+        let anchors = (24_576 / (peak_members + 16)).clamp(2, 512);
+        let mut ticks: Vec<_> = (0..anchors)
+            .map(|i| facts[i * (facts.len() - 1) / (anchors - 1)].0)
             .collect();
         ticks.dedup();
         let timeline = Timeline::build(&ticks, view.canon, facts);
@@ -444,16 +487,16 @@ impl<'w> MeteredView<'w> {
         } else {
             (None, Some(timeline))
         };
-        Ok(Some(QueryNeighborSnapshots {
-            base: *self,
-            _lease: lease,
+        *slot = Some(CachedScope {
+            canon: Some(view.canon),
             scope: Prepared {
                 entity,
                 attr,
                 out,
                 incoming,
             },
-        }))
+        });
+        Ok(Some(QueryNeighborSnapshots { base: *self, slot }))
     }
 }
 

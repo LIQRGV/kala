@@ -476,7 +476,7 @@ pub struct World {
     /// Caller-selected, disposable adjacency snapshots for this handle.
     neighbor_snapshots: Option<Box<neighbor_snapshots::Prepared>>,
     warning_cache: Option<Box<txn::WarningCache>>,
-    query_scope_busy: std::sync::atomic::AtomicBool,
+    query_scope: std::sync::Mutex<Option<neighbor_snapshots::CachedScope>>,
     /// What was committed, in author order: the kept log entries, the
     /// latest tx, the correction chains and the log file (see [`Journal`]).
     journal: Journal,
@@ -517,7 +517,7 @@ impl World {
             indexes: Indexes::new(fnv1a64),
             neighbor_snapshots: None,
             warning_cache: None,
-            query_scope_busy: Default::default(),
+            query_scope: Default::default(),
             journal: Journal::in_memory(),
             gate: WriteGate::open(),
         };
@@ -704,6 +704,15 @@ impl World {
     fn finish_committed_tx(&mut self, tx: TxId) {
         // A warning computation holding the cache reinstalls it at the new canon.
         self.warning_cache = None;
+        // Retire the scope in constant time. Reclamation of its bounded storage
+        // is paid by a subsequent preparation or an explicit clear.
+        if let Some(cache) = self
+            .query_scope
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            cache.canon = None;
+        }
         let tick = self.indexes.latest_tick();
         if self
             .indexes

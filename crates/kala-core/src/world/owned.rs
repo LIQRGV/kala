@@ -134,7 +134,7 @@ impl World {
             // Private edits share one provisional tx until commit.
             neighbor_snapshots: None,
             warning_cache: None,
-            query_scope_busy: Default::default(),
+            query_scope: Default::default(),
             journal: self.journal.detached(),
             gate: WriteGate::read_only(Default::default()),
         }

@@ -236,9 +236,14 @@ fn query_scope_is_capped_and_reads_at_its_preparation_canon() {
     );
     drop(scope);
     assert!(
-        old.query_neighbor_snapshots(hub, "visits", Direction::In)
-            .unwrap()
+        old.cached_neighbor_snapshots(hub, "visits", Direction::In)
             .is_some()
+    );
+    assert!(
+        w.at_canon(w.latest_tx())
+            .metered(&meter)
+            .cached_neighbor_snapshots(hub, "visits", Direction::In)
+            .is_none()
     );
     let mut tx = w.begin();
     for t in 1..=4096 {
@@ -251,6 +256,12 @@ fn query_scope_is_capped_and_reads_at_its_preparation_canon() {
         }
     }
     tx.commit_quiet().unwrap();
+    assert!(
+        w.at_canon(original)
+            .metered(&meter)
+            .cached_neighbor_snapshots(hub, "visits", Direction::In)
+            .is_none()
+    );
     let view = w.at_canon(w.latest_tx()).metered(&meter);
     assert!(
         view.query_neighbor_snapshots(hub, "visits", Direction::In)
