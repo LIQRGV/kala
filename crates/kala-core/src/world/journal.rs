@@ -5,6 +5,30 @@
 use super::*;
 use std::time::Duration;
 
+/// The in-memory row. A committed entry's ID is its one-based journal position.
+#[derive(Clone, Debug, borsh::BorshSerialize, borsh::BorshDeserialize)]
+pub(super) struct StoredEntry {
+    pub(super) tx: TxId,
+    pub(super) body: EntryBody,
+}
+
+impl StoredEntry {
+    pub(super) fn info(&self, id: EntryId) -> EntryInfo {
+        EntryInfo {
+            id,
+            tx: self.tx,
+            body: self.body.clone(),
+        }
+    }
+
+    pub(super) fn log_entry(&self, id: EntryId) -> LogEntry {
+        LogEntry {
+            id,
+            body: self.body.clone(),
+        }
+    }
+}
+
 /// The correction state of one revision chain (keyed by its base entry in
 /// [`Journal::chains`]). A chain no correction has touched has none: see
 /// [`Chain::untouched`].
@@ -44,7 +68,10 @@ pub(super) struct Journal {
     /// Both kinds of world keep them (milestone 0), and an in-memory world
     /// numbers them exactly as a file-backed one, genesis included. Doctor
     /// replays these for an in-memory world.
-    pub(super) entries: Vec<EntryInfo>,
+    pub(super) entries: Vec<StoredEntry>,
+    /// Original IDs for a doctor rebuild that encountered a gap. Empty for
+    /// dense journals, so normal opens and writes never allocate ID storage.
+    survey_ids: Vec<EntryId>,
     /// The log file, for a file-backed world; `None` in memory. Visible to
     /// the module for the `test_hooks` (fault injection, rebuilds).
     pub(super) log: Option<LogWriter>,
@@ -77,6 +104,7 @@ impl Journal {
             transaction_context: None,
             chains: HashMap::new(),
             entries: Vec::new(),
+            survey_ids: Vec::new(),
             log: None,
             reader: None,
             bytes_read: 0,
@@ -91,6 +119,7 @@ impl Journal {
             latest_tx: self.latest_tx,
             chains: self.chains.clone(),
             entries: self.entries.clone(),
+            survey_ids: self.survey_ids.clone(),
             ..Self::in_memory()
         }
     }
@@ -253,6 +282,7 @@ impl Journal {
         self.latest_tx = rebuilt.latest_tx;
         self.chains = rebuilt.chains;
         self.entries = rebuilt.entries;
+        self.survey_ids = rebuilt.survey_ids;
     }
 
     /// Keeps the entries of committed transaction `tx` (in log order, right
@@ -282,8 +312,14 @@ impl Journal {
     /// for doctor's collecting replay, whose kept entries may have ID gaps
     /// (see [`Journal::kept_entry`]).
     pub(super) fn keep(&mut self, entry: LogEntry, tx: TxId) {
-        self.entries.push(EntryInfo {
-            id: entry.id,
+        if !self.survey_ids.is_empty() {
+            self.survey_ids.push(entry.id);
+        } else if entry.id != self.next_entry() {
+            self.survey_ids
+                .extend((1..self.next_entry().0).map(EntryId));
+            self.survey_ids.push(entry.id);
+        }
+        self.entries.push(StoredEntry {
             tx,
             body: entry.body,
         });
@@ -293,31 +329,44 @@ impl Journal {
     /// keep the genesis entries as its file has them).
     pub(super) fn clear_entries(&mut self) {
         self.entries.clear();
+        self.survey_ids.clear();
     }
 
     /// Every kept entry, in entry-ID order.
-    pub(super) fn entries(&self) -> &[EntryInfo] {
+    pub(super) fn entries(&self) -> &[StoredEntry] {
         &self.entries
     }
 
+    /// Recover an ID from an absolute index, including in a partial doctor rebuild.
+    pub(super) fn id_at(&self, index: usize) -> EntryId {
+        self.survey_ids
+            .get(index)
+            .copied()
+            .unwrap_or(EntryId(index as u64 + 1))
+    }
+
+    pub(super) fn indexed_entries(&self) -> impl Iterator<Item = (EntryId, &StoredEntry)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (self.id_at(i), e))
+    }
+
     /// The kept entry with ID `id` (see [`World::entry`]), borrowed.
-    pub(super) fn kept_entry(&self, id: EntryId) -> Option<&EntryInfo> {
-        let i = usize::try_from(id.0.checked_sub(1)?).ok()?;
-        match self.entries.get(i) {
-            Some(e) if e.id == id => Some(e),
-            // Only a doctor rebuild keeps entries with ID gaps (it leaves
-            // refused entries out); they still ascend, so search by ID.
-            _ => {
-                let i = self.entries.binary_search_by_key(&id, |e| e.id).ok()?;
-                self.entries.get(i)
-            }
+    pub(super) fn kept_entry(&self, id: EntryId) -> Option<&StoredEntry> {
+        let mut i = usize::try_from(id.0.checked_sub(1)?).ok()?;
+        if !self.survey_ids.is_empty() && self.survey_ids.get(i) != Some(&id) {
+            i = self.survey_ids.binary_search(&id).ok()?;
         }
+        self.entries.get(i)
     }
 
     /// The kept entries as log entries (without their tx): what a replay
     /// takes.
     pub(super) fn log_entries(&self) -> Vec<LogEntry> {
-        self.entries.iter().map(as_log_entry).collect()
+        self.indexed_entries()
+            .map(|(id, e)| e.log_entry(id))
+            .collect()
     }
 
     /// Every kept entry grouped by transaction, in log order: what doctor
@@ -325,8 +374,8 @@ impl Journal {
     /// disk instead).
     pub(super) fn kept_txns(&self) -> Vec<SurveyedTxn> {
         let mut txns: Vec<SurveyedTxn> = Vec::new();
-        for e in &self.entries {
-            let entry = as_log_entry(e);
+        for (id, e) in self.indexed_entries() {
+            let entry = e.log_entry(id);
             match txns.last_mut() {
                 Some(t) if t.tx == e.tx => t.entries.push(entry),
                 _ => txns.push(SurveyedTxn {
@@ -475,10 +524,32 @@ pub(super) fn as_fact(body: &EntryBody) -> Option<FactFields<'_>> {
     }
 }
 
-/// A kept entry as the log entry it was read from or appended as.
-pub(super) fn as_log_entry(e: &EntryInfo) -> LogEntry {
-    LogEntry {
-        id: e.id,
-        body: e.body.clone(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_keeps_original_ids_after_skipped_entries() {
+        let mut journal = Journal::in_memory();
+        for n in [1, 2, 5, 8] {
+            journal.keep(
+                LogEntry {
+                    id: EntryId(n),
+                    body: EntryBody::Commit {
+                        tx: TxId(n),
+                        checksum: 0,
+                    },
+                },
+                TxId(n),
+            );
+        }
+        let ids: Vec<_> = journal.indexed_entries().map(|(id, _)| id.0).collect();
+        assert_eq!(ids, [1, 2, 5, 8]);
+        for n in 0..=9 {
+            assert_eq!(
+                journal.kept_entry(EntryId(n)).map(|e| e.tx.0),
+                ids.contains(&n).then_some(n)
+            );
+        }
     }
 }

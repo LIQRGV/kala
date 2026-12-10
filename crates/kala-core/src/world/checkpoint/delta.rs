@@ -49,7 +49,7 @@ struct Auxiliary<B: Ord> {
 }
 
 impl<'a> Auxiliary<&'a [u8]> {
-    fn collect(world: &'a World, entries: &[EntryInfo]) -> io::Result<Self> {
+    fn collect(world: &'a World, entries: &[StoredEntry]) -> io::Result<Self> {
         let mut out = Self::default();
         let i = &world.indexes;
         for (key, mark) in overlay(&i.e_index)?.1 {
@@ -71,7 +71,7 @@ impl<'a> Auxiliary<&'a [u8]> {
                 out.pairs.insert((attr, entity, part, *ordinal));
             }
         }
-        for (id, _) in entries.iter().filter_map(EntryInfo::revision) {
+        for (id, _) in entries.iter().filter_map(|e| e.body.revision()) {
             let chain = world
                 .journal
                 .chains
@@ -131,7 +131,7 @@ pub(super) fn write(world: &World, base: &Anchor, out: &mut impl Write) -> io::R
     Auxiliary::collect(world, entries)?.serialize(out)?;
     let history = &world.indexes.tick_history;
     history[history.partition_point(|(tx, _)| *tx <= base.tx)..].serialize(out)?;
-    entries.serialize(out)
+    write_entries(out, base.entry_count, entries)
 }
 
 #[derive(BorshDeserialize)]
@@ -141,7 +141,6 @@ struct Delta {
     tables: Tables,
     auxiliary: Auxiliary<Vec<u8>>,
     history: Vec<(TxId, Tick)>,
-    entries: Vec<EntryInfo>,
 }
 
 pub(super) fn load(
@@ -155,15 +154,12 @@ pub(super) fn load(
         return None;
     }
     let mut source = verified_payload_from(f, h, log, base.end).ok()?;
-    let d: Delta = borsh::from_reader(&mut source).ok()?;
-    if d.base != base.payload_digest
-        || d.entries.len() as u64 != h.entry_count - base.entry_count
-        || !d.entries.last().is_some_and(|e| {
-            e.id.0 == h.entry_count
-                && e.tx == h.tx
-                && matches!(e.body,EntryBody::Commit{tx,checksum} if tx==h.tx && checksum==h.chain)
-        })
-    {
+    let d = Delta::deserialize_reader(&mut source).ok()?;
+    if d.base != base.payload_digest {
+        return None;
+    }
+    let entries = read_entries(&mut source, base.entry_count, h.entry_count).ok()?;
+    if !h.matches_last_entry(&entries) {
         return None;
     }
     if let Some(catalog) = d.catalog {
@@ -172,7 +168,7 @@ pub(super) fn load(
     d.tables.apply(&mut world.indexes);
     d.auxiliary.apply(world);
     world.indexes.tick_history.extend(d.history);
-    world.journal.entries.extend(d.entries);
+    world.journal.entries.extend(entries);
     world.journal.set_latest_tx(h.tx);
     Some(log::ChainTip {
         tx: h.tx,

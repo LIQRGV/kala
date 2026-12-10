@@ -578,7 +578,8 @@ impl Txn<'_> {
         // Locate the owning transaction without walking unrelated later history.
         let start = entries.partition_point(|e| e.tx < tx);
         let end = entries.partition_point(|e| e.tx <= tx);
-        for entry in entries[start..end].iter().rev() {
+        for index in (start..end).rev() {
+            let entry = &entries[index];
             if !work.add(1) {
                 meter.check()?;
             }
@@ -614,7 +615,7 @@ impl Txn<'_> {
             };
             if e == fact.entity && a == fact.attr && t == tick && matches_value {
                 return Ok(op.map(|op| TickOccupant::Committed {
-                    entry: entry.id,
+                    entry: self.world.journal.id_at(index),
                     op,
                 }));
             }
