@@ -467,7 +467,7 @@ pub(super) struct RawOp {
     #[serde(default, deserialize_with = "present")]
     pub(super) delete: Option<Scalar>,
     #[serde(default, deserialize_with = "present")]
-    pub(super) replace: Option<RawReplace>,
+    pub(super) replace: Option<Box<RawReplace>>,
     #[serde(default, deserialize_with = "present")]
     pub(super) tick: Option<Scalar>,
     #[serde(default, deserialize_with = "present")]
