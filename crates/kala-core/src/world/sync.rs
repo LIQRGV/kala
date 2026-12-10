@@ -302,6 +302,8 @@ impl World {
         self.catalog = rebuilt.catalog;
         self.indexes = rebuilt.indexes;
         self.clear_neighbor_snapshots();
+        // The rebuilt indexes were not written through this handle.
+        self.warning_cache = Default::default();
         self.journal.restore_committed(rebuilt.journal);
     }
 }

@@ -934,7 +934,7 @@ impl World {
             catalog,
             indexes,
             neighbor_snapshots: None,
-            warning_cache: None,
+            warning_cache: Default::default(),
             query_scope: Default::default(),
             journal,
             gate: WriteGate::open(),
