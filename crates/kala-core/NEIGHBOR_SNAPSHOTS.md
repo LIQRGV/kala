@@ -92,7 +92,17 @@ edit. The dense fixture needed more memory. It contained 104,857 member
 IDs across 309 snapshots (about 819 KiB of ID payload before tree and allocator
 overhead). Also budget for one event key per distinct in-range tick and partner,
 and the most recent membership changes at each snapshot. Repeated corrections
-to new dates can grow the event index until the scope is cleared or prepared again.
+to new dates add one event key each and remove none, so each prepared side may
+add at most 4,096 keys after it is built (about 64 KiB of key payload). The
+commit that exceeds this drops the preparation; reads then use the ordinary
+indexes until the caller prepares again.
+
+The reference model (`cargo test --locked -p kala-core --test model`) keeps a
+preparation across its random commits and requires every prepared path to be
+reached: each fallback reason, the exact, undo and event-walk reads, a patched
+snapshot and an early stop. Disabling the patch step makes three model tests
+fail. `cargo test --locked -p kala-core --test neighbor_snapshots` covers the
+event allowance.
 
 For the one-partner control, preparation took 150 µs.
 It needed roughly 1,080 reads to recover that setup cost before accounting

@@ -47,6 +47,9 @@ pub use value::{MAX_INDEXED_STRING_BYTES, Value, ValueError, ValueType, fold_for
 pub use world::BaseRegistry;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
+pub use world::SnapshotPath;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
 pub use world::WarningCachePath;
 pub use world::{
     AttrStats, Change, CommitResult, Concurrency, Correction, CutCause, DeltaImage, DeltaSkip,

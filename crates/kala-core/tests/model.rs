@@ -3052,6 +3052,31 @@ fn the_generator_exercises_corrections_overlaps_and_doctor_findings() {
         check: true,
     };
     run_with(vec![rev(3, 0, 1), rev(4, 0, 2)], vec![], vec![]);
+    // Canon choice 7 prepares the incoming `allies` of entity 1 at ticks
+    // -4, 0, 5 and 17. The first transaction changes the snapshots at 5 and
+    // 17. The second adds and ends another pair before tick 5, so patching
+    // finds that snapshot already in agreement and stops there.
+    let ally = |ent, ticks: &[(bool, i64)]| TxnSpec {
+        mode: Mode::Commit,
+        default: None,
+        ops: ticks
+            .iter()
+            .map(|&(assert, tick)| OpSpec::Write {
+                assert,
+                ent,
+                attr: 1, // allies
+                val: 1,
+                tick: Some(tick),
+                defect: 0,
+            })
+            .collect(),
+        check: true,
+    };
+    run_with(
+        vec![ally(0, &[(true, 1)]), ally(2, &[(true, 1), (false, 3)])],
+        vec![],
+        vec![7],
+    );
     for _ in 0..48 {
         let (b1, b2, c) = strat.new_tree(&mut runner).unwrap().current();
         run_with(b1, b2, c);
@@ -3064,6 +3089,20 @@ fn the_generator_exercises_corrections_overlaps_and_doctor_findings() {
         }
     }
     assert!(missing.is_empty(), "never reached: {missing:?}");
+    // The prepared adjacency kept across these runs must have served reads
+    // and been patched, not only fallen back. Its event allowance is far
+    // beyond these histories; `tests/neighbor_snapshots.rs` covers it.
+    let unreached: Vec<_> = SnapshotPath::ALL
+        .into_iter()
+        .filter(|path| {
+            eprintln!("prepared path {path:?}: {}", path.count());
+            *path != SnapshotPath::EventsOverflowed && path.count() == 0
+        })
+        .collect();
+    assert!(
+        unreached.is_empty(),
+        "prepared neighbor paths never reached: {unreached:?}"
+    );
 }
 
 // =====================================================================
