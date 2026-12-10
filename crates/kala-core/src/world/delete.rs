@@ -115,7 +115,26 @@ impl Txn<'_> {
     }
 }
 
+/// The retirement marker and every node with a committed retirement entry
+/// in any canon, including entries a later correction deleted. A node
+/// outside `nodes` is retired at no tick of any canon, so its lifetime test
+/// is a hash probe. A node inside still needs the tick and canon seek.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Retirement<'w> {
+    pub(super) attr: AttrId,
+    pub(super) nodes: &'w IdSet,
+}
+
 impl World {
+    /// `None` while no retirement has been committed. The node set is the
+    /// planner's per-attribute entity set: derived from the journal on
+    /// replay, carried by checkpoints and only ever added to.
+    pub(super) fn retirement(&self) -> Option<Retirement<'_>> {
+        let attr = *self.catalog.attr_by_name.get(crate::RETIRED_ATTRIBUTE)?;
+        let nodes = &self.indexes.attr_counts.get(&attr)?.entities;
+        Some(Retirement { attr, nodes })
+    }
+
     /// Walk committed and staged histories in the same orientation as E.
     fn visit_incident(
         &self,
@@ -200,12 +219,23 @@ impl World {
             }
             self.check_retirement(fact.entity, fact.tick, staged, layers, work)?;
         } else {
+            let committed = self.retirement();
             for subject in std::iter::once(fact.entity).chain(fact.target) {
                 let conflict = self.catalog.find_node_endpoint(
                     subject,
                     staged.map(|s| &s.ids),
                     work,
                     |entity| {
+                        // A node with no committed retirement can only
+                        // have one staged by this transaction.
+                        let layers = if committed.is_some_and(|r| r.nodes.contains(&entity)) {
+                            layers
+                        } else {
+                            &layers[1..]
+                        };
+                        if layers.is_empty() {
+                            return None;
+                        }
                         let prefix = retirement_prefix(entity, marker);
                         let (key, _) =
                             index::seek_entry(layers, &prefix, &prefix, TxId(u64::MAX), work)?;

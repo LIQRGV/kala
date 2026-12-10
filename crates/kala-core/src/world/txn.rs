@@ -376,14 +376,22 @@ impl Txn<'_> {
         if marker.is_none() {
             self.note_undeclared_attr(crate::RETIRED_ATTRIBUTE);
         }
+        let committed = self.world.retirement();
         let retired = |id| {
             marker.is_some_and(|attr| {
                 self.world
                     .catalog
                     .find_node_endpoint(id, Some(&self.s.ids), work, |node| {
                         self.note_key(node, attr, crate::RETIRED_ATTRIBUTE, true);
+                        // A node with no committed retirement can only
+                        // have one staged by this transaction.
+                        let layers = if committed.is_some_and(|r| r.nodes.contains(&node)) {
+                            &layers[..]
+                        } else {
+                            &layers[1..]
+                        };
                         holds(
-                            &layers,
+                            layers,
                             &mut delete::retirement_prefix(node, attr),
                             tick,
                             TxId(u64::MAX),

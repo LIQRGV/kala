@@ -17,7 +17,9 @@ use super::*;
 #[derive(Clone, Copy, Debug)]
 pub struct View<'w> {
     pub(super) world: &'w World,
-    pub(super) retirement_attr: Option<AttrId>,
+    /// `None` until this world records its first retirement, so lifetime
+    /// tests cost nothing in a world that has never deleted a node.
+    pub(super) retirement: Option<delete::Retirement<'w>>,
     /// The newest tx visible; never past the world's latest tx.
     pub(super) canon: TxId,
     /// Read the latest-revision indexes (`canon` is the latest tx) instead
@@ -115,14 +117,21 @@ impl View<'_> {
     }
 
     pub(super) fn retired(&self, id: EntityId, t: Tick) -> bool {
-        let Some(marker) = self.retirement_attr else {
+        let Some(retirement) = self.retirement else {
             return false;
         };
+        if !id.is_edge() {
+            return retirement.nodes.contains(&id)
+                && self.holds_e(&mut delete::retirement_prefix(id, retirement.attr), t);
+        }
         self.world
             .catalog
             .find_node_endpoint(id, None, self.work, |node| {
-                self.holds_e(&mut delete::retirement_prefix(node, marker), t)
-                    .then_some(())
+                // Only a node with a retirement entry in some canon can be
+                // retired in this one: the rest skip the index seek.
+                (retirement.nodes.contains(&node)
+                    && self.holds_e(&mut delete::retirement_prefix(node, retirement.attr), t))
+                .then_some(())
             })
             .is_some()
     }
@@ -423,7 +432,7 @@ impl View<'_> {
         if self.world.catalog.is_bidirectional(attr_id) {
             self.mirrored_details(entity, attr_id, t, &mut out);
         }
-        if self.retirement_attr.is_some() {
+        if self.retirement.is_some() {
             out.retain(|(_, c)| !matches!(c.value, Value::Ref(id) if self.retired(id, t)));
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -824,7 +833,7 @@ impl View<'_> {
         };
         if out {
             let world = self.world;
-            self.for_each_e_value_holding(entity, attr, t, |value| {
+            self.for_each_live_e_value_holding(entity, attr, t, false, |value| {
                 // An unresolvable key, or one holding a plain value on this
                 // ref attribute (only by tampering), is skipped.
                 if let Some(Value::Ref(target)) = world.decode_e_part(attr, value) {
@@ -871,15 +880,29 @@ impl View<'_> {
         entity: EntityId,
         attr: AttrId,
         t: Tick,
+        f: impl FnMut(&[u8]),
+    ) {
+        if !self.retired(entity, t) {
+            self.for_each_live_e_value_holding(entity, attr, t, true, f);
+        }
+    }
+
+    /// [`View::for_each_e_value_holding`] for an `entity` the caller has
+    /// already found visible at `t`. A caller that decodes each ref value
+    /// itself clears `live_targets` and tests the targets it decodes.
+    fn for_each_live_e_value_holding(
+        &self,
+        entity: EntityId,
+        attr: AttrId,
+        t: Tick,
+        live_targets: bool,
         mut f: impl FnMut(&[u8]),
     ) {
-        if self.retired(entity, t) {
-            return;
-        }
         let refs = self.world.catalog.attributes[attr.0 as usize].value_type == ValueType::Ref;
         let mut f = |bytes: &[u8]| {
             if refs
-                && self.retirement_attr.is_some()
+                && live_targets
+                && self.retirement.is_some()
                 && matches!(Value::decode(bytes), Ok(Value::Ref(id)) if self.retired(id,t))
             {
                 return;
@@ -1245,7 +1268,8 @@ impl View<'_> {
             .filter(|c| &c.value == value)
             .map(|c| (c.tick, c.op, c.precision));
         let mut until = None;
-        if let Some(marker) = self.retirement_attr {
+        if let Some(retirement) = self.retirement {
+            let marker = retirement.attr;
             let indexes = &self.world.indexes;
             let target = match value {
                 Value::Ref(id) => Some(*id),
@@ -1255,6 +1279,9 @@ impl View<'_> {
                 self.world
                     .catalog
                     .find_node_endpoint(subject, None, self.work, |node| {
+                        if !retirement.nodes.contains(&node) {
+                            return None;
+                        }
                         let mut prefix = delete::retirement_prefix(node, marker);
                         if let Some((k, _)) = self.entry_at(
                             &indexes.e_index,

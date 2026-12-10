@@ -394,6 +394,36 @@ pub struct AttrStats {
     pub pairs: usize,
 }
 
+/// Hashes one entity ID with a multiply, for sets probed once per candidate
+/// on read paths (see `World::retirement`). IDs are allocated by the store in
+/// sequence, never chosen by a client, so the set needs no keyed hash. The
+/// hasher only places elements in memory: checkpoints store a set's sorted
+/// elements, whichever hasher built it.
+#[derive(Debug, Default, Clone, Copy)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        // The table indexes by the low bits; the multiply mixes upward.
+        self.0.rotate_left(26)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// A set of entity IDs with a cheap membership test.
+type IdSet = HashSet<EntityId, std::hash::BuildHasherDefault<IdHasher>>;
+
 /// The distinct entities, values and pairs behind one attribute's
 /// [`AttrStats`]. Each distinct value is numbered once (by its `E`-key
 /// value part, which is one-to-one with the value: a value reference for an
@@ -401,7 +431,7 @@ pub struct AttrStats {
 /// number, not the bytes.
 #[derive(Debug, Default, Clone, borsh::BorshSerialize, borsh::BorshDeserialize)]
 struct AttrCounts {
-    entities: HashSet<EntityId>,
+    entities: IdSet,
     values: HashMap<Box<[u8]>, usize>,
     pairs: HashSet<(EntityId, usize)>,
 }
@@ -843,11 +873,7 @@ impl World {
         let canon = tx.min(self.latest_tx());
         View {
             world: self,
-            retirement_attr: self
-                .catalog
-                .attr_by_name
-                .get(crate::RETIRED_ATTRIBUTE)
-                .copied(),
+            retirement: self.retirement(),
             canon,
             latest: canon == self.latest_tx(),
             prepared: self.neighbor_snapshots.as_deref(),

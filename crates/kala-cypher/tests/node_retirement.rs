@@ -1,9 +1,20 @@
 //! Node lifetime applies in story time and in the canon that recorded it.
-use kala_core::{AttrDef, Cardinality, Kind, Schema, Tick, Value, ValueType, World};
+use kala_core::{
+    AttrDef, Cardinality, Direction, EntityId, Kind, Schema, Tick, Value, ValueType, WorkMeter,
+    World,
+};
 use kala_query::{Datum, Limits, Params, RunOptions};
 
 fn delete(world: &mut World, tick: i64) -> Result<(), kala_cypher::write::WriteError> {
-    let text = format!("MATCH (n {{kala_handle:'a'}}) DETACH DELETE n AT TICK {tick}");
+    delete_handle(world, "a", tick)
+}
+
+fn delete_handle(
+    world: &mut World,
+    handle: &str,
+    tick: i64,
+) -> Result<(), kala_cypher::write::WriteError> {
+    let text = format!("MATCH (n {{kala_handle:'{handle}'}}) DETACH DELETE n AT TICK {tick}");
     let kala_cypher::ast::Statement::Write(stmt) = kala_cypher::parse_statement(&text).unwrap()
     else {
         panic!("expected write")
@@ -241,4 +252,72 @@ fn a_concurrent_future_event_invalidates_a_staged_retirement() {
             .at_canon(visible.latest_tx())
             .is_visible_at(a, Tick(70))
     );
+}
+
+/// Partners of `hub` through `knows` at the latest canon, with the index
+/// keys the lookup examined.
+fn metered_partners(world: &World, hub: EntityId, dir: Direction, tick: i64) -> (usize, u64) {
+    let meter = WorkMeter::new();
+    let partners = world
+        .at_canon(world.latest_tx())
+        .metered(&meter)
+        .neighbors(hub, "knows", dir, Tick(tick))
+        .unwrap();
+    (partners.len(), meter.keys())
+}
+
+#[test]
+fn an_unrelated_retirement_adds_no_index_work_to_live_neighbor_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("world.kala");
+    let schema = schema().attribute(
+        AttrDef::new("knows", ValueType::Ref, Kind::State, Cardinality::Many).directed(),
+    );
+    let mut world = World::create(&path, schema).unwrap();
+    let hub = world.create_entity("Person", Some("hub")).unwrap();
+    world.create_entity("Person", Some("a")).unwrap();
+    let mut partners = Vec::new();
+    for i in 0..8 {
+        let partner = world
+            .create_entity("Person", Some(&format!("p{i}")))
+            .unwrap();
+        world
+            .assert(hub, "knows", Value::Ref(partner), Some(Tick(10)))
+            .unwrap();
+        world
+            .assert(partner, "knows", Value::Ref(hub), Some(Tick(10)))
+            .unwrap();
+        partners.push(partner);
+    }
+    let before = [Direction::Out, Direction::In].map(|d| metered_partners(&world, hub, d, 20));
+    assert!(before.iter().all(|&(found, keys)| found == 8 && keys > 0));
+
+    delete(&mut world, 15).unwrap();
+    let after = [Direction::Out, Direction::In].map(|d| metered_partners(&world, hub, d, 20));
+    assert_eq!(after, before);
+    assert_eq!(count(&world, "(p:Person)", 20), 9);
+
+    // A retired partner is still filtered by story tick and by canon.
+    let old = world.latest_tx();
+    delete_handle(&mut world, "p0", 30).unwrap();
+    world.checkpoint().unwrap();
+    drop(world);
+    let world = World::open(&path).unwrap();
+    for dir in [Direction::Out, Direction::In] {
+        assert_eq!(metered_partners(&world, hub, dir, 40).0, 7);
+        assert_eq!(metered_partners(&world, hub, dir, 20).0, 8);
+        let canon = world.at_canon(old);
+        assert_eq!(
+            canon.neighbors(hub, "knows", dir, Tick(40)).unwrap().len(),
+            8
+        );
+    }
+    assert!(
+        !world
+            .at_canon(world.latest_tx())
+            .is_visible_at(partners[0], Tick(40))
+    );
+    assert!(world.at_canon(old).is_visible_at(partners[0], Tick(40)));
+    assert_eq!(count(&world, "(p:Person)", 40), 8);
+    assert_eq!(count(&world, "(p:Person)", 20), 9);
 }
