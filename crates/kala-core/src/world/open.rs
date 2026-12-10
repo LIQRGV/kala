@@ -1060,6 +1060,11 @@ impl World {
     ) -> Result<(), ReplayFault> {
         let LoggedRevision { entry, of, rev, .. } = revision;
         let def = self.replay_attr(logged.attr)?;
+        if def.name == crate::RETIRED_ATTRIBUTE {
+            return Err(bad_correction(
+                "a node retirement can only be undone by deleting its entry",
+            ));
+        }
         if logged.is_unnormalised(def) {
             return Err(bad_correction(
                 "bidirectional revised fact with entity > value",
@@ -1193,8 +1198,12 @@ impl World {
             precision: logged.precision,
             deprecated,
         };
-        self.prepare_fact(&StagedIds::default(), request)
-            .map_err(ReplayFault::from_write)
+        let fact = self
+            .prepare_fact(&StagedIds::default(), request)
+            .map_err(ReplayFault::from_write)?;
+        self.validate_lifetime(&fact, None, Work::NONE)
+            .map_err(ReplayFault::from_write)?;
+        Ok(fact)
     }
 
     /// Replay: whether the triple of the `ref` fact `fact` has an edge

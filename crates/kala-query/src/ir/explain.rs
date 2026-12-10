@@ -246,13 +246,13 @@ fn row_text(action: &crate::RowAction, world: &World, out: &mut String) {
             out.push_str(" @");
             out.push_str(&tick_text(tick));
         }
-        RowAction::NodeByHandle { var, handle } => {
+        RowAction::NodeByHandle { var, handle, .. } => {
             out.push_str("seek ");
             out.push_str(&var_text(var));
             out.push_str(" by handle ");
             out.push_str(&var_text(handle));
         }
-        RowAction::NodeById { var, id, edges: _ } => {
+        RowAction::NodeById { var, id, .. } => {
             out.push_str("seek ");
             out.push_str(&var_text(var));
             out.push_str(" by id ");

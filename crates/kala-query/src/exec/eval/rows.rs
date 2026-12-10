@@ -250,7 +250,11 @@ impl Exec<'_, '_> {
                         self.budget.emit(&mut out, row)?;
                     }
                 }
-                RowAction::NodeByHandle { var, handle } => {
+                RowAction::NodeByHandle {
+                    var,
+                    handle,
+                    tick: t,
+                } => {
                     // The loop's step above pays for this row's one lookup.
                     let Some(Val::Str(_, h)) = row[*handle].as_ref() else {
                         continue;
@@ -258,14 +262,19 @@ impl Exec<'_, '_> {
                     let Some(e) = self.world.entity_by_handle(h) else {
                         continue;
                     };
-                    if self.defined_at_canon(e)? {
+                    if self.defined_at_canon(e)? && self.view.is_visible_at(e, tick(t))? {
                         let mut row = row;
                         if put(&mut row, *var, Val::Ref(e)) {
                             self.budget.emit(&mut out, row)?;
                         }
                     }
                 }
-                RowAction::NodeById { var, id, edges } => {
+                RowAction::NodeById {
+                    var,
+                    id,
+                    edges,
+                    tick: t,
+                } => {
                     // The loop's step above pays for this row's one lookup.
                     let Some(Val::Str(_, text)) = row[*id].as_ref() else {
                         continue;
@@ -273,7 +282,10 @@ impl Exec<'_, '_> {
                     let Some(e) = self.world.parse_id(text) else {
                         continue;
                     };
-                    if (e.is_edge() && !edges) || !self.defined_at_canon(e)? {
+                    if (e.is_edge() && !edges)
+                        || !self.defined_at_canon(e)?
+                        || !self.view.is_visible_at(e, tick(t))?
+                    {
                         continue;
                     }
                     let mut row = row;
@@ -407,7 +419,7 @@ impl Exec<'_, '_> {
                         let schema = self.world.at_canon(view.canon());
                         let required_type = labels
                             .iter()
-                            .find(|label| schema.entities_of_type(label).is_ok());
+                            .find(|label| schema.defined_entities_of_type(label).is_ok());
                         let mut one = required_type.map(String::as_str).into_iter();
                         let mut all = schema.node_type_definitions().map(|(name, _, _)| name);
                         let names: &mut dyn Iterator<Item = &str> = if required_type.is_some() {
@@ -417,7 +429,7 @@ impl Exec<'_, '_> {
                         };
                         for name in names {
                             self.budget.step(1)?;
-                            for e in view.entities_of_type(name)? {
+                            for e in view.entities_of_type_at(name, tick(t))? {
                                 let e = e?;
                                 self.charge_index_work()?;
                                 if self.node_labels(e, labels, tick(t))? {
@@ -591,7 +603,7 @@ impl Exec<'_, '_> {
         labels: &[String],
         t: Tick,
     ) -> Result<bool, QueryError> {
-        if id.is_edge() || !self.view.is_defined(id) {
+        if id.is_edge() || !self.view.is_visible_at(id, t)? {
             return Ok(false);
         }
         if self.node_types.is_none() && !labels.is_empty() {
@@ -657,7 +669,7 @@ impl Exec<'_, '_> {
         if let Some(value) = self.budget.memo(key).and_then(|m| m.property.get(&(id, t))) {
             return Ok(value.clone());
         }
-        if !self.view.is_defined(id) {
+        if !self.view.is_visible_at(id, t)? {
             return Ok(Val::Null);
         }
         if key == "kala_handle" {

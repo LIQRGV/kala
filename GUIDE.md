@@ -672,6 +672,27 @@ Split a larger import over several statements. A row without a `tick` key
 is an error; write `"tick": null` for a row that should use the default
 tick.
 
+## End a node’s lifetime
+
+To remove a character starting at tick 701, use a temporal deletion.
+
+```cypher
+MATCH (n {kala_handle:'kael2'})
+DETACH DELETE n AT TICK 701;
+```
+
+Use `DELETE n` when the node has no active mutable state relationships.
+`DETACH DELETE n` also ends those relationships and leaves the other nodes
+visible. The character remains queryable at tick 700 and in canons recorded
+before the deletion. Its handle stays reserved. If a surviving event or
+modification involves the character after tick 701, Kala reports the two
+ticks and rolls back the write. Correct the later fact first, or choose a
+deletion tick after it.
+
+Older Kala versions recorded only the individual fact retractions for a
+node deletion. To retire one of those nodes, issue a deletion at its
+intended story tick in the current canon.
+
 ## Write through a Neo4j driver
 
 With `kala serve worlds --default-db varrow`, a local bootstrap root account can

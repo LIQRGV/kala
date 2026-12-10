@@ -37,8 +37,8 @@ pub use overlap::{
 };
 pub use schema::{
     AttrDef, AttributeOptions, BUILTIN_NAME_PREFIX, Cardinality, Kind, MigrationOptions,
-    MigrationReport, RESERVED_NAME_PREFIX, RefDirection, SYSTEM_NODE_TYPE, Schema, SchemaChange,
-    WORLD_SETTING_KEYS,
+    MigrationReport, RESERVED_NAME_PREFIX, RETIRED_ATTRIBUTE, RefDirection, SYSTEM_NODE_TYPE,
+    Schema, SchemaChange, WORLD_SETTING_KEYS,
 };
 pub use tick::{Precision, Tick};
 pub use value::{MAX_INDEXED_STRING_BYTES, Value, ValueError, ValueType, fold_for_search};

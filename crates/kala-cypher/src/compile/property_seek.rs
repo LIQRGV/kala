@@ -84,10 +84,11 @@ impl Compiler<'_> {
                         _ => self.world.latest_tx(),
                     };
                     let view = self.world.at_canon(canon);
-                    let population = node
-                        .labels
-                        .iter()
-                        .find_map(|l| view.entities_of_type(l).ok().map(|ids| ids.size_hint().0));
+                    let population = node.labels.iter().find_map(|l| {
+                        view.defined_entities_of_type(l)
+                            .ok()
+                            .map(|ids| ids.size_hint().0)
+                    });
                     if population.is_some_and(|n| {
                         self.world
                             .attr_stats(key)

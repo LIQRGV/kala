@@ -356,8 +356,20 @@ pub fn check_handle_is_not_an_id(handle: &str) -> Result<(), crate::Error> {
 /// [`World::is_system`](crate::World::is_system).
 pub const SYSTEM_NODE_TYPE: &str = "_KALA_SYSTEM";
 
+/// Built-in event recorded by temporal node deletion.
+pub const RETIRED_ATTRIBUTE: &str = "kala_retired";
+
+pub(crate) fn retirement_definition() -> AttrDef {
+    AttrDef::new(
+        RETIRED_ATTRIBUTE,
+        ValueType::Bool,
+        Kind::Event,
+        Cardinality::One,
+    )
+}
+
 /// Prefix for Kala's built-in query attributes and properties. Node types,
-/// attributes and inverse names may never use it, including at genesis.
+/// user-defined attributes and inverse names cannot use it, including at genesis.
 /// Like all schema names, this prefix is case-sensitive.
 pub const BUILTIN_NAME_PREFIX: &str = "kala_";
 

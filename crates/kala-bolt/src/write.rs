@@ -120,7 +120,7 @@ pub(crate) fn store_error(error: Error, read: bool) -> Failure {
             ),
         ),
         Error::WrongValueType { .. } | Error::Value(_) => (TYPE, error.to_string()),
-        Error::SameTickConflict { .. } | Error::TxnKeyConflict { .. } | Error::DuplicateHandle(_) | Error::HandleTypeMismatch { .. } => (CONSTRAINT, error.to_string()),
+        Error::RetirementConflict { .. } | Error::SameTickConflict { .. } | Error::TxnKeyConflict { .. } | Error::DuplicateHandle(_) | Error::HandleTypeMismatch { .. } => (CONSTRAINT, error.to_string()),
         _ => (SEMANTIC, error.to_string()),
     };
     let mut failure = if matches!(code, TYPE | CONSTRAINT | SEMANTIC) {

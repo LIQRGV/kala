@@ -178,7 +178,9 @@ fn genesis_attr_names(defs: &[AttrDef]) -> Result<AttrNames, Error> {
     let mut attr_by_name = HashMap::with_capacity(defs.len());
     let mut inverse_by_name = HashMap::new();
     for (i, def) in defs.iter().enumerate() {
-        schema_ops::check_name(&def.name)?;
+        if def.name != crate::RETIRED_ATTRIBUTE || *def != crate::schema::retirement_definition() {
+            schema_ops::check_name(&def.name)?;
+        }
         if def.inferred || def.deprecated {
             return Err(Error::Schema(
                 "genesis attributes must be declared and writable".into(),

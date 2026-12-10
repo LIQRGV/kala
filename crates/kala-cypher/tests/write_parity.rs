@@ -108,7 +108,7 @@ fn detaching_a_node_emits_incoming_and_outgoing_retractions_in_stored_order() {
             r#"[:at 720 [:create :CHARACTER :noble] [:assert :greg :present :noble] [:assert :noble :present :mara] [:assert :noble :title "Steward"]]"#,
         ),
         "MATCH (n {kala_handle:'noble'}) DETACH DELETE n AT TICK 721",
-        r#"[:at 721 [:retract :greg :present :noble] [:retract :noble :present :mara] [:retract :noble :title "Steward"]]"#,
+        r#"[:at 721 [:retract :greg :present :noble] [:retract :noble :present :mara] [:retract :noble :title "Steward"] [:attribute :kala_retired :bool :event :one] [:assert :noble :kala_retired true]]"#,
     );
 }
 
@@ -166,7 +166,7 @@ fn an_isolated_node_delete_keeps_its_handle_and_past_states() {
     with_setup(
         Some(r#"[:at -7 [:create :CHARACTER :isolated] [:assert :isolated :name "Wanderer"]]"#),
         "MATCH (n {kala_handle:'isolated'}) DELETE n AT TICK 5",
-        r#"[:retract :isolated :name "Wanderer" :at 5]"#,
+        r#"[:at 5 [:retract :isolated :name "Wanderer"] [:attribute :kala_retired :bool :event :one] [:assert :isolated :kala_retired true]]"#,
     );
 }
 
