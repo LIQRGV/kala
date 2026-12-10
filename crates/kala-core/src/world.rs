@@ -99,6 +99,7 @@ pub use concurrency::{Concurrency, Finalized, FinalizedOp, IdMap, MAX_READ_KEYS,
 pub use index::IndexDump;
 pub(crate) use index::{Index, decode_e_row, decode_v_row, decode_vfold_row};
 pub use meter::{MeteredView, WorkMeter};
+pub use neighbor_snapshots::QueryNeighborSnapshots;
 pub(crate) use open::ReplayFault;
 pub use owned::{OwnedCommit, OwnedTxn};
 use schema_ops::{OrderedEntry, SchemaSnapshot};
@@ -474,6 +475,7 @@ pub struct World {
     indexes: Indexes,
     /// Caller-selected, disposable adjacency snapshots for this handle.
     neighbor_snapshots: Option<Box<neighbor_snapshots::Prepared>>,
+    warning_cache: Option<Box<txn::WarningCache>>,
     /// What was committed, in author order: the kept log entries, the
     /// latest tx, the correction chains and the log file (see [`Journal`]).
     journal: Journal,
@@ -513,6 +515,7 @@ impl World {
             catalog: Catalog::from_schema(&schema)?,
             indexes: Indexes::new(fnv1a64),
             neighbor_snapshots: None,
+            warning_cache: None,
             journal: Journal::in_memory(),
             gate: WriteGate::open(),
         };
@@ -697,6 +700,8 @@ impl World {
     /// final maximum can fall on a correction or stay equal across a multi-op
     /// replacement. Intermediate maxima never represent a readable canon.
     fn finish_committed_tx(&mut self, tx: TxId) {
+        // A warning computation holding the cache reinstalls it at the new canon.
+        self.warning_cache = None;
         let tick = self.indexes.latest_tick();
         if self
             .indexes

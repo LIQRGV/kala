@@ -117,11 +117,12 @@ fn main() -> Result<()> {
         [flag, mode, path, tail] if flag == "--checkpoint-sample" => {
             return comparison::sample(mode, Path::new(path), tail.parse()?);
         }
-        [flag] if flag == "--under-writes-delta" => return checkpoint_load::run(5, true),
+        [flag] if flag == "--under-writes-delta" => return checkpoint_load::run(5, true, false),
+        [flag] if flag == "--under-writes-shared" => return checkpoint_load::run(5, true, true),
         [] => false,
         [flag] if flag == "--large" => true,
-        [flag] if flag == "--under-writes" => return checkpoint_load::run(5, false),
-        [flag] if flag == "--under-writes-unpaced" => return checkpoint_load::run(0, false),
+        [flag] if flag == "--under-writes" => return checkpoint_load::run(5, false, false),
+        [flag] if flag == "--under-writes-unpaced" => return checkpoint_load::run(0, false, false),
         [flag, path, size, run] if flag == "--sample" => {
             return sample(Path::new(path), size, run);
         }

@@ -43,21 +43,29 @@ fn with_checkpoint(
     path: &Path,
     interval: Duration,
     delta: bool,
+    serving: Option<&World>,
 ) -> Result<(Vec<Duration>, CheckpointSample)> {
     let start = Barrier::new(2);
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
             start.wait();
             let begin = Instant::now();
-            let snapshot = World::open_read_only(path);
+            let opened = if serving.is_none() {
+                Some(World::open_read_only(path)?)
+            } else {
+                None
+            };
+            let snapshot = serving.or(opened.as_ref()).expect("serving or opened");
             let open = begin.elapsed();
-            let status = match snapshot.and_then(|world| {
+            let save = {
+                let world = snapshot;
                 if delta {
                     world.checkpoint_incremental(25)
                 } else {
                     world.checkpoint()
                 }
-            }) {
+            };
+            let status = match save {
                 Ok(_) => "ok",
                 Err(kala_core::Error::WorldLocked) => "world_locked",
                 Err(error) => return Err(error),
@@ -78,10 +86,19 @@ fn with_checkpoint(
 pub(super) fn sample(path: &Path, scenario: &str, interval_ms: u64) -> Result<()> {
     let bytes = fs::metadata(path)?.len();
     let mut world = World::open(path)?;
+    let shared = scenario.strip_prefix("shared-");
+    let serving = shared.map(|_| World::open_read_only(path)).transpose()?;
+    let scenario = shared.unwrap_or(scenario);
     let steady = rss_kib("VmRSS:");
     let interval = Duration::from_millis(interval_ms);
     let (mut latency, timings) = if matches!(scenario, "checkpoint" | "delta") {
-        with_checkpoint(&mut world, path, interval, scenario == "delta")?
+        with_checkpoint(
+            &mut world,
+            path,
+            interval,
+            scenario == "delta",
+            serving.as_ref(),
+        )?
     } else {
         let window = Duration::from_micros(scenario.parse()?);
         let end = Instant::now() + window;
@@ -134,7 +151,7 @@ fn child(exe: &Path, path: &Path, scenario: &str, interval_ms: u64) -> Result<St
     Ok(String::from_utf8(out.stdout)?)
 }
 
-pub(super) fn run(interval_ms: u64, delta: bool) -> Result<()> {
+pub(super) fn run(interval_ms: u64, delta: bool, shared: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let exe = std::env::current_exe()?;
     println!(
@@ -153,10 +170,21 @@ pub(super) fn run(interval_ms: u64, delta: bool) -> Result<()> {
                 world.checkpoint()?;
                 writes(&mut world, Duration::ZERO, |count| count < tail)?;
             }
-            let mode = if delta { "delta" } else { "checkpoint" };
+            let mode = if shared {
+                "shared-delta"
+            } else if delta {
+                "delta"
+            } else {
+                "checkpoint"
+            };
             let loaded = child(&exe, &checkpoint, mode, interval_ms)?;
             let (window, _) = loaded.split_once(',').ok_or("missing sample duration")?;
-            let alone = child(&exe, &baseline, window, interval_ms)?;
+            let control = if shared {
+                format!("shared-{window}")
+            } else {
+                window.to_owned()
+            };
+            let alone = child(&exe, &baseline, &control, interval_ms)?;
             print!("{label},{trial},{mode},{interval_ms},{loaded}");
             print!("{label},{trial},baseline,{interval_ms},{alone}");
         }

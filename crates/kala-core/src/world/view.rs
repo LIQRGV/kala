@@ -345,31 +345,35 @@ impl View<'_> {
 
     // The planner already retains every stored subject and distinct value,
     // even after a correction. A ref value is the subject of an inverse scan.
-    fn attribute_subjects(&self, attr: AttrId, inverse: bool) -> Vec<EntityId> {
-        let Some(counts) = self.world.indexes.attr_counts.get(&attr) else {
-            return Vec::new();
-        };
-        let mut ids = Vec::new();
-        if !inverse {
-            ids.extend(
-                counts
-                    .entities
-                    .iter()
+    fn attribute_subjects(
+        &self,
+        attr: AttrId,
+        inverse: bool,
+    ) -> impl Iterator<Item = EntityId> + '_ {
+        let both = self.world.catalog.is_bidirectional(attr);
+        self.world
+            .indexes
+            .attr_counts
+            .get(&attr)
+            .into_iter()
+            .flat_map(move |counts| {
+                let outgoing = (!inverse)
+                    .then_some(&counts.entities)
+                    .into_iter()
+                    .flatten()
                     .copied()
-                    .take_while(|_| self.work.id()),
-            );
-        }
-        if inverse || self.world.catalog.is_bidirectional(attr) {
-            for value in counts.values.keys().take_while(|_| self.work.id()) {
-                if let Ok(Value::Ref(id)) = Value::decode(value)
-                    && (inverse || !counts.entities.contains(&id))
-                {
-                    ids.push(id);
-                }
-            }
-        }
-        ids.sort_unstable();
-        ids
+                    .take_while(|_| self.work.id());
+                let incoming = (inverse || both)
+                    .then_some(&counts.values)
+                    .into_iter()
+                    .flat_map(|v| v.keys())
+                    .take_while(|_| self.work.id())
+                    .filter_map(move |value| match Value::decode(value).ok()? {
+                        Value::Ref(id) if inverse || !counts.entities.contains(&id) => Some(id),
+                        _ => None,
+                    });
+                outgoing.chain(incoming)
+            })
     }
 
     /// Every `(entity, value)` pair of `attr` that holds at tick `t` in this
@@ -396,13 +400,12 @@ impl View<'_> {
         let mut out = Vec::new();
         if let Some(&attr_id) = world.catalog.attr_by_name.get(attr) {
             self.require_definition(attr_id)?;
-            // IDs ascend and each entity's values come sorted, so `out` is
-            // sorted and duplicate-free as built.
             for id in self.attribute_subjects(attr_id, false) {
                 for v in self.values_holding(id, attr_id, t) {
                     out.push((id, v));
                 }
             }
+            out.sort_unstable();
             return Ok(out);
         }
         let &attr_id = world
@@ -417,12 +420,11 @@ impl View<'_> {
         // Inverse names belong to directed attributes only, so each stored
         // pair `source -> id` is read once, from `R|id|attr|`.
         for id in self.attribute_subjects(attr_id, true) {
-            let start = out.len();
             self.for_each_partner_holding(id, attr_id, false, true, t, |source| {
                 out.push((id, Value::Ref(source)));
             });
-            out[start..].sort_unstable();
         }
+        out.sort_unstable();
         Ok(out)
     }
 
@@ -1259,6 +1261,8 @@ impl View<'_> {
             };
             out.extend(changes.into_iter().map(|c| (id, c)));
         }
+        // Preserve each subject's existing (tick, encoded value) order.
+        out.sort_by_key(|(id, _)| *id);
         Ok(out)
     }
 
@@ -1433,7 +1437,7 @@ impl View<'_> {
 
     /// Whether `side` of `attr` is labelled cardinality one on a state
     /// attribute, i.e. has overlaps to check.
-    fn is_checked(&self, attr: AttrId, side: Side) -> bool {
+    pub(super) fn is_checked(&self, attr: AttrId, side: Side) -> bool {
         let Some(def) = self.definition(attr) else {
             return false;
         };

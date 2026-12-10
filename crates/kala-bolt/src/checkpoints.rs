@@ -29,7 +29,7 @@ impl Signals {
     }
 }
 
-// Each builder holds a second world in memory. Allow different worlds to
+// A builder without a current serving snapshot opens another world. Allow different worlds to
 // progress concurrently while bounding aggregate open handles.
 const MAX_BUILDERS: usize = 2;
 
@@ -45,8 +45,11 @@ struct Schedule {
     queued: HashSet<PathBuf>,
 }
 
-fn save(path: &Path, percent: u8) -> Result<u64, kala_core::Error> {
-    World::open_read_only(path)?.checkpoint_incremental(percent)
+fn save(db: &Database, percent: u8) -> Result<u64, kala_core::Error> {
+    if let Some(world) = db.checkpoint_snapshot() {
+        return world.checkpoint_incremental(percent);
+    }
+    World::open_read_only(&db.path)?.checkpoint_incremental(percent)
 }
 
 impl Schedule {
@@ -99,7 +102,7 @@ impl Schedule {
             .name("kala-world-checkpoint".into())
             .spawn(move || {
                 let done = Done(db, signals);
-                save(&done.0.path, percent).map(|end| end > start)
+                save(&done.0, percent).map(|end| end > start)
             }) {
             Ok(job) => {
                 self.running.insert(path, job);
@@ -202,8 +205,7 @@ impl Worker {
                 schedule.queued.clear();
                 if flush {
                     for db in registry.checkpoint_databases() {
-                        if schedule.due(&db, true).is_some()
-                            && save(&db.path, schedule.percent).is_err()
+                        if schedule.due(&db, true).is_some() && save(&db, schedule.percent).is_err()
                         {
                             schedule.failed(&db.path);
                         }

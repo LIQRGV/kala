@@ -33,6 +33,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new(c: Case) -> Result<Self> {
+        Self::with_visits(c, N)
+    }
+    fn with_visits(c: Case, visits: usize) -> Result<Self> {
         let schema = Schema::new()
             .node_type("N")
             .attribute(AttrDef::new(ATTR, ValueType::Ref, Kind::State, c.cardinality).directed());
@@ -40,7 +43,7 @@ impl Fixture {
         let hub = w.create_entity("N", None)?;
         let recurring = w.create_entity("N", None)?;
         let mut edits = Vec::new();
-        for i in 0..N {
+        for i in 0..visits {
             let partner = if c.repeated {
                 recurring
             } else {
@@ -59,13 +62,13 @@ impl Fixture {
             visit.assert(src, ATTR, Value::Ref(dst), Some(Tick(arrive)))?;
             visit.retract(src, ATTR, Value::Ref(dst), Some(Tick(leave)))?;
             let entry = visit.commit_quiet()?.entries[1];
-            if (N / 2..N / 2 + c.batch).contains(&i) {
+            if (visits / 2..visits / 2 + c.batch).contains(&i) {
                 edits.push((entry, leave));
             }
         }
         let boundary = edits[0].1 + 2;
         let start = boundary.rem_euclid(50) - 50;
-        let last = N as i64 * 10 + c.stay + 50 + 50 * c.extra_anchors;
+        let last = visits as i64 * 10 + c.stay + 50 + 50 * c.extra_anchors;
         let anchors = (start..=last).step_by(50).map(Tick).collect();
         Ok(Self {
             w,
@@ -80,6 +83,9 @@ impl Fixture {
             .prepare_neighbor_snapshots(self.hub, ATTR, c.dir, &self.anchors)?)
     }
     fn update(&mut self, c: Case, moved: bool) -> Result<()> {
+        self.update_mode(c, moved, false)
+    }
+    fn update_mode(&mut self, c: Case, moved: bool, quiet: bool) -> Result<()> {
         let mut tx = self.w.begin();
         for &(entry, leave) in &self.edits {
             tx.correct(
@@ -92,7 +98,12 @@ impl Fixture {
                 },
             )?;
         }
-        assert_eq!(tx.commit()?.changed, c.batch * 2);
+        let result = if quiet {
+            tx.commit_quiet()?
+        } else {
+            tx.commit()?
+        };
+        assert_eq!(result.changed, c.batch * 2);
         Ok(())
     }
     fn reads(&self, c: Case, canon: TxId, ticks: &[Tick]) -> Result<Vec<Neighbors>> {
@@ -231,6 +242,33 @@ fn main() -> Result<()> {
     println!(
         "case,mode,anchor_grid_size,initial_grid_members,initial_build_ns,ns_per_commit,latest_read_ns,previous_read_ns"
     );
+    if std::env::args().any(|a| a == "--warning-scaling") {
+        for visits in [256, 1024, 4096] {
+            for cardinality in [Cardinality::One, Cardinality::Many] {
+                let case = Case {
+                    dir: Direction::Out,
+                    stay: 10,
+                    cardinality,
+                    ..busy
+                };
+                for quiet in [true, false] {
+                    let mut f = Fixture::with_visits(case, visits)?;
+                    let start = Instant::now();
+                    f.update_mode(case, true, quiet)?;
+                    let first = start.elapsed().as_nanos();
+                    let mut times = Vec::new();
+                    for i in 0..101 {
+                        let start = Instant::now();
+                        f.update_mode(case, i % 2 == 1, quiet)?;
+                        times.push(start.elapsed().as_nanos());
+                    }
+                    times.sort_unstable();
+                    println!("{visits},{cardinality:?},{quiet},{first},{}", times[50]);
+                }
+            }
+        }
+        return Ok(());
+    }
     for c in [
         busy,
         Case {

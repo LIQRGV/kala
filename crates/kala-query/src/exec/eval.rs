@@ -34,6 +34,7 @@ pub(super) struct Exec<'a, 'w> {
     pub(super) view: &'a MeteredView<'w>,
     /// Index keys examined by `view`'s reads not yet charged as steps.
     pub(super) meter: &'a WorkMeter<'a>,
+    neighbor_probe: Option<(EntityId, String, kala_core::Direction, Tick, u8)>,
     pub(super) width: usize,
     pub(super) budget: Budget<'a>,
     /// Every string and interval set the query holds, each once with its
@@ -79,6 +80,7 @@ impl<'a, 'w> Exec<'a, 'w> {
             width,
             budget,
             interner,
+            neighbor_probe: None,
             provisional_element_ids: HashSet::new(),
             scans: HashMap::new(),
             history_scans: HashMap::new(),
@@ -108,7 +110,56 @@ impl Exec<'_, '_> {
                 .max_steps
                 .saturating_sub(self.budget.steps),
         );
-        *self.view
+        self.budget
+            .memo
+            .neighbors
+            .as_ref()
+            .map_or(*self.view, |s| s.view())
+    }
+
+    fn read_neighbors(
+        &mut self,
+        id: EntityId,
+        attr: &str,
+        dir: kala_core::Direction,
+        t: Tick,
+    ) -> Result<Vec<(EntityId, EdgeId)>, CoreError> {
+        let before = self.meter.keys();
+        let result = self.read_view().neighbors(id, attr, dir, t)?;
+        const BYTES: usize = kala_core::QueryNeighborSnapshots::MAX_BYTES;
+        if self.budget.memo.neighbors.is_some()
+            || self.meter.keys().saturating_sub(before) < 128
+            || self
+                .budget
+                .limits
+                .max_bytes
+                .saturating_sub(self.budget.bytes)
+                < BYTES
+            || self
+                .budget
+                .limits
+                .max_steps
+                .saturating_sub(self.budget.steps.saturating_add(self.meter.keys()))
+                < 16384
+            || attr.len() > 256
+        {
+            return Ok(result);
+        }
+        match &mut self.neighbor_probe {
+            Some((subject, name, d, last, hits)) if *subject == id && name == attr && *d == dir => {
+                if *last != t && *hits < 3 {
+                    *last = t;
+                    *hits += 1;
+                    if *hits == 3
+                        && let Some(scope) = self.view.query_neighbor_snapshots(id, attr, dir)?
+                    {
+                        self.budget.keep_neighbors(scope);
+                    }
+                }
+            }
+            _ => self.neighbor_probe = Some((id, attr.to_owned(), dir, t, 1)),
+        }
+        Ok(result)
     }
 
     /// Charges the index keys the view's reads examined since the last

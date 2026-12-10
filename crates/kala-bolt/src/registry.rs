@@ -43,6 +43,15 @@ pub(crate) struct Database {
 }
 
 impl Database {
+    /// Clone the current serving snapshot without holding the cache mutex during I/O.
+    pub(crate) fn checkpoint_snapshot(&self) -> Option<Arc<World>> {
+        let current = stamp(&self.path).ok()?;
+        Registry::lock_cached(self)
+            .as_ref()
+            .filter(|(label, _)| *label == current)
+            .map(|(_, world)| Arc::clone(world))
+    }
+
     fn new(path: PathBuf, verified: bool) -> Self {
         Self {
             commits: Default::default(),
@@ -717,6 +726,19 @@ mod tests {
             .unwrap();
             Ok(tx.commit().unwrap().tx.0)
         })
+    }
+
+    #[test]
+    fn checkpoint_reuses_only_a_current_serving_snapshot() {
+        let (_dir, registry) = registry();
+        let db = registry.database("varrow").unwrap();
+        assert!(db.checkpoint_snapshot().is_none());
+        let (_, serving) = registry.get(Some("varrow")).unwrap();
+        assert!(Arc::ptr_eq(&serving, &db.checkpoint_snapshot().unwrap()));
+        commit_alias(&registry, "varrow", "new alias").unwrap();
+        assert!(db.checkpoint_snapshot().is_none());
+        let (_, current) = registry.get(Some("varrow")).unwrap();
+        assert!(Arc::ptr_eq(&current, &db.checkpoint_snapshot().unwrap()));
     }
 
     #[test]

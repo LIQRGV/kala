@@ -348,6 +348,95 @@ impl View<'_> {
     }
 }
 
+/// A disposable adjacency scope pinned to one execution's world and canon.
+/// The ordinary neighbor reader handles retirements, direction and edge identity.
+pub struct QueryNeighborSnapshots<'w> {
+    base: MeteredView<'w>,
+    scope: Prepared,
+}
+
+impl QueryNeighborSnapshots<'_> {
+    /// Conservative allocation allowance for the capped facts, events and anchors.
+    pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+    pub fn view(&self) -> MeteredView<'_> {
+        MeteredView {
+            view: View {
+                prepared: Some(&self.scope),
+                ..self.base.view
+            },
+        }
+    }
+}
+
+impl<'w> MeteredView<'w> {
+    /// Prepare one repeatedly enumerated directed endpoint. Limit temporary and
+    /// retained allocations even when its complete history would be very large.
+    pub fn query_neighbor_snapshots(
+        &self,
+        entity: EntityId,
+        name: &str,
+        dir: Direction,
+    ) -> Result<Option<QueryNeighborSnapshots<'w>>, Error> {
+        const LIMIT: usize = 4096;
+        let view = self.view;
+        let (attr, dir) = view.neighbor_direction(entity, name, dir)?;
+        if dir == Direction::Both || view.prepared.is_some() {
+            return Ok(None);
+        }
+        let ix = &view.world.indexes;
+        let outgoing = dir == Direction::Out;
+        let (index, prefix) = if outgoing {
+            (&ix.e_index, key::e_attr_prefix(entity, attr))
+        } else {
+            (&ix.r_index, key::r_attr_prefix(entity, attr))
+        };
+        let count = under(index, &prefix, view.work).take(LIMIT + 1).count();
+        view.work.finish(Ok(()))?;
+        if !(64..=LIMIT).contains(&count) {
+            return Ok(None);
+        }
+        let mut facts: Vec<_> = if outgoing {
+            view.e_current(&prefix)
+                .into_iter()
+                .filter_map(|(t, v, op, _)| match Value::decode(v).ok()? {
+                    Value::Ref(p) => Some((t, p, op)),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            view.r_current(entity, attr)
+                .into_iter()
+                .map(|(p, t, op, _)| (t, p, op))
+                .collect()
+        };
+        view.work.finish(Ok(()))?;
+        if facts.is_empty() {
+            return Ok(None);
+        }
+        facts.sort_unstable_by_key(|f| f.0);
+        let mut ticks: Vec<_> = (0..16)
+            .map(|i| facts[i * (facts.len() - 1) / 15].0)
+            .collect();
+        ticks.dedup();
+        let timeline = Timeline::build(&ticks, view.canon, facts);
+        let (out, incoming) = if outgoing {
+            (Some(timeline), None)
+        } else {
+            (None, Some(timeline))
+        };
+        Ok(Some(QueryNeighborSnapshots {
+            base: *self,
+            scope: Prepared {
+                entity,
+                attr,
+                out,
+                incoming,
+            },
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

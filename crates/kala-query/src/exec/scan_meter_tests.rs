@@ -137,9 +137,8 @@ fn cancellation_interrupts_one_scan_before_all_keys_are_read() {
 
 #[test]
 fn repeated_empty_scans_share_the_query_id_budget() {
-    // Every scan crosses 5,001 IDs, but nearly all prefix seeks miss:
-    // only the first ID has facts, under a different attribute. Ten
-    // per-row ticks must not each receive a fresh 10,000-ID allowance.
+    // Give every subject a historical score outside the queried tick range.
+    // Empty results should still charge visits to these actual carriers.
     let schema = Schema::new()
         .node_type("N")
         .attribute(AttrDef::new(
@@ -162,7 +161,9 @@ fn repeated_empty_scans_share_the_query_id_budget() {
             .unwrap();
     }
     for _ in 0..5_000 {
-        tx.create_entity("N", None).unwrap();
+        let e = tx.create_entity("N", None).unwrap();
+        tx.assert(e, "score", Value::I64(1), Some(Tick(100)))
+            .unwrap();
     }
     tx.commit().unwrap();
     let tick_var = Var("t".into());

@@ -77,3 +77,11 @@ the existing value indexes and add no journal or checkpoint fields. A range
 with many matching values still pays for their histories and distinct result
 IDs. These single-process timings exclude storage sync, network latency and
 concurrent application load.
+
+On the six-item performance branch, a literal range on a dense attribute gets
+a bounded value-index probe at preparation time (at most 64 keys). The narrow
+fixture now takes 141 executor steps at both canons. The broad fixture keeps
+the type scan. Datalog's corresponding narrow query takes 14,013 steps because
+its comparison follows the attribute scan. Pass `--datalog` to the example to
+compare both languages on the same world. Native scans enumerate carriers and
+reference targets from the existing per-attribute statistics.

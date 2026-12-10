@@ -197,3 +197,53 @@ fn bidirectional_catch_up_private_rollback_and_metering() {
         writer.as_of(hub, "ally", Tick(0)).unwrap()
     );
 }
+
+#[test]
+fn query_scope_is_capped_and_reads_at_its_preparation_canon() {
+    let mut w = World::in_memory(schema()).unwrap();
+    let hub = w.create_entity("N", None).unwrap();
+    let mut tx = w.begin();
+    for _ in 0..64 {
+        let guest = tx.create_entity("N", None).unwrap();
+        tx.assert(guest, "visits", Value::Ref(hub), Some(Tick(0)))
+            .unwrap();
+    }
+    tx.commit_quiet().unwrap();
+    let original = w.latest_tx();
+    let mut tx = w.begin();
+    let guest = tx.create_entity("N", None).unwrap();
+    tx.assert(guest, "visits", Value::Ref(hub), Some(Tick(0)))
+        .unwrap();
+    tx.commit_quiet().unwrap();
+    let meter = WorkMeter::new();
+    let old = w.at_canon(original).metered(&meter);
+    let scope = old
+        .query_neighbor_snapshots(hub, "visits", Direction::In)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        scope
+            .view()
+            .neighbors(hub, "visits", Direction::In, Tick(0))
+            .unwrap()
+            .len(),
+        64
+    );
+    let mut tx = w.begin();
+    for t in 1..=4096 {
+        if t % 2 == 1 {
+            tx.retract(guest, "visits", Value::Ref(hub), Some(Tick(t)))
+                .unwrap();
+        } else {
+            tx.assert(guest, "visits", Value::Ref(hub), Some(Tick(t)))
+                .unwrap();
+        }
+    }
+    tx.commit_quiet().unwrap();
+    let view = w.at_canon(w.latest_tx()).metered(&meter);
+    assert!(
+        view.query_neighbor_snapshots(hub, "visits", Direction::In)
+            .unwrap()
+            .is_none()
+    );
+}

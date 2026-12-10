@@ -1,9 +1,11 @@
 //! The write path: validating a fact into a definition, judging it against
 //! what holds at its tick, and [`Txn`], which stages and commits writes.
 
+mod warning_cache;
 use super::concurrency::{Call, ReadSet, Recorded, Snapshot};
 use super::*;
 use std::cell::{Cell, RefCell};
+pub(super) use warning_cache::WarningCache;
 
 /// One entry a transaction staged, in write order: the order of its log
 /// entries.
@@ -1417,10 +1419,18 @@ impl Txn<'_> {
         let scope = self.warning_scope(warn);
         // The staged schema edits were applied provisionally; the world is
         // the committed one again until the log has the transaction.
+        let schema_changed = self.s.schema_before.is_some();
         if let Some(before) = self.s.schema_before.take() {
             before.restore(&mut self.world.catalog);
         }
-        let before = OverlapsBefore::capture(scope, self.world);
+        let cached = if schema_changed {
+            None
+        } else {
+            WarningCache::start(self.world, &scope)
+        };
+        let before = cached
+            .is_none()
+            .then(|| OverlapsBefore::capture(scope, self.world));
         self.check_deadline()?;
         self.world.journal.append(held.as_ref(), &encoded)?;
         // A group holds its outer lock and keeps this copy private until sync.
@@ -1428,7 +1438,15 @@ impl Txn<'_> {
         let entries = self.apply(&encoded);
         self.world.finish_committed_tx(self.s.tx);
         self.world.journal.record(encoded.entries, self.s.tx);
-        let warnings = before.warnings(self.world);
+        let warnings = if let Some((mut cache, partner)) = cached {
+            let warnings = cache.finish(self.world, partner);
+            self.world.warning_cache = Some(cache);
+            warnings
+        } else {
+            before
+                .expect("captured ordinary warnings")
+                .warnings(self.world)
+        };
         Ok(CommitResult {
             committed: true,
             tx: self.s.tx,
