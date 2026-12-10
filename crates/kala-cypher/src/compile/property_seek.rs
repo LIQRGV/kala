@@ -90,9 +90,29 @@ impl Compiler<'_> {
                             .map(|ids| ids.size_hint().0)
                     });
                     if population.is_some_and(|n| {
-                        self.world
+                        if self
+                            .world
                             .attr_stats(key)
-                            .is_ok_and(|stats| stats.pairs >= n)
+                            .is_ok_and(|stats| stats.pairs < n)
+                        {
+                            return false;
+                        }
+                        let Expr::Value(bound) = rhs else { return true };
+                        use std::ops::Bound::{Excluded, Included, Unbounded};
+                        let (lo, hi) = match comparison {
+                            CmpOp::Lt => (Unbounded, Excluded(bound)),
+                            CmpOp::Le => (Unbounded, Included(bound)),
+                            CmpOp::Gt => (Excluded(bound), Unbounded),
+                            CmpOp::Ge => (Included(bound), Unbounded),
+                            _ => return true,
+                        };
+                        // Cap compile-time work even on broad or heavily revised ranges.
+                        let meter = kala_core::WorkMeter::bounded((n / 4).min(64) as u64, None);
+                        view.metered(&meter)
+                            .visit_range_holders(key, lo, hi, kala_core::Tick(i64::MAX), |_| {
+                                Ok::<(), kala_core::Error>(())
+                            })
+                            .is_err()
                     }) {
                         continue;
                     }
