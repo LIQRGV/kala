@@ -168,3 +168,95 @@ pub(crate) fn fire(point: LogHook) {
         hook();
     }
 }
+
+/// A stretch of a commit or a checkpoint whose duration tests and
+/// benchmarks can read (see [`take_phase_nanos`]). Not part of the supported API.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Waiting for this process's turn at the journal's exclusive lock.
+    TurnWait,
+    /// Polling for the OS exclusive lock after the turn was granted.
+    LockPoll,
+    /// Polling for the OS shared lock (a reader settling, a checkpoint preflight).
+    SharedLockWait,
+    /// Writing a commit's bytes.
+    Append,
+    /// The commit's `fsync`.
+    Sync,
+    /// A checkpoint re-reading and hashing the journal.
+    Digest,
+    /// A checkpoint encoding its payload into the temporary file.
+    Encode,
+    /// The temporary checkpoint file's `fsync`.
+    TempSync,
+    /// Checkpoint publication under the exclusive lock, up to the rename.
+    Publish,
+    /// The directory `fsync` after the rename, still under the exclusive lock.
+    DirSync,
+}
+
+#[cfg(feature = "test-hooks")]
+impl Phase {
+    /// Every phase, in the order [`take_phase_nanos`] reports them.
+    pub const ALL: [Self; 10] = [
+        Self::TurnWait,
+        Self::LockPoll,
+        Self::SharedLockWait,
+        Self::Append,
+        Self::Sync,
+        Self::Digest,
+        Self::Encode,
+        Self::TempSync,
+        Self::Publish,
+        Self::DirSync,
+    ];
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static PHASE_NANOS: [std::cell::Cell<u64>; 10] =
+        const { [const { std::cell::Cell::new(0) }; 10] };
+}
+
+/// Times one phase on this thread until dropped. Without the `test-hooks`
+/// feature it holds nothing and records nothing.
+pub(crate) struct PhaseTimer {
+    #[cfg(feature = "test-hooks")]
+    phase: Phase,
+    #[cfg(feature = "test-hooks")]
+    started: std::time::Instant,
+}
+
+/// Starts timing `phase` on this thread.
+#[inline]
+pub(crate) fn time(phase: Phase) -> PhaseTimer {
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = phase;
+    PhaseTimer {
+        #[cfg(feature = "test-hooks")]
+        phase,
+        #[cfg(feature = "test-hooks")]
+        started: std::time::Instant::now(),
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl Drop for PhaseTimer {
+    fn drop(&mut self) {
+        let spent = self.started.elapsed().as_nanos() as u64;
+        PHASE_NANOS.with(|n| {
+            let cell = &n[self.phase as usize];
+            cell.set(cell.get() + spent);
+        });
+    }
+}
+
+/// The nanoseconds this thread has spent in each [`Phase`] since the last
+/// call, in [`Phase::ALL`] order; the counters restart at zero. Not part of
+/// the supported API.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn take_phase_nanos() -> [u64; 10] {
+    PHASE_NANOS.with(|n| std::array::from_fn(|i| n[i].replace(0)))
+}
