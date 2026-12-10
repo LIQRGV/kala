@@ -476,6 +476,7 @@ pub struct World {
     /// Caller-selected, disposable adjacency snapshots for this handle.
     neighbor_snapshots: Option<Box<neighbor_snapshots::Prepared>>,
     warning_cache: Option<Box<txn::WarningCache>>,
+    query_scope_busy: std::sync::atomic::AtomicBool,
     /// What was committed, in author order: the kept log entries, the
     /// latest tx, the correction chains and the log file (see [`Journal`]).
     journal: Journal,
@@ -516,6 +517,7 @@ impl World {
             indexes: Indexes::new(fnv1a64),
             neighbor_snapshots: None,
             warning_cache: None,
+            query_scope_busy: Default::default(),
             journal: Journal::in_memory(),
             gate: WriteGate::open(),
         };

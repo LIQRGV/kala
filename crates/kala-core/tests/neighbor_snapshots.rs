@@ -229,6 +229,17 @@ fn query_scope_is_capped_and_reads_at_its_preparation_canon() {
             .len(),
         64
     );
+    assert!(
+        old.query_neighbor_snapshots(hub, "visits", Direction::In)
+            .unwrap()
+            .is_none()
+    );
+    drop(scope);
+    assert!(
+        old.query_neighbor_snapshots(hub, "visits", Direction::In)
+            .unwrap()
+            .is_some()
+    );
     let mut tx = w.begin();
     for t in 1..=4096 {
         if t % 2 == 1 {

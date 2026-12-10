@@ -353,6 +353,16 @@ impl View<'_> {
 pub struct QueryNeighborSnapshots<'w> {
     base: MeteredView<'w>,
     scope: Prepared,
+    _lease: ScopeLease<'w>,
+}
+
+// One query may prepare adjacency per handle. Release on eviction, error or unwind.
+struct ScopeLease<'w>(&'w std::sync::atomic::AtomicBool);
+
+impl Drop for ScopeLease<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl QueryNeighborSnapshots<'_> {
@@ -384,6 +394,15 @@ impl<'w> MeteredView<'w> {
         if dir == Direction::Both || view.prepared.is_some() {
             return Ok(None);
         }
+        use std::sync::atomic::Ordering;
+        let busy = &view.world.query_scope_busy;
+        if busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let lease = ScopeLease(busy);
         let ix = &view.world.indexes;
         let outgoing = dir == Direction::Out;
         let (index, prefix) = if outgoing {
@@ -427,6 +446,7 @@ impl<'w> MeteredView<'w> {
         };
         Ok(Some(QueryNeighborSnapshots {
             base: *self,
+            _lease: lease,
             scope: Prepared {
                 entity,
                 attr,
