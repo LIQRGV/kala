@@ -91,7 +91,7 @@ mod snapshot;
 
 pub(crate) use counts::CountMap;
 pub(crate) use grown::{GrownMap, GrownSet};
-pub(crate) use prefix::{PrefixVec, write_items};
+pub(crate) use prefix::PrefixVec;
 
 /// The engine used by native temporal indexes.
 pub(crate) use snapshot::SnapshotMap as OrderedMap;

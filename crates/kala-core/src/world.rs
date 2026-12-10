@@ -102,6 +102,7 @@ use crate::store::{CountMap, GrownMap, GrownSet, OrderedKv, OrderedMap, PrefixVe
 use crate::tick::{Precision, Tick};
 use crate::value::{Value, ValueType, fold_for_search};
 use crate::value_table::{ContentHash, ValueTable, fnv1a64};
+pub use checkpoint::{DeltaImage, DeltaSkip};
 pub use concurrency::{Concurrency, Finalized, FinalizedOp, IdMap, MAX_READ_KEYS, TickMoved};
 pub use index::IndexDump;
 pub(crate) use index::{Index, decode_e_row, decode_v_row, decode_vfold_row};

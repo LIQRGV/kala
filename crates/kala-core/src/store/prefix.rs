@@ -126,7 +126,7 @@ impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for PrefixVec<T> {
 }
 
 /// Writes `count` items as the standard vector encoding.
-pub(crate) fn write_items<'a, T: BorshSerialize + 'a>(
+fn write_items<'a, T: BorshSerialize + 'a>(
     writer: &mut impl Write,
     count: usize,
     items: impl Iterator<Item = &'a T>,

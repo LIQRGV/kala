@@ -83,6 +83,38 @@ pub(super) fn with_checkpoint(
     })
 }
 
+/// The writer-sourced path of the Bolt worker: copy the changes since the
+/// base out of the writer between two commits, then publish them from
+/// another thread while the writer continues.
+pub(super) fn with_writer_delta(
+    world: &mut World,
+    interval: Duration,
+) -> Result<(Vec<Duration>, CheckpointSample)> {
+    let begin = Instant::now();
+    let image = world
+        .checkpoint_delta_image(25)?
+        .map_err(|skip| format!("writer cannot source a delta: {skip:?}"))?;
+    let open = begin.elapsed();
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let status = match image.publish() {
+                Ok(Ok(_)) => "ok",
+                Ok(Err(_)) => "not_applicable",
+                Err(kala_core::Error::WorldLocked) => "world_locked",
+                Err(error) => return Err(error),
+            };
+            Ok(CheckpointSample {
+                window: begin.elapsed(),
+                open,
+                status,
+            })
+        });
+        let latency = writes(world, interval, |_| !worker.is_finished());
+        let sample = worker.join().map_err(|_| "checkpoint worker panicked")??;
+        Ok((latency?, sample))
+    })
+}
+
 pub(super) fn sample(path: &Path, scenario: &str, interval_ms: u64) -> Result<()> {
     let bytes = fs::metadata(path)?.len();
     let mut world = World::open(path)?;

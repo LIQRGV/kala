@@ -24,6 +24,8 @@ pub(super) fn sample(mode: &str, paths: &[String]) -> Result<()> {
     // full-worker publishes a full generation instead of a delta.
     // rotated-worker publishes a delta right after such a rotation, while
     // the writer still stands on the generation it was opened from.
+    // The writer- arms publish from an image of the live writer and open no
+    // second handle. Their control is the same writer alone.
     let scenarios = [
         "alone",
         "worker",
@@ -31,6 +33,8 @@ pub(super) fn sample(mode: &str, paths: &[String]) -> Result<()> {
         "shared-worker",
         "full-worker",
         "rotated-worker",
+        "writer-alone",
+        "writer-worker",
     ];
     if paths.is_empty() || !scenarios.contains(&mode) {
         return Err("expected a memory scenario and at least one world".into());
@@ -68,7 +72,11 @@ pub(super) fn sample(mode: &str, paths: &[String]) -> Result<()> {
             writers.push(s.spawn(move || -> std::result::Result<_, String> {
                 barrier.wait();
                 let pace = Duration::from_millis(5);
-                if mode.ends_with("worker") {
+                if mode == "writer-worker" {
+                    let (writes, sample) =
+                        checkpoint_load::with_writer_delta(w, pace).map_err(|e| e.to_string())?;
+                    Ok((writes.len(), sample.status))
+                } else if mode.ends_with("worker") {
                     let (writes, sample) = checkpoint_load::with_checkpoint(
                         w,
                         Path::new(path),
