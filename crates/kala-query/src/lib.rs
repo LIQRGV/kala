@@ -14,8 +14,8 @@ pub mod ir;
 
 pub use datum::{Datum, PathValue};
 pub use exec::{
-    Limits, MAX_PLAN_DEPTH, Params, QueryError, ResultSet, RunOptions, Usage, execute, run,
-    run_with,
+    Limits, MAX_PLAN_DEPTH, Params, QueryError, ResultSet, RunOptions, Usage, execute,
+    range_is_narrow, run, run_with,
 };
 pub use ir::{
     Access, Agg, AggFn, AttrRef, CanonSource, CmpOp, Func, MAX_EXPLAIN_BYTES, Op, OpTerm, Plan,

@@ -164,10 +164,12 @@ pub(super) fn compile(
         kinds: HashMap::new(),
     };
     let mut steps = Vec::with_capacity(walk.len());
+    let mut ranges = 0;
     for v in walk {
         c.pc = steps.len();
         if let Some(step) = c.visit(v)? {
             steps.push(step);
+            super::range::narrow_scan(&mut steps, c.world, c.canon, &mut ranges);
         }
     }
     let bound = pop(&mut c.stack);
@@ -679,6 +681,7 @@ impl Compiler<'_, '_> {
                     value: v,
                     tick,
                     access: *access,
+                    range: None,
                 };
                 (step, bound)
             }

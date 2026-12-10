@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use std::rc::Rc;
 
 use kala_core::{Direction, EntityId, IntervalSet, Op as FactOp, Tick, Value};
@@ -14,6 +14,7 @@ use super::{Exec, absent_as_empty, bind_all, not_an_entity, resolve, value_of};
 use crate::exec::QueryError;
 use crate::exec::budget::MEMO_ENTRY_BYTES;
 use crate::exec::program::{Attr, Pos};
+use crate::exec::range::ValueRange;
 use crate::exec::val::{
     PAIR_BYTES, POINT_BYTES, Pairs, Points, Row, SET_ENTRY_BYTES, Sets, Val, ValKind, set_bytes,
 };
@@ -581,6 +582,74 @@ impl Exec<'_, '_> {
             return Ok((Rc::clone(s), false));
         }
         Ok((self.read_scan(attr, t)?, true))
+    }
+
+    /// The pairs of `attr` at `t` whose value lies in `range`, read once per
+    /// query for each constant tick and cached like [`Exec::scan`].
+    pub(super) fn range_scan(
+        &mut self,
+        attr: &str,
+        t: Tick,
+        range: &ValueRange,
+    ) -> Result<Rc<Pairs>, QueryError> {
+        if let Some(p) = self.ranges.get(&(range.id, t)) {
+            return Ok(Rc::clone(p));
+        }
+        let pairs = self.read_range(attr, t, range)?;
+        self.ranges.insert((range.id, t), Rc::clone(&pairs));
+        Ok(pairs)
+    }
+
+    /// Reads the pairs of `attr` at `t` whose value lies in `range` from the
+    /// value index, sorted by entity like a scan. Charged like
+    /// [`Exec::read_scan`]: one step plus one per pair plus the index work
+    /// (each key also by its bound's length), and the pairs' bytes.
+    pub(super) fn read_range(
+        &mut self,
+        attr: &str,
+        t: Tick,
+        range: &ValueRange,
+    ) -> Result<Rc<Pairs>, QueryError> {
+        self.budget.step(1)?;
+        let mut per_key = 0;
+        let mut bound = |this: &mut Self, b: &Bound<Val>| -> Result<Bound<Value>, QueryError> {
+            Ok(match b {
+                Bound::Included(v) => {
+                    per_key += this.charge_bound_value(v)?;
+                    Bound::Included(value_of(v))
+                }
+                Bound::Excluded(v) => {
+                    per_key += this.charge_bound_value(v)?;
+                    Bound::Excluded(value_of(v))
+                }
+                Bound::Unbounded => Bound::Unbounded,
+            })
+        };
+        let lower = bound(self, &range.lower)?;
+        let upper = bound(self, &range.upper)?;
+        let mut read = Vec::new();
+        let visited = self.read_view().visit_range_pairs(
+            attr,
+            lower.as_ref(),
+            upper.as_ref(),
+            t,
+            |e, v| -> Result<(), kala_core::Error> {
+                read.push((e, v));
+                Ok(())
+            },
+        );
+        self.charge_bound_read(per_key)?;
+        visited?;
+        self.budget.step(read.len() as u64)?;
+        self.budget
+            .charge_bytes(read.len().saturating_mul(PAIR_BYTES))?;
+        let mut pairs = Vec::with_capacity(read.len());
+        for (e, v) in read {
+            pairs.push((e, self.intern(v)?));
+        }
+        // Value order from the index; a scan's pairs are grouped by entity.
+        pairs.sort_by_key(|(e, _)| *e);
+        Ok(Rc::new(pairs))
     }
 
     /// Reads `View::attr_scan(attr, t)`, charging one step plus one per

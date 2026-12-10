@@ -100,6 +100,9 @@ pub(super) enum Step {
         value: Pos,
         tick: TickPos,
         access: Access,
+        /// Bounds a later comparison puts on a scanned value (see
+        /// [`narrow_scan`](super::range::narrow_scan)).
+        range: Option<super::range::ValueRange>,
     },
     Handle {
         tick: TickPos,

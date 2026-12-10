@@ -609,6 +609,38 @@ impl View<'_> {
         t: Tick,
         mut visit: impl FnMut(EntityId) -> Result<(), E>,
     ) -> Result<(), E> {
+        self.visit_range_histories(attr, lower, upper, t, |entity, _| visit(entity))
+    }
+
+    /// [`View::visit_range_holders`] with each holder's value: one visit per
+    /// visible `(entity, value)` pair, in value order.
+    pub(super) fn visit_range_pairs<E: From<Error>>(
+        &self,
+        attr: &str,
+        lower: Bound<&Value>,
+        upper: Bound<&Value>,
+        t: Tick,
+        mut visit: impl FnMut(EntityId, Value) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.visit_range_histories(attr, lower, upper, t, |entity, encoding| {
+            // An undecodable key (only by tampering) is skipped; doctor reports it.
+            match Value::decode(encoding) {
+                Ok(value) => visit(entity, value),
+                Err(_) => Ok(()),
+            }
+        })
+    }
+
+    /// Walks the visible `V|attr|value|entity|` histories whose value lies
+    /// between the bounds, passing each entity and its value encoding.
+    fn visit_range_histories<E: From<Error>>(
+        &self,
+        attr: &str,
+        lower: Bound<&Value>,
+        upper: Bound<&Value>,
+        t: Tick,
+        mut visit: impl FnMut(EntityId, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let id = *self
             .world
             .catalog
@@ -664,7 +696,8 @@ impl View<'_> {
             };
             let entity = key::v_prefix_entity(&history).expect("V history has entity");
             if visible && !self.retired(entity, t) {
-                visit(entity)?;
+                let value = &history[prefix.len()..history.len() - key::V_ENTITY_LEN];
+                visit(entity, value)?;
             }
         }
         self.work.finish(Ok(()))?;
