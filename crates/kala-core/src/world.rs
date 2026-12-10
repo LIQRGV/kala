@@ -417,6 +417,10 @@ impl std::hash::Hasher for IdHasher {
     }
 
     fn write_u64(&mut self, n: u64) {
+        // An ID keeps its node type in the high bits and a per-type sequence
+        // in the low ones. A multiply only carries upward, so fold the type
+        // down first: equal sequences of different types must not collide.
+        let n = n ^ (n >> 32);
         self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
 }
@@ -1110,6 +1114,32 @@ mod tests {
     //! path actually reads and that the indexes hold what they should.
     use super::*;
     use crate::schema::Cardinality;
+
+    /// A small table picks a bucket from ten bits of the hash and tags the
+    /// entry with the top seven. Neither may ignore the node type or the
+    /// sequence, or one attribute's entity set degrades to a scan.
+    #[test]
+    fn id_hash_separates_node_types_and_sequences() {
+        use std::hash::BuildHasher;
+        let build = std::hash::BuildHasherDefault::<IdHasher>::default();
+        let slots = |ids: Vec<EntityId>| {
+            ids.iter()
+                .map(|id| {
+                    let hash = build.hash_one(id);
+                    (hash & 1023, hash >> 57)
+                })
+                .collect::<HashSet<_>>()
+                .len()
+        };
+        let types = (1..=512)
+            .map(|t| EntityId::new(NodeTypeId(t), 1).unwrap())
+            .collect();
+        let sequences = (1..=512)
+            .map(|seq| EntityId::new(NodeTypeId(1), seq).unwrap())
+            .collect();
+        assert!(slots(types) > 500);
+        assert!(slots(sequences) > 500);
+    }
 
     fn world() -> (World, EntityId, EntityId, EntityId) {
         let schema = Schema::new()

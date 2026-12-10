@@ -38,6 +38,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             Kind::State,
             Cardinality::One,
         ))
+        .attribute(AttrDef::new(
+            "tag",
+            ValueType::I64,
+            Kind::State,
+            Cardinality::Many,
+        ))
         .attribute(
             AttrDef::new("knows", ValueType::Ref, Kind::State, Cardinality::Many).directed(),
         );
@@ -91,12 +97,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             Ok(())
         })?);
     }
-    let mut tick = 20;
+    // One transaction of 100 scalar writes at the world's latest tick, each
+    // validated against the lifetime of the node it lands on.
+    let mut value = 0;
     out.push(median(|| {
-        tick += 1;
+        value += 1;
         let mut tx = w.begin();
         for person in &people[NEIGHBORS..NEIGHBORS + 100] {
-            tx.assert(*person, "score", Value::I64(tick), Some(Tick(tick)))?;
+            tx.assert(*person, "tag", Value::I64(value), Some(Tick(11)))?;
         }
         tx.commit()?;
         Ok(())
