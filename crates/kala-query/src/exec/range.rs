@@ -28,7 +28,7 @@ pub(super) struct ValueRange {
 }
 
 /// Whether the values of `attr` between the bounds can be listed within a
-/// small budget: a quarter of `population`, at most [`PROBE_KEYS`] keys. A
+/// small budget: a quarter of `population`, at most 64 keys. A
 /// range that exhausts it is broad, and a scan serves it better.
 pub fn range_is_narrow(
     view: &View<'_>,
