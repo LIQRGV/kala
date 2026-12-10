@@ -19,7 +19,7 @@ impl World {
     /// overlap pair and must not be kept. Not part of the supported API.
     #[doc(hidden)]
     pub fn world_warning_snapshot_size(&self) -> (usize, usize) {
-        let snapshot = txn::WarningScope::World.intervals(self);
+        let snapshot = commit_warnings::WarningScope::World.intervals(self);
         (snapshot.len(), snapshot.values().map(Vec::len).sum())
     }
 

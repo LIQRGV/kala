@@ -598,7 +598,7 @@ class WriteDriverTests(unittest.TestCase):
                     self.assertEqual(summary.metadata["kala"]["changed"], 0)
             self.assertEqual(read(match + "-[r:present]->(m) AT TICK 8102 RETURN r.since"), [1])
             session.execute_write(lambda tx: tx.run(match + " DETACH DELETE n AT TICK 8103").consume())
-            self.assertEqual(read(match + " AT TICK 8103 RETURN n.name"), [None])
+            self.assertEqual(read(match + " AT TICK 8103 RETURN n.name"), [])
             self.assertEqual(read(match + "-[r:present]->(m) AT TICK 8103 RETURN m"), [])
             self.assertEqual(read(match + " AT TICK 8102 RETURN n.name"), ["Captain"])
 

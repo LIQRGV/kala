@@ -50,14 +50,17 @@
 //! struct: read-only and recovery state). The rest of the module is split by
 //! concern into submodules that share its scope: `ids` (node types, entities,
 //! handles, edges), `open` (replaying a log), `txn` (the write path and
-//! [`Txn`]), `sync` (catching up with other handles on the same log file and
-//! committing under its lock), `meter` (bounded reads), `view` ([`View`]),
+//! [`Txn`]), `sync` (catching up with other handles on the same log file),
+//! `commit` (publishing a staged transaction under the writer lock),
+//! `meter` (bounded reads), `view` ([`View`]),
 //! `schema_ops` and `migration`. The indexes themselves sit behind the `store` module's
 //! ordered-map seam. Every hook of the `test-hooks` feature is in the
 //! `test_hooks` submodule.
 
 mod catalog;
 mod checkpoint;
+mod commit;
+mod commit_warnings;
 mod concurrency;
 mod delete;
 mod ids;
