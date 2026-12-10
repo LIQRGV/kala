@@ -39,3 +39,11 @@ Of 2,800 worker-arm commits, 91 took more than 1.5× the pooled alone p95. The j
 What this does and does not establish: the delay is inside `sync_data`, and it coincides mostly with the worker reading and decoding the world. It does not show whether the cause is disk contention, CPU contention on the pinned cores or the host. A change that removes or shortens the reader open is the first thing to try; the lock handoff does not need changing for this. Ubuntu was not re-run.
 
 Reproduce with `cargo build --release --locked -p kala-core --example cold_open` and `taskset -c 2,4,6,8 python3 research/open-performance/writer/phases.py target/release/examples/cold_open LARGE.kala --scratch EXT4_DIR --raw phases.csv`.
+
+### After the shared base and writer delta were merged
+
+Same harness, host and pinning, on master `4b3f5e4` with these timers. Raw rows are in phases-shared-base.csv.
+
+Paired p95 ratios were 1.24, 1.08, 0.90, 0.87, 0.88, 1.06 and 1.31: all seven pairs within the 1.5× limit, where one of seven exceeded it before. The worker's reader open fell from a median of 107 ms to 43 ms because it reuses the writer's decoded base, and it completed 186 cycles in the time it previously completed 98.
+
+This is one host and one run, and the run was noisy: the writer-alone arm had a 66.8 ms commit and a 6.2 ms p95 in the last pair. Pooled worker p95 was 4,055 µs against 2,987 µs alone. Of 2,800 worker-arm commits, 116 took more than 1.5× the pooled alone p95, 114 of them with the journal `fsync` as the longest phase. The slow syncs are still there; the pairs pass because they are spread more thinly. **7.3 is not closed** until the 7-pair criterion also holds on Ubuntu and on a repeat here. The harness's worker arm still opens a reader each cycle, so the writer-image path, which opens none, is not what this measures.
