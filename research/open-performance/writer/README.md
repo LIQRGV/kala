@@ -14,3 +14,28 @@ The earlier failed run spent 5,222,818 µs in the worker including 222,732 µs o
 Generate the private large journal as in the startup report. Run `taskset -c 2,4,6,8 python3 research/open-performance/writer/run.py target/release/examples/cold_open PATH --scratch EXT4_DIRECTORY`. The campaign journal is created internally. Standard output contains the matched trials and standard error contains the lock diagnostic.
 
 The independent Ubuntu 24.04 run passed in all 14 pairs. Campaign ratios were 0.26–0.80× (median 0.36×), and large-world ratios were 0.64–0.83× (median 0.74×). The runner completed 888 publications and 11,200 writes including controls. The deliberate timeout reproduced before sync at 5,000,083 µs, and retry succeeded. A ratio below one describes the paired timings on this storage. The benchmark does not establish a causal benefit to writer latency. Across both hosts, 27 of 28 p95 pairs passed, with zero operational lock failures. The WSL2 miss remains in the checklist. [Ubuntu benchmark run](https://github.com/LIQRGV/kala/actions/runs/48538934532)
+
+## Where the slow commits spend their time
+
+`perf/checkpoint-phases` times each phase of a commit and of a checkpoint under `test-hooks`. Seven paired trials on the large world, WSL2, ext4, `taskset -c 2,4,6,8`, 400 commits per arm, the worker looping reader open plus delta publication. Raw rows are in phases.csv.
+
+| Arm | Measure | p50 µs | p95 µs | max µs |
+| --- | --- | ---: | ---: | ---: |
+| alone | commit | 1,639 | 2,480 | 24,773 |
+| alone | turn wait | 0 | 0 | 32 |
+| alone | OS lock poll | 1 | 3 | 67 |
+| alone | append | 4 | 8 | 60 |
+| alone | sync | 1,568 | 2,414 | 24,677 |
+| worker | commit | 1,708 | 2,843 | 42,395 |
+| worker | turn wait | 0 | 1 | 4,236 |
+| worker | OS lock poll | 1 | 4 | 1,105 |
+| worker | append | 6 | 12 | 144 |
+| worker | sync | 1,623 | 2,620 | 42,304 |
+
+Paired p95 ratios were 0.37, 1.09, 1.03, **2.94**, 1.06, 1.06 and 1.09. One pair of seven exceeded the 1.5× limit, as in the earlier report, so **7.3 stays open**. In the first pair the writer-alone arm had the spike (6,098 µs p95).
+
+Of 2,800 worker-arm commits, 91 took more than 1.5× the pooled alone p95. The journal `fsync` was the longest phase in 90 of them: 65 while the worker was opening its reader, 24 during a publication and one with the worker idle. One was a 4.2 ms wait for the publication turn. Lock waits do not explain the spike: the p95 turn wait is 1 µs and the p95 lock poll 4 µs. The reader open (median 107 ms, three times a publication) is where most slow syncs fall, and the alone arm shows the same sync tail without any worker (24.7 ms maximum).
+
+What this does and does not establish: the delay is inside `sync_data`, and it coincides mostly with the worker reading and decoding the world. It does not show whether the cause is disk contention, CPU contention on the pinned cores or the host. A change that removes or shortens the reader open is the first thing to try; the lock handoff does not need changing for this. Ubuntu was not re-run.
+
+Reproduce with `cargo build --release --locked -p kala-core --example cold_open` and `taskset -c 2,4,6,8 python3 research/open-performance/writer/phases.py target/release/examples/cold_open LARGE.kala --scratch EXT4_DIR --raw phases.csv`.
