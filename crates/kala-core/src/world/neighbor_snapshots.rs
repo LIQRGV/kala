@@ -353,6 +353,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn corrections_patch_prepared_reads_and_repreparation_discards_old_dates() {
+        let schema = Schema::new().node_type("N").attribute(
+            AttrDef::new("visits", ValueType::Ref, Kind::State, Cardinality::Many).directed(),
+        );
+        let mut world = World::in_memory(schema).unwrap();
+        let from = world.create_entity("N", None).unwrap();
+        let to = world.create_entity("N", None).unwrap();
+        let initial = world.latest_tx();
+        let fact = world
+            .assert(from, "visits", Value::Ref(to), Some(Tick(1)))
+            .unwrap()
+            .entries[0];
+        let ticks = [Tick(0), Tick(16), Tick(33)];
+        world
+            .prepare_neighbor_snapshots(from, "visits", Direction::Out, &ticks)
+            .unwrap();
+        let attr = world.catalog.attr_by_name["visits"];
+        let mut prepared = 0;
+        let mut fallback = 0;
+        let mut patches = 0;
+        for date in 2..=32 {
+            world
+                .correct(
+                    fact,
+                    Correction::Replace {
+                        tick: Some(Tick(date)),
+                        op: None,
+                        value: None,
+                        precision: None,
+                    },
+                )
+                .unwrap();
+            let tx = world.latest_tx();
+            let timeline = world
+                .neighbor_snapshots
+                .as_ref()
+                .unwrap()
+                .out
+                .as_ref()
+                .unwrap();
+            patches += usize::from(timeline.anchors[1].since == tx);
+            for canon in [tx, initial] {
+                let mut members = Vec::new();
+                if world.at_canon(canon).prepared_partners(
+                    from,
+                    attr,
+                    Direction::Out,
+                    ticks[1],
+                    |p| members.push(p),
+                ) {
+                    prepared += 1;
+                    assert_eq!(members.contains(&to), date <= 16);
+                } else {
+                    fallback += 1;
+                    assert_eq!(canon, initial);
+                }
+            }
+        }
+        assert_eq!((prepared, fallback, patches), (31, 31, 1));
+        let events = |w: &World| {
+            w.neighbor_snapshots
+                .as_ref()
+                .unwrap()
+                .out
+                .as_ref()
+                .unwrap()
+                .events
+                .len()
+        };
+        assert_eq!(events(&world), 32);
+        world
+            .prepare_neighbor_snapshots(from, "visits", Direction::Out, &ticks)
+            .unwrap();
+        assert_eq!(events(&world), 1);
+    }
+
+    #[test]
     fn moving_a_departure_probes_only_the_changed_snapshot_and_the_first_agreement() {
         let guest = EntityId::new(NodeTypeId(0), 1).unwrap();
         // Thousands of later snapshots, all unchanged by this correction.
