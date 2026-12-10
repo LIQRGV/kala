@@ -10,7 +10,7 @@ use kala_core::{Tick, Value, World};
 
 use super::{LARGE, Result, generate, rss_kib};
 
-fn writes(
+pub(super) fn writes(
     world: &mut World,
     interval: Duration,
     keep_writing: impl Fn(usize) -> bool,
@@ -32,13 +32,13 @@ fn writes(
     Ok(latency)
 }
 
-struct CheckpointSample {
+pub(super) struct CheckpointSample {
     window: Duration,
     open: Duration,
-    status: &'static str,
+    pub(super) status: &'static str,
 }
 
-fn with_checkpoint(
+pub(super) fn with_checkpoint(
     world: &mut World,
     path: &Path,
     interval: Duration,

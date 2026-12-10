@@ -10,6 +10,9 @@ mod checkpoint_load;
 #[path = "cold_open/checkpoint_comparison.rs"]
 mod comparison;
 
+#[path = "cold_open/checkpoint_memory.rs"]
+mod checkpoint_memory;
+
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -112,6 +115,20 @@ fn sample(path: &Path, size: &str, run: &str) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let large = match args.as_slice() {
+        [flag, path] if flag == "--large-journal" => {
+            generate(Path::new(path), LARGE.1, LARGE.2)?;
+            return Ok(());
+        }
+        [flag, path] if flag == "--prepare-review-tail" => {
+            World::open(Path::new(path))?.checkpoint()?;
+            // Load the published anchor, then create a known incremental tail.
+            let mut w = World::open(Path::new(path))?;
+            checkpoint_load::writes(&mut w, std::time::Duration::ZERO, |n| n < 1_000)?;
+            return Ok(());
+        }
+        [flag, mode, paths @ ..] if flag == "--memory-review" => {
+            return checkpoint_memory::sample(mode, paths);
+        }
         [flag] if flag == "--checkpoint-baseline" => return comparison::run(false),
         [flag] if flag == "--checkpoint-comparison" => return comparison::run(true),
         [flag, mode, path, tail] if flag == "--checkpoint-sample" => {
