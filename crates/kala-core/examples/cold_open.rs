@@ -10,6 +10,8 @@ mod checkpoint_load;
 #[path = "cold_open/checkpoint_comparison.rs"]
 mod comparison;
 
+#[path = "cold_open/checkpoint_latency.rs"]
+mod checkpoint_latency;
 #[path = "cold_open/checkpoint_memory.rs"]
 mod checkpoint_memory;
 
@@ -115,6 +117,13 @@ fn sample(path: &Path, size: &str, run: &str) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let large = match args.as_slice() {
+        [flag, mode, path] if flag == "--writer-review" => {
+            return checkpoint_latency::sample(mode, Path::new(path));
+        }
+        [flag, path] if flag == "--campaign-journal" => {
+            generate(Path::new(path), 416, 13_420)?;
+            return Ok(());
+        }
         [flag, path] if flag == "--large-journal" => {
             generate(Path::new(path), LARGE.1, LARGE.2)?;
             return Ok(());
