@@ -1,4 +1,4 @@
-//! Compare query-local snapshot preparation against the low-memory ordinary path.
+//! Compare cold preparation and warm handle reuse against the low-memory ordinary path.
 use kala_core::{AttrDef, Cardinality, Kind, Schema, Tick, Value, ValueType, World};
 use kala_query::{Limits, Params, RunOptions, run_with};
 use std::{error::Error, time::Instant};
@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             tx.assert(p, "visits", Value::Ref(hub), Some(Tick(10 * i)))?;
             tx.retract(p, "visits", Value::Ref(hub), Some(Tick(10 * i + 8)))?;
         }
-        tx.commit_quiet()?;
+        let departure = tx.commit_quiet()?.entries[1];
         let old = w.latest_tx().0;
         w.create_entity("N", None)?;
         for historical in [false, true] {
@@ -81,6 +81,44 @@ fn main() -> Result<(), Box<dyn Error>> {
                     cold[0], cold[1], times[0][4], times[1][4], steps[0], steps[1]
                 );
             }
+        }
+        if partners > 1 {
+            let mut samples = [Vec::new(), Vec::new()];
+            let mut tick = 8;
+            for round in 0..32 {
+                for mode in [round % 2, 1 - round % 2] {
+                    w.clear_neighbor_snapshots();
+                    if mode == 1 {
+                        let meter = kala_core::WorkMeter::new();
+                        let view = w.at_canon(w.latest_tx()).metered(&meter);
+                        assert!(
+                            view.query_neighbor_snapshots(hub, "visits", kala_core::Direction::In)?
+                                .is_some()
+                        );
+                    }
+                    tick = if tick == 8 { 9 } else { 8 };
+                    let start = Instant::now();
+                    w.correct(
+                        departure,
+                        kala_core::Correction::Replace {
+                            tick: Some(Tick(tick)),
+                            op: None,
+                            value: None,
+                            precision: None,
+                        },
+                    )?;
+                    if round > 0 {
+                        samples[mode].push(start.elapsed().as_nanos());
+                    }
+                }
+            }
+            for times in &mut samples {
+                times.sort_unstable();
+            }
+            println!(
+                "correction_ns,ordinary,{},prepared,{}",
+                samples[0][15], samples[1][15]
+            );
         }
     }
     Ok(())
