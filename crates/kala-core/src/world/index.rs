@@ -337,7 +337,7 @@ pub(super) fn holds<M: OrderedKv<Value = Mark>>(
 /// of the newest tick. That holds across layers because a transaction's
 /// staged keys carry its own tx, newer than any committed one. Keys order
 /// by `^tick` before `^tx`, so a newer-tx entry can sit before the answer at
-/// any tick (a later prequel or retract); those are skipped one by one. A
+/// any tick (a later prequel or retract); repeated revisions seek to the canon. A
 /// current `DELETED` marker empties its whole tick: older-tx entries at the
 /// same tick are not current, so the walk jumps past the tick instead of
 /// falling through to them. At the latest canon with no corrections nothing
@@ -372,11 +372,29 @@ pub(super) fn seek_entry<'i, M: OrderedKv<Value = Mark>>(
         let found = layers
             .iter()
             .filter_map(|index| {
-                index
-                    .scan(lower)
-                    .take_while(|_| work.add(1))
-                    .take_while(|(k, _)| k.starts_with(prefix))
-                    .find(|(k, _)| key::e_key_tx(k).is_some_and(|tx| tx <= canon))
+                let mut rows = index.scan(lower);
+                let mut previous_tick = None;
+                loop {
+                    let (k, mark) = rows.next()?;
+                    if !work.add(1) || !k.starts_with(prefix) {
+                        return None;
+                    }
+                    let tx = key::e_key_tx(k)?;
+                    if tx <= canon {
+                        return Some((k, mark));
+                    }
+                    let tick_prefix = &k[..k.len() - 8];
+                    // Two consecutive newer revisions confirm a pile-up at this
+                    // tick. Distinct backdated ticks keep the sequential cursor.
+                    if previous_tick == Some(tick_prefix) {
+                        let mut target = tick_prefix.to_vec();
+                        target.extend_from_slice(&(!canon.0).to_be_bytes());
+                        rows = index.scan(Bound::Included(&target));
+                        previous_tick = None;
+                    } else {
+                        previous_tick = Some(tick_prefix);
+                    }
+                }
             })
             .min_by(|(a, _), (b, _)| a.cmp(b));
         let (k, mark) = found?;

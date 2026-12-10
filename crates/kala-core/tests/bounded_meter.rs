@@ -470,3 +470,40 @@ fn exact_key_limit_succeeds_and_take_resets_an_interrupted_meter() {
     );
     assert_eq!(small.keys(), keys);
 }
+
+#[test]
+fn point_read_skips_revisions_at_one_tick() {
+    let mut w = world(0);
+    let e = w.create_entity("N", None).unwrap();
+    let value = Value::I64(1);
+    let original = w
+        .assert(e, "score", value.clone(), Some(Tick(-1)))
+        .unwrap()
+        .entries[0];
+    let first = w.latest_tx();
+    for n in 1..=4096 {
+        let precision = if n % 2 == 1 {
+            Precision::Day
+        } else {
+            Precision::Year
+        };
+        w.correct(
+            original,
+            Correction::Replace {
+                value: None,
+                tick: None,
+                op: None,
+                precision: Some(precision),
+            },
+        )
+        .unwrap();
+        if [1, 2, 256, 4096].contains(&n) {
+            for delta in [0, n / 2, n] {
+                let budget = (n - delta + 1).min(10);
+                let meter = WorkMeter::bounded(budget, None);
+                let view = w.at_canon(TxId(first.0 + delta)).metered(&meter);
+                assert!(view.as_of_value(e, "score", &value, Tick(-1)).unwrap());
+            }
+        }
+    }
+}
