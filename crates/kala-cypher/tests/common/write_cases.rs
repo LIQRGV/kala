@@ -62,7 +62,7 @@ pub const CASES: &[(&str, &str)] = &[
     ),
     (
         "MATCH (k {kala_handle:'kael'}) DETACH DELETE k AT TICK 700",
-        r#"[:at 700 [:retract :kael :name "Edwin"] [:retract :kael :located_in :ashford]]"#,
+        r#"[:at 700 [:retract :kael :name "Edwin"] [:retract :kael :located_in :ashford] [:attribute :kala_retired :bool :event :one] [:assert :kael :kala_retired true]]"#,
     ),
     (
         "MATCH (k {kala_handle:'greg'}) SET k += {alias:'Captain',name:null} AT TICK 700",

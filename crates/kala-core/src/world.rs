@@ -65,6 +65,7 @@ mod index;
 mod journal;
 mod meter;
 mod migration;
+mod neighbor_snapshots;
 mod open;
 mod owned;
 mod schema_ops;
@@ -393,6 +394,40 @@ pub struct AttrStats {
     pub pairs: usize,
 }
 
+/// Hashes one entity ID with a multiply, for sets probed once per candidate
+/// on read paths (see `World::retirement`). IDs are allocated by the store in
+/// sequence, never chosen by a client, so the set needs no keyed hash. The
+/// hasher only places elements in memory: checkpoints store a set's sorted
+/// elements, whichever hasher built it.
+#[derive(Debug, Default, Clone, Copy)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        // The table indexes by the low bits; the multiply mixes upward.
+        self.0.rotate_left(26)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        // An ID keeps its node type in the high bits and a per-type sequence
+        // in the low ones. A multiply only carries upward, so fold the type
+        // down first: equal sequences of different types must not collide.
+        let n = n ^ (n >> 32);
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// A set of entity IDs with a cheap membership test.
+type IdSet = HashSet<EntityId, std::hash::BuildHasherDefault<IdHasher>>;
+
 /// The distinct entities, values and pairs behind one attribute's
 /// [`AttrStats`]. Each distinct value is numbered once (by its `E`-key
 /// value part, which is one-to-one with the value: a value reference for an
@@ -400,7 +435,7 @@ pub struct AttrStats {
 /// number, not the bytes.
 #[derive(Debug, Default, Clone, borsh::BorshSerialize, borsh::BorshDeserialize)]
 struct AttrCounts {
-    entities: HashSet<EntityId>,
+    entities: IdSet,
     values: HashMap<Box<[u8]>, usize>,
     pairs: HashSet<(EntityId, usize)>,
 }
@@ -437,6 +472,8 @@ pub struct World {
     catalog: Catalog,
     /// Every index and derived table over the stored facts (see [`Indexes`]).
     indexes: Indexes,
+    /// Caller-selected, disposable adjacency snapshots for this handle.
+    neighbor_snapshots: Option<Box<neighbor_snapshots::Prepared>>,
     /// What was committed, in author order: the kept log entries, the
     /// latest tx, the correction chains and the log file (see [`Journal`]).
     journal: Journal,
@@ -475,6 +512,7 @@ impl World {
         let mut world = World {
             catalog: Catalog::from_schema(&schema)?,
             indexes: Indexes::new(fnv1a64),
+            neighbor_snapshots: None,
             journal: Journal::in_memory(),
             gate: WriteGate::open(),
         };
@@ -669,6 +707,9 @@ impl World {
         {
             self.indexes.tick_history.push((tx, tick));
         }
+        if let Some(prepared) = &mut self.neighbor_snapshots {
+            prepared.publish(&self.indexes.r_latest, tx);
+        }
         self.journal.set_latest_tx(tx);
     }
 
@@ -836,8 +877,10 @@ impl World {
         let canon = tx.min(self.latest_tx());
         View {
             world: self,
+            retirement: self.retirement(),
             canon,
             latest: canon == self.latest_tx(),
+            prepared: self.neighbor_snapshots.as_deref(),
             work: Work::NONE,
         }
     }
@@ -1071,6 +1114,32 @@ mod tests {
     //! path actually reads and that the indexes hold what they should.
     use super::*;
     use crate::schema::Cardinality;
+
+    /// A small table picks a bucket from ten bits of the hash and tags the
+    /// entry with the top seven. Neither may ignore the node type or the
+    /// sequence, or one attribute's entity set degrades to a scan.
+    #[test]
+    fn id_hash_separates_node_types_and_sequences() {
+        use std::hash::BuildHasher;
+        let build = std::hash::BuildHasherDefault::<IdHasher>::default();
+        let slots = |ids: Vec<EntityId>| {
+            ids.iter()
+                .map(|id| {
+                    let hash = build.hash_one(id);
+                    (hash & 1023, hash >> 57)
+                })
+                .collect::<HashSet<_>>()
+                .len()
+        };
+        let types = (1..=512)
+            .map(|t| EntityId::new(NodeTypeId(t), 1).unwrap())
+            .collect();
+        let sequences = (1..=512)
+            .map(|seq| EntityId::new(NodeTypeId(1), seq).unwrap())
+            .collect();
+        assert!(slots(types) > 500);
+        assert!(slots(sequences) > 500);
+    }
 
     fn world() -> (World, EntityId, EntityId, EntityId) {
         let schema = Schema::new()

@@ -91,6 +91,17 @@ used a warm Linux tmpfs and measure CPU and memory costs more directly than
 storage-device latency. After upgrading from the previous checkpoint format,
 the first open replays the journal until a current checkpoint is published.
 
+## Incremental neighbor snapshots
+
+Native callers can prepare the occupants of a busy place or the locations of a
+traveller at selected story ticks. A commit patches the affected memberships.
+Queries at intervening ticks resolve the partners with events between the
+nearest snapshot and the requested tick. Preparation is opt-in per world handle.
+
+See the [implementation measurements and native API example](NEIGHBOR_SNAPSHOTS.md)
+for the short and long departure moves, bulk edits, dense snapshots and the
+single-partner control.
+
 ## Archived experiment with frozen relationship snapshots
 
 The prototype prepared one entity, relationship direction and canon. It

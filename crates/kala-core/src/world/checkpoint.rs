@@ -596,6 +596,7 @@ impl World {
         let world = Self {
             catalog,
             indexes,
+            neighbor_snapshots: None,
             journal,
             gate: WriteGate::open(),
         };

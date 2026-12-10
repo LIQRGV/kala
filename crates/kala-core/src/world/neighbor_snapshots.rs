@@ -1,0 +1,382 @@
+//! Optional per-handle snapshots of one adjacency list at selected story ticks.
+use super::*;
+use std::collections::BTreeSet;
+
+#[derive(Debug)]
+pub(super) struct Prepared {
+    entity: EntityId,
+    attr: AttrId,
+    out: Option<Timeline>,
+    incoming: Option<Timeline>,
+}
+
+#[derive(Debug)]
+struct Snapshot {
+    tick: Tick,
+    members: BTreeSet<EntityId>,
+    since: TxId,
+    previous_since: TxId,
+    // One undo per changed partner for the most recent commit that altered
+    // this snapshot. Older reads can always fall back to the journal indexes.
+    undo: Vec<EntityId>,
+}
+
+impl Snapshot {
+    fn patch(&mut self, partner: EntityId, present: bool, tx: TxId) -> bool {
+        let changed = if present {
+            self.members.insert(partner)
+        } else {
+            self.members.remove(&partner)
+        };
+        if changed {
+            if self.since != tx {
+                self.previous_since = self.since;
+                self.since = tx;
+                self.undo.clear();
+            }
+            self.undo.push(partner);
+        }
+        changed
+    }
+}
+
+#[derive(Debug)]
+struct Timeline {
+    anchors: Vec<Snapshot>,
+    // Includes old event positions so an older canon can still use the anchor.
+    // Pair seeks at the requested tick/canon resolve moves and redundant ops.
+    events: BTreeSet<(Tick, EntityId)>,
+    touched: BTreeMap<EntityId, (Tick, Tick)>,
+}
+
+fn pair_prefix(subject: EntityId, attr: AttrId, side: Direction, partner: EntityId) -> Vec<u8> {
+    let (target, source) = if side == Direction::In {
+        (subject, partner)
+    } else {
+        (partner, subject)
+    };
+    let mut prefix = key::r_attr_prefix(target, attr);
+    prefix.extend_from_slice(&source.to_bytes());
+    prefix
+}
+
+impl Timeline {
+    fn build(ticks: &[Tick], canon: TxId, mut facts: Vec<(Tick, EntityId, Op)>) -> Self {
+        facts.sort_unstable_by_key(|&(t, p, _)| (t, p));
+        let mut rows = facts.into_iter().peekable();
+        let mut members = BTreeSet::new();
+        let mut events = BTreeSet::new();
+        let mut anchors = Vec::with_capacity(ticks.len());
+        for &tick in ticks {
+            while let Some((t, p, op)) = rows.next_if(|&(t, _, _)| t <= tick) {
+                if t > ticks[0] {
+                    events.insert((t, p));
+                }
+                match op {
+                    Op::Assert => members.insert(p),
+                    Op::Retract => members.remove(&p),
+                };
+            }
+            anchors.push(Snapshot {
+                tick,
+                members: members.clone(),
+                since: canon,
+                previous_since: canon,
+                undo: Vec::new(),
+            });
+        }
+        Self {
+            anchors,
+            events,
+            touched: BTreeMap::new(),
+        }
+    }
+
+    fn touch(&mut self, partner: EntityId, t: Tick) {
+        let last = self.anchors.last().expect("nonempty snapshots").tick;
+        if t > last {
+            return;
+        }
+        if t > self.anchors[0].tick {
+            self.events.insert((t, partner));
+        }
+        let span = self.touched.entry(partner).or_insert((t, t));
+        span.0 = span.0.min(t);
+        span.1 = span.1.max(t);
+    }
+
+    fn publish(
+        &mut self,
+        index: &LatestIndex,
+        subject: EntityId,
+        attr: AttrId,
+        side: Direction,
+        tx: TxId,
+    ) {
+        for (partner, (first, last)) in std::mem::take(&mut self.touched) {
+            let mut prefix = pair_prefix(subject, attr, side, partner);
+            self.patch_partner(partner, first, last, tx, |tick| {
+                holds_latest(index, &mut prefix, tick, Work::NONE)
+            });
+        }
+    }
+
+    fn patch_partner(
+        &mut self,
+        partner: EntityId,
+        first: Tick,
+        last: Tick,
+        tx: TxId,
+        mut holds: impl FnMut(Tick) -> bool,
+    ) {
+        let from = self.anchors.partition_point(|s| s.tick < first);
+        for anchor in &mut self.anchors[from..] {
+            let changed = anchor.patch(partner, holds(anchor.tick), tx);
+            // Past the last edit, both histories see the same subsequent
+            // operations. Once membership agrees it cannot diverge again.
+            if anchor.tick >= last && !changed {
+                break;
+            }
+        }
+    }
+
+    fn nearest(&self, t: Tick, work: Work<'_>) -> Option<&Snapshot> {
+        if t < self.anchors.first()?.tick || t > self.anchors.last()?.tick {
+            return None;
+        }
+        let right = self.anchors.partition_point(|s| {
+            work.add(1);
+            s.tick < t
+        });
+        let later = &self.anchors[right];
+        let earlier = right.checked_sub(1).map(|i| &self.anchors[i]);
+        Some(
+            earlier
+                .filter(|s| s.tick.0.abs_diff(t.0) < later.tick.0.abs_diff(t.0))
+                .unwrap_or(later),
+        )
+    }
+
+    fn read(
+        &self,
+        view: &View<'_>,
+        anchor: &Snapshot,
+        t: Tick,
+        mut holds: impl FnMut(EntityId) -> bool,
+        mut f: impl FnMut(EntityId),
+    ) {
+        let work = view.work;
+        if t == anchor.tick && view.canon >= anchor.since {
+            for &p in &anchor.members {
+                if !work.add(1) {
+                    return;
+                }
+                f(p);
+            }
+            return;
+        }
+        let mut members = BTreeSet::new();
+        for &p in &anchor.members {
+            if !work.add(1) {
+                return;
+            }
+            members.insert(p);
+        }
+        if view.canon < anchor.since {
+            for &p in &anchor.undo {
+                if !work.add(1) {
+                    return;
+                }
+                if !members.remove(&p) {
+                    members.insert(p);
+                }
+            }
+        }
+        let high_id = EntityId::from_bytes([u8::MAX; 8]);
+        let lower = Bound::Excluded((t.min(anchor.tick), high_id));
+        let upper = Bound::Included((t.max(anchor.tick), high_id));
+        let mut checked = BTreeSet::new();
+        for &(_, p) in self.events.range((lower, upper)) {
+            if !work.add(1) {
+                return;
+            }
+            if checked.insert(p) {
+                if holds(p) {
+                    members.insert(p);
+                } else {
+                    members.remove(&p);
+                }
+            }
+        }
+        for p in members {
+            if !work.add(1) {
+                return;
+            }
+            f(p);
+        }
+    }
+}
+
+impl Prepared {
+    pub(super) fn touch(&mut self, source: EntityId, attr: AttrId, target: EntityId, t: Tick) {
+        if self.attr != attr {
+            return;
+        }
+        if source == self.entity
+            && let Some(side) = &mut self.out
+        {
+            side.touch(target, t);
+        }
+        if target == self.entity
+            && let Some(side) = &mut self.incoming
+        {
+            side.touch(source, t);
+        }
+    }
+
+    pub(super) fn publish(&mut self, index: &LatestIndex, tx: TxId) {
+        if let Some(side) = &mut self.out {
+            side.publish(index, self.entity, self.attr, Direction::Out, tx);
+        }
+        if let Some(side) = &mut self.incoming {
+            side.publish(index, self.entity, self.attr, Direction::In, tx);
+        }
+    }
+}
+
+impl World {
+    /// Prepare historical adjacency reads on this handle for one entity and
+    /// attribute. Supply the story ticks to freeze; an empty slice clears the
+    /// preparation. Later commits update affected snapshots. Reads outside
+    /// the supplied tick range or retained canons use the native indexes.
+    pub fn prepare_neighbor_snapshots(
+        &mut self,
+        entity: EntityId,
+        attr: &str,
+        dir: Direction,
+        ticks: &[Tick],
+    ) -> Result<(), Error> {
+        if ticks.is_empty() {
+            self.clear_neighbor_snapshots();
+            return Ok(());
+        }
+        let view = self.at_canon(self.latest_tx());
+        let (attr, dir) = view.neighbor_direction(entity, attr, dir)?;
+        let mut ticks = ticks.to_vec();
+        ticks.sort_unstable();
+        ticks.dedup();
+        let out = dir.reads_out().then(|| {
+            let prefix = key::e_attr_prefix(entity, attr);
+            let facts = view
+                .e_current(&prefix)
+                .into_iter()
+                .filter_map(|(t, value, op, _)| match Value::decode(value).ok()? {
+                    Value::Ref(p) => Some((t, p, op)),
+                    _ => None,
+                })
+                .collect();
+            Timeline::build(&ticks, view.canon, facts)
+        });
+        let incoming = dir.reads_in().then(|| {
+            let facts = view
+                .r_current(entity, attr)
+                .into_iter()
+                .map(|(p, t, op, _)| (t, p, op))
+                .collect();
+            Timeline::build(&ticks, view.canon, facts)
+        });
+        self.neighbor_snapshots = Some(Box::new(Prepared {
+            entity,
+            attr,
+            out,
+            incoming,
+        }));
+        Ok(())
+    }
+
+    /// Release this handle's optional adjacency snapshots.
+    pub fn clear_neighbor_snapshots(&mut self) {
+        self.neighbor_snapshots = None;
+    }
+}
+
+impl View<'_> {
+    pub(super) fn prepared_partners(
+        &self,
+        subject: EntityId,
+        attr: AttrId,
+        side: Direction,
+        t: Tick,
+        f: impl FnMut(EntityId),
+    ) -> bool {
+        let Some(p) = self.prepared else {
+            return false;
+        };
+        if p.entity != subject || p.attr != attr {
+            return false;
+        }
+        let timeline = if side == Direction::In {
+            &p.incoming
+        } else {
+            &p.out
+        };
+        let Some(timeline) = timeline else {
+            return false;
+        };
+        let Some(anchor) = timeline.nearest(t, self.work) else {
+            return false;
+        };
+        if self.canon < anchor.previous_since {
+            return false;
+        }
+        let indexes = &self.world.indexes;
+        timeline.read(
+            self,
+            anchor,
+            t,
+            |partner| {
+                let mut prefix = pair_prefix(subject, attr, side, partner);
+                if self.latest {
+                    holds_latest(&indexes.r_latest, &mut prefix, t, self.work)
+                } else {
+                    holds(&[&indexes.r_index], &mut prefix, t, self.canon, self.work)
+                }
+            },
+            f,
+        );
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_a_departure_probes_only_the_changed_snapshot_and_the_first_agreement() {
+        let guest = EntityId::new(NodeTypeId(0), 1).unwrap();
+        // Thousands of later snapshots, all unchanged by this correction.
+        let ticks = (0..10_000).map(|i| Tick(i * 5)).collect::<Vec<_>>();
+        let mut timeline = Timeline::build(
+            &ticks,
+            TxId(1),
+            vec![
+                (Tick(40), guest, Op::Assert),
+                (Tick(48), guest, Op::Retract),
+            ],
+        );
+        let mut probed = Vec::new();
+        timeline.patch_partner(guest, Tick(43), Tick(48), TxId(2), |t| {
+            probed.push(t);
+            (40..43).contains(&t.0)
+        });
+        assert_eq!(probed, [Tick(45), Tick(50)]);
+        let changed = timeline
+            .anchors
+            .iter()
+            .filter(|s| s.since == TxId(2))
+            .map(|s| s.tick)
+            .collect::<Vec<_>>();
+        assert_eq!(changed, [Tick(45)]);
+    }
+}

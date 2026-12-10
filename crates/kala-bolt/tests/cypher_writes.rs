@@ -397,7 +397,7 @@ fn detach_delete_retracts_both_directions_but_preserves_identity_history_and_eve
             .is_empty()
     );
     assert_eq!(
-        after.as_of(edwin, "bought", Tick(710)).unwrap(),
+        after.as_of(edwin, "bought", Tick(709)).unwrap(),
         [kala_core::Value::Ref(sword)]
     );
     assert!(

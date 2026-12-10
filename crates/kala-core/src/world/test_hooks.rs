@@ -47,8 +47,10 @@ impl World {
     pub fn at_canon_main(&self, tx: TxId) -> View<'_> {
         View {
             world: self,
+            retirement: self.retirement(),
             canon: tx.min(self.latest_tx()),
             latest: false,
+            prepared: None,
             work: Work::NONE,
         }
     }

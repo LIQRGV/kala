@@ -56,11 +56,15 @@ impl Compiler<'_> {
             .take(if fixed { 2 } else { 1 })
             .enumerate()
         {
-            let mut candidates: Vec<_> = node.props.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let mut candidates: Vec<_> = node
+                .props
+                .iter()
+                .map(|(k, v)| (k.as_str(), v, CmpOp::Eq))
+                .collect();
             if let (Some(name), Some(predicate)) = (&node.name, predicate) {
-                where_equalities(predicate, name, &mut candidates);
+                where_comparisons(predicate, name, &mut candidates);
             }
-            for (i, (key, rhs)) in candidates.into_iter().enumerate() {
+            for (i, (key, rhs, comparison)) in candidates.into_iter().enumerate() {
                 if key == "kala_handle"
                     || !self.world.attribute(key).is_some_and(|d| {
                         d.indexed
@@ -71,6 +75,28 @@ impl Compiler<'_> {
                 {
                     continue;
                 }
+                if comparison != CmpOp::Eq {
+                    if !matches!(rhs, Expr::Value(_) | Expr::Param(_)) {
+                        continue;
+                    }
+                    let canon = match self.canon {
+                        CanonSource::Const(tx) => kala_core::TxId(tx),
+                        _ => self.world.latest_tx(),
+                    };
+                    let view = self.world.at_canon(canon);
+                    let population = node.labels.iter().find_map(|l| {
+                        view.defined_entities_of_type(l)
+                            .ok()
+                            .map(|ids| ids.size_hint().0)
+                    });
+                    if population.is_some_and(|n| {
+                        self.world
+                            .attr_stats(key)
+                            .is_ok_and(|stats| stats.pairs >= n)
+                    }) {
+                        continue;
+                    }
+                }
                 let map_index = (i < node.props.len()).then_some(i);
                 let value = if map_index.is_some() {
                     self.property_input(key, rhs)?
@@ -78,6 +104,7 @@ impl Compiler<'_> {
                     self.expr(rhs)?
                 };
                 self.row(RowAction::NodeByProperty {
+                    comparison,
                     var: var.clone(),
                     key: key.to_owned(),
                     value,
@@ -110,22 +137,29 @@ impl Compiler<'_> {
 }
 
 /// Only top-level AND conjuncts can constrain every result row.
-fn where_equalities<'a>(
+fn where_comparisons<'a>(
     e: &'a Expr<String>,
     target: &str,
-    out: &mut Vec<(&'a str, &'a Expr<String>)>,
+    out: &mut Vec<(&'a str, &'a Expr<String>, CmpOp)>,
 ) {
     match e {
         Expr::And(a, b) => {
-            where_equalities(a, target, out);
-            where_equalities(b, target, out);
+            where_comparisons(a, target, out);
+            where_comparisons(b, target, out);
         }
-        Expr::Compare(CmpOp::Eq, a, b) => {
-            for (lhs, rhs) in [(a, b), (b, a)] {
+        Expr::Compare(op, a, b) if *op != CmpOp::Ne => {
+            let reverse = match op {
+                CmpOp::Le => CmpOp::Ge,
+                CmpOp::Lt => CmpOp::Gt,
+                CmpOp::Gt => CmpOp::Lt,
+                CmpOp::Ge => CmpOp::Le,
+                op => *op,
+            };
+            for (lhs, rhs, comparison) in [(a, b, *op), (b, a, reverse)] {
                 if let Expr::Property { entity, key, .. } = lhs.as_ref()
                     && entity == target
                 {
-                    out.push((key, rhs.as_ref()));
+                    out.push((key, rhs.as_ref(), comparison));
                 }
             }
         }

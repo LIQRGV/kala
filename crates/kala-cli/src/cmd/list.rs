@@ -41,14 +41,12 @@ pub fn run(args: &ListArgs) -> Result<String, CliError> {
     let (world, node_type, read) = (&args.world, args.node_type.as_str(), &args.read);
     let given = tick_arg(args.tick.as_deref(), read.at)?;
     let ctx = Ctx::open(world, read.canon)?;
-    // Ascending by ID; the canon decides which entities exist, the tick
-    // only their names.
+    let tick = ctx.tick(given);
     let ids: Vec<_> = ctx
         .view()
-        .entities_of_type(node_type)
+        .entities_of_type_at(node_type, tick)
         .map_err(core_err)?
         .collect();
-    let tick = ctx.tick(given);
     let l = ctx.labeler(tick);
     let out = List {
         command: "list",

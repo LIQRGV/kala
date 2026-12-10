@@ -367,12 +367,59 @@ impl Txn<'_> {
         self.note_key(entity, attr_id, &def.name, direction.reads_out());
         let work = Work(Some(meter));
         let layers = [&self.world.indexes.e_index, &self.s.staged];
+        let marker = self
+            .world
+            .catalog
+            .attr_by_name
+            .get(crate::RETIRED_ATTRIBUTE)
+            .copied();
+        if marker.is_none() {
+            self.note_undeclared_attr(crate::RETIRED_ATTRIBUTE);
+        }
+        let committed = self.world.retirement();
+        let retired = |id| {
+            marker.is_some_and(|attr| {
+                self.world
+                    .catalog
+                    .find_node_endpoint(id, Some(&self.s.ids), work, |node| {
+                        self.note_key(node, attr, crate::RETIRED_ATTRIBUTE, true);
+                        // A node with no committed retirement can only
+                        // have one staged by this transaction.
+                        let layers = if committed.is_some_and(|r| r.nodes.contains(&node)) {
+                            &layers[..]
+                        } else {
+                            &layers[1..]
+                        };
+                        holds(
+                            layers,
+                            &mut delete::retirement_prefix(node, attr),
+                            tick,
+                            TxId(u64::MAX),
+                            work,
+                        )
+                        .then_some(())
+                    })
+                    .is_some()
+            })
+        };
+        if retired(entity) {
+            return work.finish(Ok(HeldValues {
+                values: Vec::new(),
+                more: false,
+            }));
+        }
         let mut values = BTreeMap::new();
         let mut bytes = 0usize;
         let mut error = None;
         let mut more = false;
         let mut keep = |encoding: &[u8]| {
             if error.is_some() || more || values.contains_key(encoding) {
+                return;
+            }
+            if marker.is_some()
+                && def.value_type == ValueType::Ref
+                && matches!(Value::decode(encoding), Ok(Value::Ref(id)) if retired(id))
+            {
                 return;
             }
             if values.len() >= limit {
@@ -919,6 +966,7 @@ impl Txn<'_> {
                     deprecated: DeprecatedWrites::Refuse,
                 },
             )?;
+            txn.validate_lifetime(&fact)?;
             check_entry_size(attr, &fact)?;
             if judge(
                 &txn.world.indexes.e_index,
@@ -1023,6 +1071,10 @@ impl Txn<'_> {
                     deprecated: DeprecatedWrites::Correction,
                 },
             )?;
+            if attr == crate::RETIRED_ATTRIBUTE {
+                return Err(Error::Schema("undo the retirement with a delete correction before retiring at a different tick".into()));
+            }
+            txn.validate_lifetime(&new)?;
             check_entry_size(&attr, &new)?;
             let same_key = (new.entity, &new.value, new.tick)
                 == (current.entity, &current.value, current.tick);

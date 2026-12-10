@@ -170,6 +170,7 @@ impl Compiler<'_, '_> {
                 RowAction::Group { keys, aggregates }
             }
             RowAction::NodeByProperty {
+                comparison,
                 var,
                 key,
                 value,
@@ -177,6 +178,11 @@ impl Compiler<'_, '_> {
                 tick,
                 allow_edges,
             } => {
+                if *comparison == crate::CmpOp::Ne {
+                    return Err(QueryError::Plan(
+                        "inequality cannot anchor a property seek".into(),
+                    ));
+                }
                 let value = self.row_expr(value, &bound, 0)?;
                 let var = self.slots.slot(var);
                 if !bound.insert(var) {
@@ -185,6 +191,7 @@ impl Compiler<'_, '_> {
                     ));
                 }
                 RowAction::NodeByProperty {
+                    comparison: *comparison,
                     var,
                     key: key.clone(),
                     value,
@@ -193,7 +200,7 @@ impl Compiler<'_, '_> {
                     allow_edges: *allow_edges,
                 }
             }
-            RowAction::NodeByHandle { var, handle } => {
+            RowAction::NodeByHandle { var, handle, tick } => {
                 let handle = match self.slots.get(handle) {
                     Some(s) if bound.contains(&s) => s,
                     _ => {
@@ -205,9 +212,18 @@ impl Compiler<'_, '_> {
                 };
                 let var = self.slots.slot(var);
                 bound.insert(var);
-                RowAction::NodeByHandle { var, handle }
+                RowAction::NodeByHandle {
+                    var,
+                    handle,
+                    tick: self.row_tick(tick)?,
+                }
             }
-            RowAction::NodeById { var, id, edges } => {
+            RowAction::NodeById {
+                var,
+                id,
+                edges,
+                tick,
+            } => {
                 let id = match self.slots.get(id) {
                     Some(s) if bound.contains(&s) => s,
                     _ => {
@@ -223,6 +239,7 @@ impl Compiler<'_, '_> {
                     var,
                     id,
                     edges: *edges,
+                    tick: self.row_tick(tick)?,
                 }
             }
             RowAction::Nodes { var, labels, tick } => {

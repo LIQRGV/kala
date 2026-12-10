@@ -559,6 +559,22 @@ impl Stager {
         .map(|effect| effect.changed)
     }
 
+    /// Append the lifetime boundary, including its lazy built-in declaration.
+    pub fn retire_node(
+        &mut self,
+        tx: &mut Txn<'_>,
+        entity: EntityId,
+        tick: Tick,
+    ) -> Result<(), WriteError> {
+        self.other(tx, "retire", |tx, _| {
+            let written = tx.retire_node(entity, tick).map_err(Failure::Store)?;
+            Ok(Effect {
+                changed: written.changed,
+                ..Effect::schema(tick)
+            })
+        })
+    }
+
     /// Retract a state value and record its prior existence when its start is unknown.
     pub fn retract_unknown_start(
         &mut self,

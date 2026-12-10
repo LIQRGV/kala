@@ -17,11 +17,15 @@ use super::*;
 #[derive(Clone, Copy, Debug)]
 pub struct View<'w> {
     pub(super) world: &'w World,
+    /// `None` until this world records its first retirement, so lifetime
+    /// tests cost nothing in a world that has never deleted a node.
+    pub(super) retirement: Option<delete::Retirement<'w>>,
     /// The newest tx visible; never past the world's latest tx.
     pub(super) canon: TxId,
     /// Read the latest-revision indexes (`canon` is the latest tx) instead
     /// of the main ones with the canon skip.
     pub(super) latest: bool,
+    pub(super) prepared: Option<&'w neighbor_snapshots::Prepared>,
     /// Where reads count the index keys they examine ([`View::metered`]).
     pub(super) work: Work<'w>,
 }
@@ -42,25 +46,35 @@ impl<'w> View<'w> {
     {
         MeteredView {
             view: View {
-                world: self.world,
-                canon: self.canon,
-                latest: self.latest,
                 work: Work(Some(meter)),
+                ..*self
             },
         }
     }
 
-    /// Every entity of node type `node_type` defined in this canon (its
-    /// `DEFINE` in a transaction `<=` the view's canon), ascending by
-    /// sequence number (so by [`EntityId`]): `NodeScan` by type. Never an
-    /// entity of another type, never an edge; an entity with no facts is
-    /// listed. Node type names are exact (case-sensitive).
-    ///
-    /// Answered from the ID tables, not the facts: finding the canon's
-    /// entities is one binary search, then the iterator yields each ID
-    /// lazily. Fails with [`Error::UnknownNodeType`] for a type the schema
-    /// doesn't declare; a declared type with no entities is empty.
+    /// Visible members of a type at this canon's latest tick.
     pub fn entities_of_type(
+        &self,
+        node_type: &str,
+    ) -> Result<impl Iterator<Item = EntityId> + use<'w>, Error> {
+        self.entities_of_type_at(node_type, self.latest_tick())
+    }
+
+    /// Visible members of a node type at both the selected tick and pinned canon.
+    pub fn entities_of_type_at(
+        &self,
+        node_type: &str,
+        tick: Tick,
+    ) -> Result<impl Iterator<Item = EntityId> + use<'w>, Error> {
+        let view = *self;
+        Ok(self
+            .defined_entities_of_type(node_type)?
+            .filter(move |&id| !view.retired(id, tick)))
+    }
+
+    /// Permanent identities defined by this canon, including retired nodes.
+    /// The iterator's exact size hint supplies the planner's type population.
+    pub fn defined_entities_of_type(
         &self,
         node_type: &str,
     ) -> Result<impl Iterator<Item = EntityId> + use<'w>, Error> {
@@ -95,6 +109,31 @@ impl View<'_> {
     /// world never defined. Constant time (one lookup in the ID tables).
     pub fn is_defined(&self, id: EntityId) -> bool {
         self.id_visible(id)
+    }
+
+    /// Whether this identity is defined in this canon and visible at this story tick.
+    pub fn is_visible_at(&self, id: EntityId, t: Tick) -> bool {
+        self.id_visible(id) && !self.retired(id, t)
+    }
+
+    pub(super) fn retired(&self, id: EntityId, t: Tick) -> bool {
+        let Some(retirement) = self.retirement else {
+            return false;
+        };
+        if !id.is_edge() {
+            return retirement.nodes.contains(&id)
+                && self.holds_e(&mut delete::retirement_prefix(id, retirement.attr), t);
+        }
+        self.world
+            .catalog
+            .find_node_endpoint(id, None, self.work, |node| {
+                // Only a node with a retirement entry in some canon can be
+                // retired in this one: the rest skip the index seek.
+                (retirement.nodes.contains(&node)
+                    && self.holds_e(&mut delete::retirement_prefix(node, retirement.attr), t))
+                .then_some(())
+            })
+            .is_some()
     }
 
     /// [`View::is_defined`].
@@ -211,6 +250,9 @@ impl View<'_> {
         let world = self.world;
         let (attr_id, def) = self.resolve(entity, attr)?;
         check_type(attr, def, v)?;
+        if self.retired(entity, t) || matches!(v, Value::Ref(target) if self.retired(*target,t)) {
+            return Ok(false);
+        }
         // A bidirectional pair is stored once, normalised: look it up there.
         let mut prefix = match v {
             Value::Ref(target) if world.catalog.is_bidirectional(attr_id) => {
@@ -258,7 +300,8 @@ impl View<'_> {
     /// either side (each pair is stored once, under its smaller ID), each
     /// once, so both ends of a pair agree.
     ///
-    /// Current ref reads scan active pairs. Other reads seek each distinct
+    /// Current ref reads scan active pairs. Historical ref reads can use
+    /// [prepared snapshots](World::prepare_neighbor_snapshots). Other reads seek each distinct
     /// historical value (plus skipped newer-tx entries at an older canon). Fails with [`Error::UnknownAttribute`] or
     /// [`Error::UnknownEntity`].
     pub fn as_of(&self, entity: EntityId, attr: &str, t: Tick) -> Result<Vec<Value>, Error> {
@@ -380,11 +423,17 @@ impl View<'_> {
         t: Tick,
     ) -> Result<Vec<Change>, Error> {
         let (attr_id, _) = self.resolve(entity, attr)?;
+        if self.retired(entity, t) {
+            return Ok(Vec::new());
+        }
         // (value encoding, change), sorted by the encoding at the end.
         let mut out: Vec<(Vec<u8>, Change)> = Vec::new();
         self.stored_details(entity, attr_id, t, &mut out);
         if self.world.catalog.is_bidirectional(attr_id) {
             self.mirrored_details(entity, attr_id, t, &mut out);
+        }
+        if self.retirement.is_some() {
+            out.retain(|(_, c)| !matches!(c.value, Value::Ref(id) if self.retired(id, t)));
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out.dedup_by(|a, b| a.0 == b.0);
@@ -508,6 +557,93 @@ impl View<'_> {
         );
         value_prefix.truncate(len);
         found
+    }
+
+    /// Sorted, distinct holders of indexed scalar values in the given range.
+    /// Bounds compare stored values; `t` and this view's canon select visibility.
+    pub fn lookup_range(
+        &self,
+        attr: &str,
+        lower: Bound<&Value>,
+        upper: Bound<&Value>,
+        t: Tick,
+    ) -> Result<Vec<EntityId>, Error> {
+        let mut ids = std::collections::BTreeSet::new();
+        self.visit_range_holders(attr, lower, upper, t, |id| -> Result<(), Error> {
+            ids.insert(id);
+            Ok(())
+        })?;
+        Ok(ids.into_iter().collect())
+    }
+
+    pub(super) fn visit_range_holders<E: From<Error>>(
+        &self,
+        attr: &str,
+        lower: Bound<&Value>,
+        upper: Bound<&Value>,
+        t: Tick,
+        mut visit: impl FnMut(EntityId) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let id = *self
+            .world
+            .catalog
+            .attr_by_name
+            .get(attr)
+            .ok_or_else(|| Error::UnknownAttribute(attr.into()))?;
+        let def = self.require_definition(id)?;
+        if !def.indexed || def.value_type == ValueType::Ref {
+            return Err(Error::NotIndexed(attr.into()).into());
+        }
+        let prefix = key::v_value_prefix(id, &[]);
+        // Full V keys end in entity, inverted tick and inverted tx (24 bytes).
+        // Appending the maximum suffix places a bound after every holder of that value.
+        let boundary = |v: &Value, after: bool| -> Result<Vec<u8>, Error> {
+            check_type(attr, def, v)?;
+            let mut k = key::v_value_prefix(id, &v.encode()?);
+            if after {
+                k.extend_from_slice(&[0xff; 24]);
+            }
+            Ok(k)
+        };
+        let mut from = match lower {
+            Bound::Included(v) => Bound::Included(boundary(v, false)?),
+            Bound::Excluded(v) => Bound::Excluded(boundary(v, true)?),
+            Bound::Unbounded => Bound::Included(prefix.clone()),
+        };
+        let end = match upper {
+            Bound::Included(v) => Some(boundary(v, true)?),
+            Bound::Excluded(v) => Some(boundary(v, false)?),
+            Bound::Unbounded => None,
+        };
+        let ix = &self.world.indexes;
+        loop {
+            let start = from.as_ref().map(Vec::as_slice);
+            let next = if self.latest {
+                ix.v_latest.scan(start).next().map(|(k, _)| (k, 8))
+            } else {
+                ix.v_index.scan(start).next().map(|(k, _)| (k, 16))
+            };
+            let Some((k, suffix)) = next else { break };
+            if !self.work.add(1)
+                || !k.starts_with(&prefix)
+                || end.as_ref().is_some_and(|end| k > end.as_slice())
+            {
+                break;
+            }
+            let mut history = k[..k.len() - suffix].to_vec();
+            from = Bound::Excluded(key::past_value(&history));
+            let visible = if self.latest {
+                holds_latest(&ix.v_latest, &mut history, t, self.work)
+            } else {
+                holds(&[&ix.v_index], &mut history, t, self.canon, self.work)
+            };
+            let entity = key::v_prefix_entity(&history).expect("V history has entity");
+            if visible && !self.retired(entity, t) {
+                visit(entity)?;
+            }
+        }
+        self.work.finish(Ok(()))?;
+        Ok(())
     }
 
     /// Every entity for which `attr = v` holds at tick `t` in this canon,
@@ -652,8 +788,10 @@ impl View<'_> {
         mut f: impl FnMut(EntityId),
     ) {
         let f = |p: &[u8]| {
-            f(key::v_prefix_entity(p)
-                .expect("invariant: a value index history prefix ends in its entity"))
+            let entity = key::v_prefix_entity(p).expect("value history has entity");
+            if !self.retired(entity, t) {
+                f(entity);
+            }
         };
         let work = self.work;
         if self.latest {
@@ -685,9 +823,17 @@ impl View<'_> {
         t: Tick,
         mut f: impl FnMut(EntityId),
     ) {
+        if self.retired(entity, t) {
+            return;
+        }
+        let mut f = |partner| {
+            if !self.retired(partner, t) {
+                f(partner);
+            }
+        };
         if out {
             let world = self.world;
-            self.for_each_e_value_holding(entity, attr, t, |value| {
+            self.for_each_live_e_value_holding(entity, attr, t, false, |value| {
                 // An unresolvable key, or one holding a plain value on this
                 // ref attribute (only by tampering), is skipped.
                 if let Some(Value::Ref(target)) = world.decode_e_part(attr, value) {
@@ -703,6 +849,9 @@ impl View<'_> {
                         f(source);
                     }
                 }
+                return;
+            }
+            if self.prepared_partners(entity, attr, Direction::In, t, &mut f) {
                 return;
             }
             // Both R layouts are fixed-width up to and including the source.
@@ -731,15 +880,45 @@ impl View<'_> {
         entity: EntityId,
         attr: AttrId,
         t: Tick,
+        f: impl FnMut(&[u8]),
+    ) {
+        if !self.retired(entity, t) {
+            self.for_each_live_e_value_holding(entity, attr, t, true, f);
+        }
+    }
+
+    /// [`View::for_each_e_value_holding`] for an `entity` the caller has
+    /// already found visible at `t`. A caller that decodes each ref value
+    /// itself clears `live_targets` and tests the targets it decodes.
+    fn for_each_live_e_value_holding(
+        &self,
+        entity: EntityId,
+        attr: AttrId,
+        t: Tick,
+        live_targets: bool,
         mut f: impl FnMut(&[u8]),
     ) {
-        if self.world.catalog.attributes[attr.0 as usize].value_type == ValueType::Ref
-            && self.use_active_refs(t)
-        {
+        let refs = self.world.catalog.attributes[attr.0 as usize].value_type == ValueType::Ref;
+        let mut f = |bytes: &[u8]| {
+            if refs
+                && live_targets
+                && self.retirement.is_some()
+                && matches!(Value::decode(bytes), Ok(Value::Ref(id)) if self.retired(id,t))
+            {
+                return;
+            }
+            f(bytes);
+        };
+        if refs && self.use_active_refs(t) {
             let prefix = key::e_attr_prefix(entity, attr);
             for (key, ()) in under(&self.world.indexes.active_refs, &prefix, self.work) {
                 f(&key[prefix.len()..]);
             }
+            return;
+        }
+        if self.prepared_partners(entity, attr, Direction::Out, t, |partner| {
+            f(&Value::Ref(partner).encode().expect("a ref always encodes"));
+        }) {
             return;
         }
         self.for_each_e_history(entity, attr, |p| {
@@ -781,7 +960,10 @@ impl View<'_> {
     /// The current entry of every `E` key under `attr_prefix` (`E|e|a|`) in
     /// this canon, `DELETED` ones left out, as `(tick, value encoding, op,
     /// precision)` in key order.
-    fn e_current<'v>(&'v self, attr_prefix: &'v [u8]) -> Vec<(Tick, &'v [u8], Op, Precision)> {
+    pub(super) fn e_current<'v>(
+        &'v self,
+        attr_prefix: &'v [u8],
+    ) -> Vec<(Tick, &'v [u8], Op, Precision)> {
         let world = self.world;
         if self.latest {
             under(&world.indexes.e_latest, attr_prefix, self.work)
@@ -843,7 +1025,11 @@ impl View<'_> {
     /// The current entry of every `R` key under `R|target|attr|` in this
     /// canon, `DELETED` ones left out, as `(source, tick, op, precision)` in
     /// key order.
-    fn r_current(&self, target: EntityId, attr: AttrId) -> Vec<(EntityId, Tick, Op, Precision)> {
+    pub(super) fn r_current(
+        &self,
+        target: EntityId,
+        attr: AttrId,
+    ) -> Vec<(EntityId, Tick, Op, Precision)> {
         let world = self.world;
         let attr_prefix = key::r_attr_prefix(target, attr);
         if self.latest {
@@ -884,7 +1070,8 @@ impl View<'_> {
     /// either side (each pair is stored once, normalised to `(min, max)`).
     ///
     /// At the latest canon, reads at or beyond the latest story tick scan
-    /// only active pairs. Earlier reads seek each distinct historical partner.
+    /// only active pairs. Earlier reads use matching
+    /// [prepared snapshots](World::prepare_neighbor_snapshots) or seek each distinct historical partner.
     /// Fails with [`Error::UnknownAttribute`] (neither an attribute nor an
     /// inverse name), [`Error::UnknownEntity`] (undefined entity or edge) or
     /// [`Error::NotARef`] (not a `ref` attribute).
@@ -919,7 +1106,7 @@ impl View<'_> {
         Ok(out)
     }
 
-    fn neighbor_direction(
+    pub(super) fn neighbor_direction(
         &self,
         entity: EntityId,
         attr: &str,
@@ -956,8 +1143,11 @@ impl View<'_> {
         t: Tick,
         node_type: &str,
     ) -> Result<Vec<EntityId>, Error> {
-        let candidates = self.entities_of_type(node_type)?;
+        let candidates = self.defined_entities_of_type(node_type)?;
         let (attr, dir) = self.neighbor_direction(entity, attr, dir)?;
+        if self.retired(entity, t) {
+            return Ok(Vec::new());
+        }
         let mut neighbors = HashSet::new();
         self.for_each_partner_holding(
             entity,
@@ -975,7 +1165,8 @@ impl View<'_> {
             if !self.work.id() {
                 break;
             }
-            if candidate != entity && !neighbors.contains(&candidate) {
+            if candidate != entity && !neighbors.contains(&candidate) && !self.retired(candidate, t)
+            {
                 result.push(candidate);
             }
         }
@@ -1061,7 +1252,7 @@ impl View<'_> {
     /// [`View::history`] changes whose value is `value`. For a
     /// bidirectional attribute the pair is read from either side.
     ///
-    /// Cost: one [`View::history`] read. Fails with
+    /// Intervals end when either endpoint retires. Fails with
     /// [`Error::UnknownAttribute`] or [`Error::UnknownEntity`], as
     /// [`View::history`] does.
     pub fn holds_during(
@@ -1076,7 +1267,41 @@ impl View<'_> {
             .into_iter()
             .filter(|c| &c.value == value)
             .map(|c| (c.tick, c.op, c.precision));
-        Ok(IntervalSet::from_facts(points))
+        let mut until = None;
+        if let Some(retirement) = self.retirement {
+            let marker = retirement.attr;
+            let indexes = &self.world.indexes;
+            let target = match value {
+                Value::Ref(id) => Some(*id),
+                _ => None,
+            };
+            for subject in std::iter::once(entity).chain(target) {
+                self.world
+                    .catalog
+                    .find_node_endpoint(subject, None, self.work, |node| {
+                        if !retirement.nodes.contains(&node) {
+                            return None;
+                        }
+                        let mut prefix = delete::retirement_prefix(node, marker);
+                        if let Some((k, _)) = self.entry_at(
+                            &indexes.e_index,
+                            &indexes.e_latest,
+                            &mut prefix,
+                            Tick(i64::MAX),
+                        ) {
+                            let end = tick_after(k, prefix.len());
+                            until = Some(until.map_or(end, |t: Tick| t.min(end)));
+                        }
+                        None::<()>
+                    });
+            }
+        }
+        let end = until.map(|t| (t, Op::Retract, Precision::Exact));
+        Ok(IntervalSet::from_facts(
+            points
+                .filter(|(t, _, _)| until.is_none_or(|end| *t < end))
+                .chain(end),
+        ))
     }
 
     /// [`View::history`] of a resolved attribute.

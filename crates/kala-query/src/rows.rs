@@ -164,6 +164,7 @@ pub enum RowAction<V = Var, C = Value> {
     /// Seek a previously unbound pattern variable by Cypher property equality.
     /// A fixed relationship endpoint can itself be an edge when unlabelled.
     NodeByProperty {
+        comparison: CmpOp,
         var: V,
         key: String,
         value: Expr<V, C>,
@@ -174,13 +175,18 @@ pub enum RowAction<V = Var, C = Value> {
     /// Seek the node whose handle is the bound value `handle`. NULL, a
     /// non-string or a string that is nobody's handle matches nothing; a
     /// `var` that is already bound must be that node.
-    NodeByHandle { var: V, handle: V },
+    NodeByHandle { var: V, handle: V, tick: TickSource },
     /// Seek the entity whose ID text is the bound value `id`. NULL, a
     /// non-string, syntax that is not an ID or an undefined ID matches
     /// nothing. An edge ID matches only when `edges` is set, for a variable
     /// whose path may bind an edge. A `var` that is already bound must be
     /// that entity.
-    NodeById { var: V, id: V, edges: bool },
+    NodeById {
+        var: V,
+        id: V,
+        edges: bool,
+        tick: TickSource,
+    },
     /// Scan nodes into an unbound `var`, or constrain a bound one: NULL
     /// matches nothing, a value that is not an entity is a type error. Every
     /// label is required. Unknown labels match nothing.

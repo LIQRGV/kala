@@ -155,6 +155,12 @@ pub enum Error {
         handle: Option<String>,
         tick: Tick,
     },
+    /// A retirement and a fact about its node overlap in story time.
+    RetirementConflict {
+        entity: EntityId,
+        retirement: Tick,
+        fact: Tick,
+    },
     /// Enumerating a node's state would exceed the statement's write allowance.
     DeleteLimit,
     /// A retract of an event attribute. Events are never retracted in
@@ -602,6 +608,15 @@ impl fmt::Display for Error {
                     tick.0
                 )
             }
+            Error::RetirementConflict {
+                entity,
+                retirement,
+                fact,
+            } => write!(
+                f,
+                "node {entity:?} retirement at tick {} conflicts with a fact at tick {}",
+                retirement.0, fact.0
+            ),
             Error::DeleteLimit => f.write_str("DELETE exceeds the 10000-primitive write limit"),
             Error::RetractEvent(a) => write!(
                 f,

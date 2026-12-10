@@ -205,6 +205,45 @@ impl Catalog {
             .copied()
     }
 
+    /// Run a lifetime check on an identity's node endpoints. Kala permits
+    /// edges as endpoints, so use a visited set for shared or nested edges.
+    pub(super) fn find_node_endpoint<T>(
+        &self,
+        id: EntityId,
+        staged: Option<&StagedIds>,
+        work: Work<'_>,
+        mut visit: impl FnMut(EntityId) -> Option<T>,
+    ) -> Option<T> {
+        if !id.is_edge() {
+            return visit(id);
+        }
+        let mut pending = vec![id];
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !work.add(1) {
+                break;
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(edge) = id.as_edge() {
+                let ix = usize::try_from(edge.seq().checked_sub(1)?).ok()?;
+                let endpoints = self.edges.get(ix).copied().or_else(|| {
+                    staged?
+                        .edges
+                        .get(ix.checked_sub(self.edges.len())?)
+                        .map(EdgeDef::triple)
+                });
+                if let Some((s, _, t)) = endpoints {
+                    pending.extend([s, t]);
+                }
+            } else if let Some(result) = visit(id) {
+                return Some(result);
+            }
+        }
+        None
+    }
+
     /// The edge a stored assert of `(source, attr, target)` has to intern:
     /// `None` if the triple already has an edge (committed or staged),
     /// else a definition with the next edge sequence.

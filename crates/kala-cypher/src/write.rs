@@ -1515,6 +1515,8 @@ impl Writer<'_, '_> {
             for (s, k, v) in facts {
                 self.fact(s, &k, v, Op::Retract)?;
             }
+            self.step()?;
+            self.stager.retire_node(self.tx, id, self.tick)?;
         }
         Ok(())
     }
