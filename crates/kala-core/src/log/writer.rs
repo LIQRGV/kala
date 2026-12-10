@@ -82,7 +82,11 @@ fn lock(
     timeout: Duration,
 ) -> Result<FileLock, Error> {
     let started = Instant::now();
-    let turn = handoff.take(kind, timeout)?;
+    let turn = {
+        let _timed = super::time_phase(super::Phase::TurnWait);
+        handoff.take(kind, timeout)?
+    };
+    let _timed = super::time_phase(super::Phase::LockPoll);
     let mut pause = Duration::from_millis(1);
     loop {
         match file.try_lock() {
@@ -208,6 +212,7 @@ fn try_read_lock(file: &File) -> Result<Option<ReadLock<'_>>, Error> {
 /// if a writer held its exclusive lock all that time. Polls as [`lock`]
 /// does.
 fn read_lock_within(file: &File, wait: Duration) -> Result<Option<ReadLock<'_>>, Error> {
+    let _timed = super::time_phase(super::Phase::SharedLockWait);
     let started = Instant::now();
     let mut pause = Duration::from_millis(1);
     loop {
@@ -1039,13 +1044,14 @@ impl LogWriter {
         if !self.continues_file(txn, self.file.metadata()?.len()) {
             return Err(self.refuse(Error::LogDiverged));
         }
-        let res = self
-            .faults
-            .before_write()
-            .and_then(|()| (&*self.file).write_all(buf));
+        let res = self.faults.before_write().and_then(|()| {
+            let _timed = super::time_phase(super::Phase::Append);
+            (&*self.file).write_all(buf)
+        });
         let res = res.and_then(|()| {
             #[cfg(feature = "test-hooks")]
             super::fault::fire(super::fault::LogHook::BeforeSync);
+            let _timed = super::time_phase(super::Phase::Sync);
             let synced = self
                 .faults
                 .before_sync()

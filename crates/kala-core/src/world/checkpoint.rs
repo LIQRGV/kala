@@ -491,10 +491,14 @@ fn publish_staged(
     };
     temp.seek(SeekFrom::Start(0))?;
     h.serialize(&mut temp)?;
-    temp.as_file().sync_all()?;
+    {
+        let _timed = log::time_phase(log::Phase::TempSync);
+        temp.as_file().sync_all()?;
+    }
     #[cfg(feature = "test-hooks")]
     log::fire_hook(log::LogHook::CheckpointSynced);
     log::with_checkpoint_lock(path, busy, || -> Result<u64, Error> {
+        let publishing = log::time_phase(log::Phase::Publish);
         if !log.names_path(path)? || !log::chain_tip_holds(path, &tip)? {
             return Err(Error::LogDiverged);
         }
@@ -509,8 +513,12 @@ fn publish_staged(
         temp.persist(slot).map_err(|e| e.error)?;
         #[cfg(feature = "test-hooks")]
         log::fire_hook(log::LogHook::CheckpointPublished);
+        drop(publishing);
         #[cfg(unix)]
-        File::open(sidecar_dir(path))?.sync_all()?;
+        {
+            let _timed = log::time_phase(log::Phase::DirSync);
+            File::open(sidecar_dir(path))?.sync_all()?;
+        }
         Ok(tip.end)
     })?
     .ok_or(Error::LogDiverged)?
@@ -723,14 +731,17 @@ impl World {
         // sidecar can run concurrently with new commits beyond that tip.
         drop(_lock);
         let mut anchor = self.delta_base(&tip).zip(percent);
-        let (full_digest, suffix_digest) = log::checkpoint_digests(
-            log.file(),
-            tip,
-            self.journal
-                .indexed_entries()
-                .map(|(id, e)| (id, e.tx, &e.body)),
-            anchor.map(|(a, _)| a.end),
-        )?;
+        let (full_digest, suffix_digest) = {
+            let _timed = log::time_phase(log::Phase::Digest);
+            log::checkpoint_digests(
+                log.file(),
+                tip,
+                self.journal
+                    .indexed_entries()
+                    .map(|(id, e)| (id, e.tx, &e.body)),
+                anchor.map(|(a, _)| a.end),
+            )?
+        };
         let mut h = Header {
             format: Format::current(),
             identity: identity(log.file())?,
@@ -743,6 +754,7 @@ impl World {
             payload_digest: [0; 32],
         };
         let mut temp = tempfile::NamedTempFile::new_in(sidecar_dir(path))?;
+        let encoding = log::time_phase(log::Phase::Encode);
         if let Some(((a, percent), suffix)) = anchor.zip(suffix_digest) {
             h.format.magic = delta::MAGIC;
             h.journal_digest = suffix;
@@ -766,6 +778,7 @@ impl World {
         if anchor.is_none() {
             h.payload_digest = encode(&mut temp, &h, |w| self.write_snapshot(w))?;
         }
+        drop(encoding);
         publish_staged(
             temp,
             &h,

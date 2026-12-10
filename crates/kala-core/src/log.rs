@@ -271,8 +271,11 @@ mod survey; // doctor's collecting scan
 mod writer; // the append side: create, open + cut, append
 
 pub(crate) use encode::{EncodedTxn, NewEntry, encode_txn, revised_payload_len};
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) use fault::Phase;
+pub(crate) use fault::time as time_phase;
 #[cfg(feature = "test-hooks")]
-pub use fault::{LogFault, LogHook, on_log_hook, set_read_settle_wait};
+pub use fault::{LogFault, LogHook, Phase, on_log_hook, set_read_settle_wait, take_phase_nanos};
 #[cfg(feature = "test-hooks")]
 pub(crate) use fault::{fire as fire_hook, read_settle_wait};
 pub(crate) use file::read_log_file;

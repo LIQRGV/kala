@@ -92,10 +92,15 @@ impl PreparedGroup {
             start: base.end,
             armed: true,
         };
-        let result = (&*file).write_all(&pending.bytes).and_then(|()| {
+        let written = {
+            let _timed = super::super::time_phase(super::super::Phase::Append);
+            (&*file).write_all(&pending.bytes)
+        };
+        let result = written.and_then(|()| {
             #[cfg(feature = "test-hooks")]
             super::super::fault::fire(super::super::fault::LogHook::BeforeSync);
             pending.faults.before_sync()?;
+            let _timed = super::super::time_phase(super::super::Phase::Sync);
             file.sync_data()
         });
         if result.is_err() {

@@ -1,12 +1,14 @@
 //! Matched paced writers with repeated delta publication throughout the writer arm.
 use super::{Result, World, checkpoint_load};
-use kala_core::log::{LogHook, on_log_hook};
+use kala_core::log::{LogHook, Phase, on_log_hook, take_phase_nanos};
+use kala_core::{Tick, Value};
 use std::cell::Cell;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Barrier;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,6 +51,9 @@ pub(super) fn sample(mode: &str, path: &Path) -> Result<()> {
         assert_eq!((status, retry), ("world_locked_before_sync", "ok"));
         return Ok(());
     }
+    if let Some(mode) = mode.strip_suffix("-phases") {
+        return phases(mode, path);
+    }
     if !matches!(mode, "worker" | "alone") {
         return Err("expected worker or alone".into());
     }
@@ -88,5 +93,102 @@ pub(super) fn sample(mode: &str, path: &Path) -> Result<()> {
         percentile(95),
         percentile(100)
     );
+    Ok(())
+}
+
+/// One worker activity, in microseconds since the arm started, with the
+/// time the worker thread spent in each [`Phase`] during it.
+struct Window {
+    kind: &'static str,
+    start: u128,
+    end: u128,
+    phases: [u64; 10],
+}
+
+/// The same paced writer and worker as [`sample`], reporting where each
+/// commit's time went and which worker activity it overlapped. One `commit`
+/// row per commit and one `worker` row per reader open or publication, with
+/// the phase columns of the header in microseconds.
+fn phases(mode: &str, path: &Path) -> Result<()> {
+    if !matches!(mode, "worker" | "alone") {
+        return Err("expected worker-phases or alone-phases".into());
+    }
+    let mut w = World::open(path)?;
+    let guide = w.entity_by_handle("guide").ok_or("missing guide")?;
+    let mut tick = w.latest_tick().0;
+    let done = AtomicBool::new(false);
+    let start = Barrier::new(2);
+    let windows = Mutex::new(Vec::new());
+    let epoch = Instant::now();
+    let micros = |nanos: u64| nanos / 1_000;
+    let commits = thread::scope(|scope| -> Result<_> {
+        let job = scope.spawn(|| -> std::result::Result<(), String> {
+            start.wait();
+            let record = |kind, began: Instant| {
+                windows.lock().unwrap().push(Window {
+                    kind,
+                    start: began.duration_since(epoch).as_micros(),
+                    end: epoch.elapsed().as_micros(),
+                    phases: take_phase_nanos(),
+                });
+            };
+            while mode == "worker" && !done.load(Ordering::Acquire) {
+                let began = Instant::now();
+                let reader = World::open_read_only(path).map_err(|e| e.to_string())?;
+                record("open", began);
+                let began = Instant::now();
+                let status = publish(&reader).map_err(|e| e.to_string())?;
+                record(status, began);
+                if status != "ok" {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        start.wait();
+        take_phase_nanos();
+        let mut commits = Vec::new();
+        while commits.len() < 400 {
+            tick += 1;
+            let began = Instant::now();
+            let result = w.assert(guide, "score", Value::I64(tick), Some(Tick(tick)))?;
+            let elapsed = began.elapsed();
+            assert_eq!(result.changed, 1);
+            commits.push((
+                began.duration_since(epoch).as_micros(),
+                elapsed.as_micros(),
+                take_phase_nanos(),
+            ));
+            if let Some(rest) = Duration::from_millis(5).checked_sub(elapsed) {
+                thread::sleep(rest);
+            }
+        }
+        done.store(true, Ordering::Release);
+        job.join().map_err(|_| "worker panicked")??;
+        Ok(commits)
+    })?;
+    let names = Phase::ALL.map(|p| format!("{p:?}")).join(",");
+    println!("row,kind,start_us,total_us,{names}");
+    let windows = windows.into_inner().unwrap();
+    for (began, total, spent) in commits {
+        let end = began + total;
+        let mut during: Vec<&str> = windows
+            .iter()
+            .filter(|w| w.start < end && began < w.end)
+            .map(|w| w.kind)
+            .collect();
+        during.dedup();
+        let during = if during.is_empty() {
+            "quiet".to_owned()
+        } else {
+            during.join("+")
+        };
+        let spent = spent.map(|n| micros(n).to_string()).join(",");
+        println!("commit,{during},{began},{total},{spent}");
+    }
+    for w in windows {
+        let spent = w.phases.map(|n| micros(n).to_string()).join(",");
+        println!("worker,{},{},{},{spent}", w.kind, w.start, w.end - w.start);
+    }
     Ok(())
 }
