@@ -1,5 +1,7 @@
 # 7.2. Two designs for checkpoint memory
 
+Both designs were merged together in pull request #38; the combined measurements are in `combined/README.md`. This page records the comparison that preceded that choice.
+
 Both branch from master `b662887`. Median peak PSS in KiB, five paired trials, large world, WSL2, ext4, `taskset -c 2,4,6,8`, measured by each branch's own harness with nothing else building. The limit is 1.25× the writer alone.
 
 | | Writer delta (`perf/checkpoint-writer-delta`, `e09af2b`) | Shared base (`perf/checkpoint-shared-base`, `2837d1d`) |
