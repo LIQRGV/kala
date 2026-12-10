@@ -571,9 +571,11 @@ fn readers_and_catch_up_never_wait_for_the_lock() {
     assert_eq!(reader.catch_up().unwrap(), 0);
     assert!(started.elapsed() < Duration::from_secs(2));
     drop(held);
-    // Once the lock is free the transaction is there.
+    // The existing handle started at tx 1. The new reader could only
+    // establish genesis while the lock was held. Both now reach tx 2.
+    assert_eq!(reader.latest_tx(), TxId(0));
     assert_eq!(other.catch_up().unwrap(), 1);
-    assert_eq!(reader.catch_up().unwrap(), 0);
+    assert_eq!(reader.catch_up().unwrap(), 2);
     assert_eq!(reader.latest_tx(), other.latest_tx());
 }
 

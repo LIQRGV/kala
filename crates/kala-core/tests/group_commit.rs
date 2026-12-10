@@ -127,6 +127,70 @@ fn failed_group_writes_and_syncs_restore_the_journal() {
     }
 }
 
+/// Hold all eight complete frames on disk before the group's single sync.
+#[test]
+fn read_only_open_under_group_sync_returns_a_stable_prefix() {
+    for checkpoint in [false, true] {
+        for fail in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("group.kala");
+            let mut base = fixture(&path);
+            if checkpoint {
+                let mut world = World::open(&path).unwrap();
+                world.checkpoint().unwrap();
+                // The confirmed prefix also includes a commit beyond the checkpoint.
+                world
+                    .create_entity("CHARACTER", Some("before_group"))
+                    .unwrap();
+                base = world.latest_tx();
+            }
+            let edits = (0..OwnedTxn::MAX_GROUP_SIZE)
+                .map(|i| {
+                    let mut w = World::open(&path).unwrap();
+                    if fail && i == 0 {
+                        w.inject_log_fault(LogFault::FailNextSync);
+                    }
+                    let mut tx = w.into_transaction();
+                    tx.with(|t| {
+                        t.create_entity("CHARACTER", Some(&format!("new_{i}")))
+                            .unwrap()
+                    });
+                    tx
+                })
+                .collect();
+            let (written, ready) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                on_log_hook(LogHook::BeforeSync, move || {
+                    written.send(()).unwrap();
+                    resume
+                        .recv_timeout(std::time::Duration::from_secs(30))
+                        .unwrap();
+                });
+                OwnedTxn::commit_group(edits)
+            });
+            ready
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap();
+            let mut reader = World::open_read_only(&path).unwrap();
+            let seen = reader.latest_tx();
+            let exposed = reader.entity_by_handle("new_0").is_some();
+            release.send(()).unwrap();
+            assert_eq!(writer.join().unwrap().is_err(), fail);
+            assert_eq!(seen, base);
+            assert_eq!(
+                reader.entity_by_handle("before_group").is_some(),
+                checkpoint
+            );
+            assert!(!exposed);
+            let accepted = if fail { 0 } else { OwnedTxn::MAX_GROUP_SIZE };
+            assert_eq!(reader.catch_up(), Ok(accepted));
+            assert_eq!(reader.latest_tx().0, base.0 + accepted as u64);
+            assert_eq!(reader.entity_by_handle("new_0").is_some(), !fail);
+        }
+    }
+}
+
 #[test]
 fn panic_after_write_rolls_back_before_unlocking() {
     let dir = tempfile::tempdir().unwrap();
@@ -247,6 +311,37 @@ fn interrupted_group_append_recovers_a_complete_transaction_prefix() {
             expected.0 + 1
         );
     }
+}
+
+#[test]
+fn a_partial_group_and_file_growth_do_not_confirm_an_earlier_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.kala");
+    let base = fixture(&path);
+    let start = std::fs::metadata(&path).unwrap().len();
+    group(&path);
+    let tip = World::open(&path).unwrap().chain_tip().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let copy = dir.path().join("live.kala");
+    std::fs::write(&copy, &bytes[..tip.offset as usize + 1]).unwrap();
+    let mut held = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&copy)
+        .unwrap();
+    held.try_lock().unwrap();
+    let release = held.try_clone().unwrap();
+    on_log_hook(LogHook::OpenReplayed, move || {
+        held.write_all(&bytes[tip.offset as usize + 1..]).unwrap();
+    });
+    let mut reader = World::open_read_only(&copy).unwrap();
+    let seen = reader.latest_tx();
+    assert!(seen <= base);
+    assert_eq!(reader.recovery().cause, Some(kala_core::CutCause::Torn));
+    assert_eq!(reader.recovery().bytes_cut, 1);
+    release.set_len(start).unwrap();
+    drop(release);
+    assert_eq!(reader.catch_up(), Ok((base.0 - seen.0) as usize));
+    assert_eq!(reader.latest_tx(), base);
 }
 
 #[test]

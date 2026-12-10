@@ -249,7 +249,15 @@ fn succeeds_while_a_writer_world_holds_the_file() {
         Error::WorldLocked,
         "precondition"
     );
-    let ro = World::open_read_only(&p).expect("no lock taken");
+    assert_eq!(
+        World::open_snapshot(&p, std::time::Duration::ZERO).unwrap_err(),
+        Error::WorldLocked
+    );
+    let mut ro = World::open_read_only(&p).expect("opens while the lock is held");
+    let lag = OwnedTxn::MAX_GROUP_SIZE;
+    assert_eq!(ro.latest_tx().0 + lag as u64, held.latest_tx().0);
+    drop(lock);
+    assert_eq!(ro.catch_up(), Ok(lag));
     assert_eq!(ro.latest_tx(), held.latest_tx());
     assert_eq!(ro.latest_tick(), held.latest_tick());
 }

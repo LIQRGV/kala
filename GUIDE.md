@@ -358,8 +358,7 @@ The row is `varrow`. Now move her from the session:
 [:set :ilse :located_in :ashford :at 910]
 ```
 
-It reports `2 changed` at tx#14, and the second terminal sees it at once,
-because reads never wait for anyone:
+It reports `2 changed` at tx#14. Read the committed move in the second terminal:
 
 ```sh
 kala asof varrow.kala ilse located_in @910
@@ -367,9 +366,10 @@ kala asof varrow.kala ilse located_in @910
 
 **What each terminal sees.** A write session sees every commit, its own and
 others', from its next command on. A read-only `kala repl varrow.kala` is a
-snapshot of the moment it opened until you type `.reload`. One-shot commands
-(`kala asof`, `kala query`, `kala transact`) read the file as it is when they
-run.
+snapshot until you type `.reload`. One-shot reads such as `kala asof` and
+`kala query` open a fresh snapshot. If a writer holds the lock for more than
+100 ms, a fresh reader can start up to eight transactions behind. Run the
+command again or use `.reload` after the writer finishes to see later commits.
 
 **When both write at once.** Two writers only wait for each other during the
 instant of a commit (up to 5 seconds by default; `--busy-timeout 30s` waits
@@ -540,8 +540,9 @@ kala doctor moved.kala
 
 `moved.kala` must not exist. A successful replay preserves the original log bytes
 in the same format; a failed replay leaves no destination. Dumps are read-only
-and can run while a writer has the world open. A partial tail is omitted with a
-warning. For one scene's state in another tool, export a JSON snapshot instead:
+and can run while a writer has the world open. Dumps and exports wait up to
+five seconds to confirm the journal under its shared lock. A partial tail is
+omitted from a dump with a warning. For one scene's state in another tool, export a JSON snapshot instead:
 
 ```sh
 kala export world.kala --at -208 -o snapshot.json

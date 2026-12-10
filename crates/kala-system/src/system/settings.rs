@@ -129,7 +129,7 @@ pub fn load(dir: &Path) -> Result<Settings, SystemError> {
         Ok(m) if m.is_file() => {}
         _ => return Err(SystemError::InvalidSystem),
     }
-    from_world(&World::open_read_only(&path).map_err(store)?)
+    from_world(&World::open_snapshot(&path, kala_core::log::DEFAULT_BUSY_TIMEOUT).map_err(store)?)
 }
 
 /// Set or reset one setting. The native writer lock covers the read-modify-write.

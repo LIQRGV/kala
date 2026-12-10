@@ -548,12 +548,11 @@ impl World {
     /// then reports), it found no committed transaction, or its last
     /// transaction is no longer in the file (a failed fsync took it back,
     /// or a tail was cut, between the look and the lock). The open waits
-    /// for the shared lock at most a tenth of a second, which a commit in
-    /// progress takes to finish. If a writer holds its lock longer than
-    /// that, the
-    /// world is returned as it was read; in the one case where that writer
-    /// then fails its fsync and takes its transaction back, the next
-    /// [`World::catch_up`] of this world reports [`Error::LogDiverged`].
+    /// up to 100 ms for that lock. On timeout it returns a consistent older
+    /// snapshot, withholding up to [`OwnedTxn::MAX_GROUP_SIZE`] transactions
+    /// from the first read. A verified checkpoint can confirm a newer prefix.
+    /// Genesis remains visible. A later [`World::catch_up`] applies the
+    /// transactions that survived, including any withheld by an idle lock.
     ///
     /// It never modifies the file system: a torn or
     /// damaged tail is left in the file and only left out in memory, and
@@ -620,10 +619,14 @@ impl World {
                 // cut is not final: look again, with nobody writing.
                 _ => look(&file)?,
             },
-            // A writer has held its lock all this time, which no commit
-            // does: the look stands as it is.
             None if timeout.is_some() => return Err(Error::WorldLocked),
-            None => first?,
+            None => {
+                let (tentative, tip, rest, cause) = first?;
+                let tip = tip.ok_or_else(|| Error::Corrupt("missing genesis".into()))?;
+                drop(tentative);
+                let (world, confirmed) = Self::confirmed_reader_prefix(path, &file, bases, tip)?;
+                (world, Some(confirmed), rest, cause)
+            }
         };
         let recovery = RecoveryReport {
             // A buffer's length always fits a u64.
@@ -637,6 +640,34 @@ impl World {
         }));
         world.gate = WriteGate::read_only(recovery);
         Ok(world)
+    }
+
+    /// Format 6 does not mark sync boundaries. Even a partial frame after
+    /// several complete frames can belong to the same unflushed group.
+    fn confirmed_reader_prefix(
+        path: &Path,
+        file: &log::LogFile,
+        bases: &dyn checkpoint::BaseProvider,
+        observed: log::ChainTip,
+    ) -> Result<(World, log::ChainTip), Error> {
+        let through = TxId(
+            observed
+                .tx
+                .0
+                .saturating_sub(OwnedTxn::MAX_GROUP_SIZE as u64),
+        );
+        if let Some((mut world, tip)) = Self::verified_checkpoint(path, file.file(), bases) {
+            if tip.tx >= through {
+                return Ok((world, tip));
+            }
+            let from = (tip, world.journal.next_entry().0);
+            let (entries, confirmed) = file.confirmed_entries(Some(from), through, observed.end)?;
+            world.replay_entries(&entries)?;
+            Ok((world, confirmed))
+        } else {
+            let (entries, confirmed) = file.confirmed_entries(None, through, observed.end)?;
+            Ok((World::replay(&entries)?, confirmed))
+        }
     }
 
     /// A detached, writable in-memory copy of the committed state, for previews.

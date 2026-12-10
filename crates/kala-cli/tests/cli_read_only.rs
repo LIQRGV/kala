@@ -63,6 +63,9 @@ fn ok_stdout(path: &Path, cmd: &str, rest: &[&str], json: bool) -> String {
 #[test]
 fn every_read_command_succeeds_while_the_world_is_open_elsewhere() {
     let fx = varrow();
+    // A checkpoint at the fixture tip makes that entire canon provable
+    // across processes even when the reader cannot get the shared lock.
+    World::open(&fx.path).unwrap().checkpoint().unwrap();
     // answers with no lock held, for comparison
     let free: Vec<(String, String)> = READS
         .iter()

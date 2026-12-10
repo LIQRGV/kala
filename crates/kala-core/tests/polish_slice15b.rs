@@ -490,12 +490,13 @@ fn readers_looping_catch_up_never_keep_a_writer_out() {
                 } else {
                     World::open(&path).unwrap()
                 };
+                let opened_at = r.latest_tx();
                 let mut applied = 0;
                 while !done.load(Ordering::Relaxed) {
                     applied += r.catch_up().unwrap();
                 }
                 applied += r.catch_up().unwrap();
-                (applied, r.latest_tx())
+                (opened_at, applied, r.latest_tx())
             })
         })
         .collect();
@@ -511,10 +512,9 @@ fn readers_looping_catch_up_never_keep_a_writer_out() {
     let took = started.elapsed();
     done.store(true, Ordering::Relaxed);
     for r in readers {
-        let (applied, latest) = r.join().unwrap();
+        let (opened_at, applied, latest) = r.join().unwrap();
         assert_eq!(latest, TxId(201));
-        // Less than 200 if the reader opened after the first commits.
-        assert!(applied <= 200);
+        assert_eq!(opened_at.0 + applied as u64, latest.0);
     }
     assert!(took < Duration::from_secs(60), "200 commits took {took:?}");
     assert_clean(&w);
@@ -695,21 +695,22 @@ fn an_open_during_a_commit_whose_fsync_fails_does_not_include_it() {
     }
 }
 
-/// This documented window is intentional. A reader cannot distinguish an
-/// append in flight from a writer merely holding the lock.
 #[test]
-fn a_read_only_open_that_cannot_settle_keeps_a_commit_that_is_then_taken_back() {
+fn a_read_only_open_that_cannot_settle_hides_a_commit_that_is_then_taken_back() {
     let (_dir, path, writer, greg) = world();
+    writer.checkpoint().unwrap();
     let (release, writer) = pause_failing_commit(writer, greg);
     set_read_settle_wait(Some(Duration::ZERO));
     let opened = World::open_read_only(&path);
     set_read_settle_wait(None);
     let mut opened = opened.unwrap();
-    assert_eq!(opened.latest_tx(), TxId(2));
-
+    let observed = opened.latest_tx();
     release.send(()).unwrap();
     writer.join().unwrap();
-    assert_eq!(opened.catch_up(), Err(Error::LogDiverged));
+    assert_eq!(observed, TxId(1));
+    assert_eq!(opened.catch_up(), Ok(0));
+    assert_eq!(opened.latest_tx(), TxId(1));
+    assert_eq!(opened.as_of(greg, "tag", Tick(1)).unwrap(), vec![]);
     let fresh = World::open_read_only(&path).unwrap();
     assert_eq!(fresh.latest_tx(), TxId(1));
     assert_clean(&fresh);
