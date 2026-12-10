@@ -21,7 +21,17 @@ fn pss() -> std::io::Result<u64> {
 }
 
 pub(super) fn sample(mode: &str, paths: &[String]) -> Result<()> {
-    if paths.is_empty() || !matches!(mode, "alone" | "worker" | "shared-alone" | "shared-worker") {
+    // The writer- arms publish from an image of the live writer and open no
+    // second handle. Their control is the same writer alone.
+    let known = [
+        "alone",
+        "worker",
+        "shared-alone",
+        "shared-worker",
+        "writer-alone",
+        "writer-worker",
+    ];
+    if paths.is_empty() || !known.contains(&mode) {
         return Err("expected a memory scenario and at least one world".into());
     }
     let mut handles = Vec::new();
@@ -54,7 +64,11 @@ pub(super) fn sample(mode: &str, paths: &[String]) -> Result<()> {
             writers.push(s.spawn(move || -> std::result::Result<_, String> {
                 barrier.wait();
                 let pace = Duration::from_millis(5);
-                if mode.ends_with("worker") {
+                if mode == "writer-worker" {
+                    let (writes, sample) =
+                        checkpoint_load::with_writer_delta(w, pace).map_err(|e| e.to_string())?;
+                    Ok((writes.len(), sample.status))
+                } else if mode.ends_with("worker") {
                     let (writes, sample) = checkpoint_load::with_checkpoint(
                         w,
                         Path::new(path),

@@ -29,6 +29,8 @@ pub(crate) struct Database {
     /// tests pin how many a sequence of requests may cost.
     reader_opens: AtomicUsize,
     writer_opens: AtomicUsize,
+    /// How often a checkpoint had to open a handle of its own.
+    pub(crate) checkpoint_opens: AtomicUsize,
     /// Whether this file is known to be a whole world: it was there when
     /// the server started, or one open of it since found no torn or damaged
     /// tail. A world that appears while the server runs may still be being
@@ -52,6 +54,34 @@ impl Database {
             .map(|(_, world)| Arc::clone(world))
     }
 
+    /// Copy the changes since its full checkpoint out of the cached writer,
+    /// between two statements. The mutex is held for the copy alone; the
+    /// caller hashes and writes without it. `None` if there is no cached
+    /// writer or it has not applied the whole file, and `Some(Err(_))` if
+    /// that writer cannot source a delta.
+    pub(crate) fn writer_delta_image(
+        &self,
+        percent: u8,
+    ) -> Option<Result<kala_core::DeltaImage, kala_core::DeltaSkip>> {
+        let writer = self.writer.lock().ok()?;
+        let world = writer.as_ref()?;
+        // Another handle's commits, or bytes that may yet be withdrawn, are
+        // beyond what this writer can describe.
+        let len = std::fs::metadata(&self.path).ok()?.len();
+        if world.chain_tip()?.end != len {
+            return None;
+        }
+        world.checkpoint_delta_image(percent).ok()
+    }
+
+    /// Release a cached writer that can no longer source a delta, so the
+    /// next statement opens one on the newly published base.
+    pub(crate) fn release_writer(&self) {
+        if let Ok(mut writer) = self.writer.lock() {
+            *writer = None;
+        }
+    }
+
     fn new(path: PathBuf, verified: bool) -> Self {
         Self {
             commits: Default::default(),
@@ -62,6 +92,7 @@ impl Database {
             writer: Mutex::new(None),
             reader_opens: AtomicUsize::new(0),
             writer_opens: AtomicUsize::new(0),
+            checkpoint_opens: AtomicUsize::new(0),
             verified: AtomicBool::new(verified),
             incomplete: Mutex::new(None),
         }
