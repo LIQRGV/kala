@@ -333,7 +333,10 @@ fn op_name(op: Op) -> &'static str {
     }
 }
 pub(super) fn open(path: &Path) -> Result<World, CliError> {
-    world_result(path, World::open_read_only(path))
+    world_result(
+        path,
+        World::open_snapshot(path, kala_core::log::DEFAULT_BUSY_TIMEOUT),
+    )
 }
 
 fn world_result(path: &Path, result: Result<World, kala_core::Error>) -> Result<World, CliError> {
@@ -450,14 +453,7 @@ pub(super) fn dump_all(
     let out_dir = OutDir::prepare(output)?;
     let mut summary = String::new();
     for (name, path) in worlds {
-        let world = if strict {
-            world_result(
-                &path,
-                World::open_snapshot(&path, kala_core::log::DEFAULT_BUSY_TIMEOUT),
-            )?
-        } else {
-            open(&path)?
-        };
+        let world = open(&path)?;
         if strict {
             if world.recovery().cause == Some(kala_core::CutCause::Damaged) {
                 return Err(CliError::Store(format!(

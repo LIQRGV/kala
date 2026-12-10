@@ -692,7 +692,13 @@ impl Registry {
             return Err(Self::incomplete(name));
         }
         db.reader_opens.fetch_add(1, Ordering::Relaxed);
-        let world = Arc::new(World::open_read_only(&db.path).map_err(Failure::store)?);
+        // A fresh authentication decision needs settled account grants.
+        let opened = if name == "system" {
+            World::open_snapshot(&db.path, kala_core::log::DEFAULT_BUSY_TIMEOUT)
+        } else {
+            World::open_read_only(&db.path)
+        };
+        let world = Arc::new(opened.map_err(Failure::store)?);
         // Content, not a filename, identifies privileged worlds. A renamed
         // system file must never become readable using an ordinary read grant.
         if crate::system::is_system(&world) != (name == "system") {
@@ -715,7 +721,14 @@ impl Registry {
             "event=bolt_database_loaded db={name} canon={}",
             world.latest_tx().0
         );
-        *lock() = Some((stamp, Arc::clone(&world)));
+        // Unlocking after a slow sync does not change the stamp. Cache only
+        // snapshots that account for all the stamped bytes.
+        if world
+            .chain_tip()
+            .is_some_and(|tip| tip.end.checked_add(world.recovery().bytes_cut) == Some(stamp.len))
+        {
+            *lock() = Some((stamp, Arc::clone(&world)));
+        }
         Ok(world)
     }
 }
@@ -757,6 +770,26 @@ mod tests {
             .unwrap();
             Ok(tx.commit().unwrap().tx.0)
         })
+    }
+
+    #[test]
+    fn a_cold_reader_under_a_held_lock_refreshes_after_release() {
+        let (dir, registry) = registry();
+        let path = dir.path().join("varrow.kala");
+        let latest = World::open(&path).unwrap().latest_tx();
+        let held = std::fs::File::open(&path).unwrap();
+        held.try_lock().unwrap();
+        let (_, lagging) = registry.get(Some("varrow")).unwrap();
+        assert!(lagging.latest_tx() < latest);
+        drop(held);
+        let current = registry
+            .at_least("varrow", latest.0, Duration::ZERO)
+            .unwrap();
+        assert_eq!(current.latest_tx(), latest);
+        assert!(Arc::ptr_eq(
+            &current,
+            &registry.get(Some("varrow")).unwrap().1
+        ));
     }
 
     #[test]

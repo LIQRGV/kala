@@ -223,8 +223,8 @@ fn validate(world: &World) -> Result<(), SystemError> {
     }
     Ok(())
 }
-fn existing(directory: &Path) -> Result<(), SystemError> {
-    let world = World::open_read_only(&directory.join("system.kala")).map_err(store)?;
+fn existing(directory: &Path, timeout: std::time::Duration) -> Result<(), SystemError> {
+    let world = World::open_snapshot(&directory.join("system.kala"), timeout).map_err(store)?;
     validate(&world)?;
     read_accounts(&world)?;
     Ok(())
@@ -243,7 +243,10 @@ fn require_directory(directory: &Path) -> Result<(), SystemError> {
 /// Returns true only for the process that created it. The directory itself
 /// must exist ([`SystemError::NoSuchDirectory`] otherwise).
 pub fn ensure(directory: impl AsRef<Path>) -> Result<bool, SystemError> {
-    let directory = directory.as_ref();
+    ensure_waiting(directory.as_ref(), kala_core::log::DEFAULT_BUSY_TIMEOUT)
+}
+
+fn ensure_waiting(directory: &Path, timeout: std::time::Duration) -> Result<bool, SystemError> {
     require_directory(directory)?;
     let path = directory.join("system.kala");
     match fs::symlink_metadata(&path) {
@@ -251,7 +254,7 @@ pub fn ensure(directory: impl AsRef<Path>) -> Result<bool, SystemError> {
             if !meta.file_type().is_file() {
                 return Err(SystemError::InvalidSystem);
             }
-            existing(directory)?;
+            existing(directory, timeout)?;
             return Ok(false);
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -317,7 +320,7 @@ pub fn ensure(directory: impl AsRef<Path>) -> Result<bool, SystemError> {
                 Ok(true)
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                existing(directory)?;
+                existing(directory, timeout)?;
                 Ok(false)
             }
             Err(_) => Err(SystemError::Store),
@@ -423,7 +426,11 @@ pub fn validate_restore(world: &World) -> Result<(), SystemError> {
 /// List accounts, excluding all current and historical hashes.
 pub fn list(directory: impl AsRef<Path>) -> Result<Vec<AccountSummary>, SystemError> {
     ensure(directory.as_ref())?;
-    let world = World::open_read_only(&directory.as_ref().join("system.kala")).map_err(store)?;
+    let world = World::open_snapshot(
+        &directory.as_ref().join("system.kala"),
+        kala_core::log::DEFAULT_BUSY_TIMEOUT,
+    )
+    .map_err(store)?;
     Ok(read_accounts(&world)?
         .into_iter()
         .map(|a| a.summary)
@@ -713,7 +720,7 @@ fn open_writer(path: &Path, open: &Open) -> Result<World, SystemError> {
 fn writer(directory: &Path, open: &mut Open) -> Result<World, SystemError> {
     // `ensure` validates the committed prefix read-only, so a world that is
     // not a system world is refused before any recovery can cut its tail.
-    ensure(directory)?;
+    ensure_waiting(directory, open.busy_timeout)?;
     let path = directory.join("system.kala");
     let mut world = open_writer(&path, open)?;
     let damaged = world.recovery().cause == Some(kala_core::CutCause::Damaged);

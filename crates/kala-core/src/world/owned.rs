@@ -268,7 +268,9 @@ impl OwnedTxn {
         (self.world, result)
     }
 
-    /// Maximum number of private journal frames prepared in one writer turn.
+    /// Maximum number of transactions sharing one sync in format 6.
+    /// Read-only opens rely on this bound across processes and versions.
+    /// Increasing it requires a protocol older readers can distinguish.
     pub const MAX_GROUP_SIZE: usize = 8;
 
     /// Commit independent handles in request order. Optimistic writes to the

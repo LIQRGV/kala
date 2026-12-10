@@ -635,14 +635,16 @@ and Greg is in two places, with the usual overlap warning). It is an explicit
 choice per transaction; the world's `:concurrency` setting accepts only
 `optimistic`.
 
-**The reader window.** It is closed for catch-ups and for writable opens: they
-never apply a transaction whose writer is still between its write and its
-fsync (above). What remains: a `World::open_read_only` made while a writer
-holds its lock for longer than 100 ms returns the file as read, and if that
-writer's fsync then fails, the snapshot has shown a transaction that was taken
-back; its next `catch_up` reports `Error::LogDiverged`. And a transaction whose
-writer *died* after its write is in the file for everyone, durable or not, as
-after any crash.
+**Read-only opens during a slow sync.** If the writer holds its lock beyond
+100 ms, `World::open_read_only` returns a snapshot up to eight transactions
+behind its first read. Format 6 stores each transaction separately even when
+eight writers share one sync. A complete frame, another frame after it, or a
+growing file can all be observed before that sync succeeds. The reader keeps
+genesis and can use a verified checkpoint to establish a newer durable prefix.
+The timeout path replays the confirmed entries a second time when needed,
+starting at a verified checkpoint or at genesis. After the lock is released,
+`catch_up()` applies the surviving transactions.
+A strict `World::open_snapshot` returns `Error::WorldLocked` on timeout.
 
 **Replacing a world file.** `World::with_writer_lock(f)` runs `f` under the
 writer lock for work on the file as a whole, and only if the path still names

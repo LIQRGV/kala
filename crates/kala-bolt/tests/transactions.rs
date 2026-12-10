@@ -1969,7 +1969,8 @@ fn pessimistic_begin_excludes_other_writers_and_preserves_readers() {
     let mut owner = Client::ready(&server);
     let mut other = Client::ready(&server);
     let path = server.dir.path().join("varrow.kala");
-    let before = world(&server).latest_tx();
+    let mut reader = world(&server);
+    let before = reader.latest_tx();
     owner.send(0x11, vec![meta()]);
     owner.success();
     other.send(0x11, vec![meta()]);
@@ -1980,8 +1981,13 @@ fn pessimistic_begin_excludes_other_writers_and_preserves_readers() {
     ));
     owner.run_empty(WRITE);
     owner.pull(-1);
-    assert_eq!(world(&server).latest_tx(), before);
+    assert_eq!(reader.catch_up(), Ok(0));
+    assert_eq!(reader.latest_tx(), before);
+    let mut cold = world(&server);
+    assert!(cold.latest_tx() <= before);
     commit(&mut owner);
+    cold.catch_up().unwrap();
+    assert_eq!(cold.latest_tx().0, before.0 + 1);
     assert_eq!(world(&server).latest_tx().0, before.0 + 1);
     owner.send(0x11, vec![meta()]);
     owner.success();

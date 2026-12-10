@@ -78,7 +78,11 @@ fn refuse_non_regular(meta: &std::fs::Metadata) -> Result<(), Error> {
 /// reserved fallibly, so a length too big for memory is an error, not an
 /// abort.
 pub(super) fn read_to_len(file: &File) -> Result<Vec<u8>, Error> {
-    let len = file.metadata()?.len();
+    read_at_most(file, file.metadata()?.len())
+}
+
+/// Read at most `len` bytes from the current position with a fallible allocation.
+pub(super) fn read_at_most(file: &File, len: u64) -> Result<Vec<u8>, Error> {
     let too_big = || {
         Error::from(std::io::Error::new(
             std::io::ErrorKind::OutOfMemory,

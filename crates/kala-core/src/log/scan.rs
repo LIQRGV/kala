@@ -102,6 +102,16 @@ pub(super) struct ScanFrom {
 /// [`ChainTip`]). [`Scan::valid_len`] counts from the start of `bytes`;
 /// [`Scan::tip`] is `None` if no transaction in `bytes` is committed.
 pub(super) fn scan_txns(bytes: &[u8], from: ScanFrom) -> Result<Scan, Error> {
+    scan_txns_through(bytes, from, TxId(u64::MAX))
+}
+
+/// As `scan_txns`, stopping at the end of `through` even when later
+/// transactions are present. Bytes beyond that boundary are never decoded.
+pub(super) fn scan_txns_through(
+    bytes: &[u8],
+    from: ScanFrom,
+    through: TxId,
+) -> Result<Scan, Error> {
     let mut rest = bytes;
     let mut entries = Vec::new();
     let mut next_entry = from.next_entry;
@@ -111,6 +121,9 @@ pub(super) fn scan_txns(bytes: &[u8], from: ScanFrom) -> Result<Scan, Error> {
     // In-memory buffer offsets always fit a u64.
     let file_offset = |rest: &[u8]| from.offset + (bytes.len() - rest.len()) as u64;
     let cause = loop {
+        if next_tx > through.0 {
+            break None;
+        }
         let at = file_offset(rest);
         let (begin, after_begin) = match begin_step(rest) {
             BeginStep::End => break None,

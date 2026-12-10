@@ -688,7 +688,7 @@ pub(crate) const CATCH_UP_WAIT: Duration = Duration::from_millis(50);
 /// How long a read-only open waits for the shared lock it settles its
 /// first, lock-free read under (see `World::open_read_only`). A commit
 /// holds the writer lock for a write and an fsync; an open that can't have
-/// the shared lock within this goes with what it read.
+/// the shared lock within this opens a conservative prefix.
 pub(crate) const READ_SETTLE_WAIT: Duration = Duration::from_millis(100);
 
 /// A log file open for reading only, for a world that never writes it.
@@ -724,6 +724,42 @@ impl LogFile {
     /// [`scan_file`] of this file.
     pub(crate) fn scan(&self) -> Result<Scanned, Error> {
         scan_file(&self.0)
+    }
+
+    /// Replay input through a known stable transaction, optionally starting
+    /// after a verified checkpoint. The first look bounds this read even if
+    /// another writer appends or rolls back between looks.
+    pub(crate) fn confirmed_entries(
+        &self,
+        base: Option<(ChainTip, u64)>,
+        through: TxId,
+        observed_end: u64,
+    ) -> Result<(Vec<LogEntry>, ChainTip), Error> {
+        let from = match base {
+            Some((tip, next_entry)) => ScanFrom {
+                offset: tip.end,
+                next_tx: tip.tx.0 + 1,
+                next_entry,
+                link: tip.checksum,
+            },
+            None => ScanFrom {
+                offset: HEADER_LEN as u64,
+                next_tx: 0,
+                next_entry: 1,
+                link: super::header_checksum(),
+            },
+        };
+        let mut file = &self.0;
+        file.seek(SeekFrom::Start(from.offset))?;
+        let end = observed_end.min(file.metadata()?.len());
+        let len = end.checked_sub(from.offset).ok_or(Error::LogDiverged)?;
+        let bytes = super::file::read_at_most(file, len)?;
+        let scan = super::scan::scan_txns_through(&bytes, from, through)?;
+        let tip = scan
+            .tip
+            .filter(|t| t.tx == through)
+            .ok_or(Error::LogDiverged)?;
+        Ok((scan.entries, tip))
     }
 
     /// Takes the file's shared lock, trying for up to `wait`: `None` if a
