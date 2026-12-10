@@ -9,8 +9,16 @@ The name means "time" in Sanskrit, Javanese and Indonesian.
 
 > **Status: early.** The storage engine, terminal writes, the REPL and Datalog work.
 > Bolt 5 supports Cypher and Datalog reads, writes and explicit transactions through Neo4j drivers.
-> Gremlin is not built yet. The
-> on-disk format may still change without migration.
+> Gremlin is not built yet. There is no tagged release.
+>
+> **On-disk format.** The journal is format 6. Every test run opens a journal
+> written by an older commit, runs `kala doctor` and the 20 acceptance questions
+> on it, and checks that the current build writes the same bytes for the same
+> input (`cargo test --locked -p kala-cli --test cli_compat --test cli_backup`).
+> Formats 1 to 5 are refused with instructions to dump and reload. Checkpoint
+> files are disposable caches and may change at any time; a world rebuilds
+> them from its journal. A future journal format will come with a `kala
+> upgrade` path or the same dump-and-reload route.
 
 ## Ideas
 

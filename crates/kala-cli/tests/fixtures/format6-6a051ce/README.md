@@ -22,6 +22,8 @@ KALA_COMPAT_BASELINE=/path/to/baseline/kala \
   cargo test --locked -p kala-cli --test cli_backup pinned_format_six
 ```
 
+`cargo test --locked -p kala-cli --test cli_compat` also runs `kala doctor` and every acceptance question on `varrow.bin`, and requires the current build to load `varrow.yaml` into exactly these bytes. At `b662887` it does. If a deliberate change to the journal encoding breaks that, add a fixture written by the new build beside this one, keep this one readable, and say so in the project README.
+
 On 2026-12-05, the debug CLI restored these two worlds (23,089 journal bytes)
 to a new directory in a median of **72.4 ms** over ten local warm-cache runs
 (range 64.9–106.7 ms). The first run took 147.7 ms. Timing covered the entire
