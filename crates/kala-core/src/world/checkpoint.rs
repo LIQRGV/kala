@@ -9,7 +9,45 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
 const MAGIC: [u8; 8] = *b"KALACK04";
-type Snapshot = (Catalog, Indexes, HashMap<EntryId, Chain>, Vec<EntryInfo>);
+// The final field of both checkpoint payloads is the original Borsh
+// Vec<EntryInfo>. Stream it to/from compact rows without a second journal.
+fn write_entries(w: &mut impl Write, preceding: u64, entries: &[StoredEntry]) -> io::Result<()> {
+    u32::try_from(entries.len())
+        .map_err(io::Error::other)?
+        .serialize(w)?;
+    for (i, entry) in entries.iter().enumerate() {
+        EntryId(preceding + i as u64 + 1).serialize(w)?;
+        entry.serialize(w)?;
+    }
+    Ok(())
+}
+
+fn read_entries(r: &mut impl Read, preceding: u64, total: u64) -> io::Result<Vec<StoredEntry>> {
+    let count = u32::deserialize_reader(r)?;
+    if preceding.checked_add(u64::from(count)) != Some(total) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // Grow with decoded rows, capped at the final count. A bogus count must
+    // not allocate a whole journal before we have read even its first entry.
+    let mut entries = Vec::new();
+    for offset in 0..u64::from(count) {
+        if EntryId::deserialize_reader(r)?.0 != preceding + offset + 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let entry = StoredEntry::deserialize_reader(r)?;
+        if entries.len() == entries.capacity() {
+            let remaining = count as usize - entries.len();
+            entries
+                .try_reserve_exact(remaining.min(entries.len().max(1)))
+                .map_err(io::Error::other)?;
+        }
+        entries.push(entry);
+    }
+    if r.read(&mut [0])? != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(entries)
+}
 
 /// Identity of the immutable tables underneath this handle's overlays.
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +92,12 @@ struct Header {
 }
 
 impl Header {
+    fn matches_last_entry(&self, entries: &[StoredEntry]) -> bool {
+        entries.last().is_some_and(|e| {
+            e.tx == self.tx && matches!(e.body, EntryBody::Commit { tx, checksum } if tx == self.tx && checksum == self.chain)
+        })
+    }
+
     fn count(&self, entries: &[LogEntry]) -> Option<usize> {
         let count = usize::try_from(self.entry_count).ok()?;
         let last = entries.get(count.checked_sub(1)?)?;
@@ -317,15 +361,8 @@ fn encode(
 
 impl World {
     fn write_snapshot(&self, w: &mut impl Write) -> io::Result<()> {
-        borsh::to_writer(
-            w,
-            &(
-                &self.catalog,
-                &self.indexes,
-                &self.journal.chains,
-                self.journal.entries(),
-            ),
-        )
+        (&self.catalog, &self.indexes, &self.journal.chains).serialize(w)?;
+        write_entries(w, 0, self.journal.entries())
     }
 
     fn snapshot_digest(&self, h: &Header) -> io::Result<[u8; 32]> {
@@ -398,7 +435,9 @@ impl World {
         let (full_digest, suffix_digest) = log::checkpoint_digests(
             log.file(),
             tip,
-            self.journal.entries(),
+            self.journal
+                .indexed_entries()
+                .map(|(id, e)| (id, e.tx, &e.body)),
             anchor.map(|(a, _)| a.end),
         )?;
         let mut h = Header {
@@ -573,15 +612,12 @@ impl World {
             return None;
         }
         let bytes = f.metadata().ok()?.len();
-        let Ok((catalog, indexes, chains, entries)) = verified_payload(f, h, file)
-            .and_then(|mut source| borsh::from_reader::<_, Snapshot>(&mut source))
-        else {
+        let mut source = verified_payload(f, h, file).ok()?;
+        let (catalog, indexes, chains) = BorshDeserialize::deserialize_reader(&mut source).ok()?;
+        let entries = read_entries(&mut source, 0, h.entry_count).ok()?;
+        if !h.matches_last_entry(&entries) {
             return None;
-        };
-        if entries.len() as u64 != h.entry_count || !entries.last().is_some_and(|e|
-                e.id.0 == h.entry_count && e.tx == h.tx && matches!(e.body, EntryBody::Commit {tx,checksum} if tx == h.tx && checksum == h.chain)) {
-                return None;
-            }
+        }
         let mut journal = Journal::in_memory();
         journal.checkpoint_base = Some(Anchor {
             tx: h.tx,
@@ -601,5 +637,43 @@ impl World {
             gate: WriteGate::open(),
         };
         Some(world)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_rows_keep_the_entry_info_wire_format_and_validate_each_id() {
+        for preceding in [0, 100] {
+            let legacy: Vec<_> = (1..=3)
+                .map(|n| EntryInfo {
+                    id: EntryId(preceding + n),
+                    tx: TxId(n),
+                    body: EntryBody::Commit {
+                        tx: TxId(n),
+                        checksum: n as u32,
+                    },
+                })
+                .collect();
+            let total = preceding + legacy.len() as u64;
+            let bytes = borsh::to_vec(&legacy).unwrap();
+            let compact = read_entries(&mut bytes.as_slice(), preceding, total).unwrap();
+            let mut encoded = Vec::new();
+            write_entries(&mut encoded, preceding, &compact).unwrap();
+            assert_eq!(encoded, bytes);
+            assert_eq!(
+                borsh::from_slice::<Vec<EntryInfo>>(&encoded).unwrap(),
+                legacy
+            );
+
+            let mut invalid = legacy;
+            invalid[1].id = invalid[0].id;
+            let bytes = borsh::to_vec(&invalid).unwrap();
+            assert!(read_entries(&mut bytes.as_slice(), preceding, total).is_err());
+            encoded.push(0);
+            assert!(read_entries(&mut encoded.as_slice(), preceding, total).is_err());
+        }
     }
 }

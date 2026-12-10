@@ -19,9 +19,9 @@ use super::file::{open_regular, read_to_len, sync_parent_dir};
 use super::format::{BEGIN_LEN, HEADER_LEN};
 use super::handoff::{Handoff, Turn, TurnKind};
 use super::scan::{Scan, ScanFrom, check_header, is_same_txn, scan, scan_txns};
-use super::{ChainTip, LOG_FORMAT_VERSION, LOG_MAGIC, LogEntry};
+use super::{ChainTip, EntryBody, EntryId, LOG_FORMAT_VERSION, LOG_MAGIC, LogEntry};
 use crate::error::Error;
-use crate::world::{CutCause, RecoveryReport};
+use crate::world::{CutCause, RecoveryReport, TxId};
 
 /// How long a writer waits for the log file's lock unless told otherwise
 /// (`World::set_busy_timeout`): 5 seconds, like SQLite's customary busy
@@ -517,10 +517,10 @@ pub(crate) fn scan_file(mut file: &File) -> Result<Scanned, Error> {
 
 /// Authenticate the same source bytes that are matched to the kept history.
 /// A long-lived handle may predate on-disk damage far behind its chain tip.
-pub(crate) fn checkpoint_digests(
+pub(crate) fn checkpoint_digests<'a>(
     mut file: &File,
     tip: ChainTip,
-    history: &[crate::world::EntryInfo],
+    mut history: impl Iterator<Item = (EntryId, TxId, &'a EntryBody)>,
     suffix_start: Option<u64>,
 ) -> Result<([u8; 32], Option<[u8; 32]>), Error> {
     if file.metadata()?.len() < tip.end {
@@ -541,7 +541,6 @@ pub(crate) fn checkpoint_digests(
         next_tx: 0,
         link: super::header_checksum(),
     };
-    let mut known = history.iter();
     let mut last = None;
     let mut bytes = Vec::new();
     while from.offset < tip.end {
@@ -567,10 +566,8 @@ pub(crate) fn checkpoint_digests(
         let validated = txn.tip.ok_or(Error::LogDiverged)?;
         if txn.valid_len != len
             || !txn.entries.iter().all(|entry| {
-                known.next().is_some_and(|expected| {
-                    entry.id == expected.id
-                        && entry.body == expected.body
-                        && expected.tx == validated.tx
+                history.next().is_some_and(|(id, tx, body)| {
+                    entry.id == id && &entry.body == body && tx == validated.tx
                 })
             })
         {
@@ -591,7 +588,7 @@ pub(crate) fn checkpoint_digests(
         };
         last = Some(validated);
     }
-    if last != Some(tip) || known.next().is_some() || suffix_start.is_some() != suffix.is_some() {
+    if last != Some(tip) || history.next().is_some() || suffix_start.is_some() != suffix.is_some() {
         return Err(Error::LogDiverged);
     }
     let finish = |context: ring::digest::Context| {

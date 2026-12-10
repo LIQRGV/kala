@@ -301,7 +301,7 @@ impl NewAttrRead {
         name: &str,
         id: AttrId,
         committed: &AttrDef,
-        tail: &[EntryInfo],
+        tail: &[StoredEntry],
     ) -> Option<ConflictKey> {
         if self.def.as_ref() != Some(committed) {
             return Some(ConflictKey::Undeclared {

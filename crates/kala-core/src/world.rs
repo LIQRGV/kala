@@ -375,7 +375,13 @@ impl EntryInfo {
     /// entry `of`: a `DELETED` marker or a `Revised` fact); `None` for any
     /// other entry.
     pub fn revision(&self) -> Option<(EntryId, u32)> {
-        match self.body {
+        self.body.revision()
+    }
+}
+
+impl EntryBody {
+    fn revision(&self) -> Option<(EntryId, u32)> {
+        match *self {
             EntryBody::Deleted { of, rev, .. } | EntryBody::Revised { of, rev, .. } => {
                 Some((of, rev))
             }
@@ -580,7 +586,7 @@ impl World {
     /// dropped or failed to commit). Not limited by canon: every committed
     /// entry is visible.
     pub fn entry(&self, id: EntryId) -> Option<EntryInfo> {
-        self.journal.kept_entry(id).cloned()
+        self.journal.kept_entry(id).map(|entry| entry.info(id))
     }
 
     /// The value type of a committed fact or revision. A correction preserves
@@ -603,20 +609,25 @@ impl World {
         {
             return Ok(copies);
         }
-        let genesis: Vec<_> = kept
-            .iter()
-            .take_while(|e| e.tx == TxId(0))
-            .map(as_log_entry)
+        let genesis: Vec<_> = self
+            .journal
+            .indexed_entries()
+            .take_while(|(_, e)| e.tx == TxId(0))
+            .map(|(id, e)| e.log_entry(id))
             .collect();
         let mut rebuilt = World::from_genesis(&genesis)?;
         // Same value interning as this world, as the doctor rebuild does.
         rebuilt.set_rebuild_hash(self.indexes.content_hash);
         let mut txn = ReplayTxn::default();
-        for entry in kept.iter().filter(|e| e.tx != TxId(0)) {
+        for (id, entry) in self
+            .journal
+            .indexed_entries()
+            .filter(|(_, e)| e.tx != TxId(0))
+        {
             if !txn.migration_expected.is_empty() {
-                copies.insert(entry.id);
+                copies.insert(id);
             }
-            rebuilt.replay_entry(&as_log_entry(entry), &mut txn)?;
+            rebuilt.replay_entry(&entry.log_entry(id), &mut txn)?;
         }
         Ok(copies)
     }
@@ -1058,7 +1069,7 @@ impl World {
     /// failed to commit are never listed. Not limited by canon (filter on
     /// [`EntryInfo::tx`] for that). Each item is cloned as it is yielded.
     pub fn entries(&self) -> impl Iterator<Item = EntryInfo> + '_ {
-        self.journal.entries().iter().cloned()
+        self.journal.indexed_entries().map(|(id, e)| e.info(id))
     }
 }
 

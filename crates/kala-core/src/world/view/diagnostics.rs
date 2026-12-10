@@ -6,15 +6,14 @@ impl View<'_> {
     /// The entries visible in this canon that store something at a key
     /// (facts, `Revised` facts and `DELETED` markers), in log order, with
     /// their tx and key.
-    fn visible_keyed_entries(&self) -> impl Iterator<Item = (&EntryInfo, FactDef)> + '_ {
+    fn visible_keyed_entries(&self) -> impl Iterator<Item = (EntryId, &StoredEntry, FactDef)> + '_ {
         let canon = self.canon;
         let world = self.world;
         world
             .journal
-            .entries()
-            .iter()
-            .take_while(move |e| e.tx <= canon)
-            .filter_map(|e| {
+            .indexed_entries()
+            .take_while(move |(_, e)| e.tx <= canon)
+            .filter_map(|(id, e)| {
                 let (entity, attr, value, tick, op) = match &e.body {
                     EntryBody::Deleted {
                         entity,
@@ -30,6 +29,7 @@ impl View<'_> {
                 };
                 // Kept entries were applied, so their values encode.
                 Some((
+                    id,
                     e,
                     world.stored_fact_def(entity, attr, value, tick, op).ok()?,
                 ))
@@ -43,7 +43,7 @@ impl View<'_> {
     pub(crate) fn tagged_overlaps(&self) -> Vec<(TxId, Overlap)> {
         let world = self.world;
         let mut touched: HashMap<(EntityId, AttrId, Side), TxId> = HashMap::new();
-        for (e, fact) in self.visible_keyed_entries() {
+        for (_, e, fact) in self.visible_keyed_entries() {
             for side in world.catalog.touched_sides(std::iter::once(&fact)) {
                 let tx = touched.entry(side).or_insert(e.tx);
                 *tx = (*tx).max(e.tx);
@@ -89,7 +89,7 @@ impl View<'_> {
         type Current = (EntryId, TxId, Mark, EdgeId, FactDef);
         let mut current: HashMap<(Vec<u8>, Tick), Current> = HashMap::new();
         let mut history_tx: HashMap<Vec<u8>, TxId> = HashMap::new();
-        for (e, fact) in self.visible_keyed_entries() {
+        for (id, e, fact) in self.visible_keyed_entries() {
             let prefix = key::e_value_prefix(fact.entity, fact.attr, &fact.value);
             // An edge's own triple may have an edge as its source.
             let tx = history_tx.entry(prefix.clone()).or_insert(e.tx);
@@ -101,7 +101,7 @@ impl View<'_> {
                 EntryBody::Deleted { .. } => Mark::Deleted,
                 _ => Mark::from(fact.op),
             };
-            current.insert((prefix, fact.tick), (e.id, e.tx, mark, edge, fact));
+            current.insert((prefix, fact.tick), (id, e.tx, mark, edge, fact));
         }
         let mut out: Vec<_> = current
             .into_values()
