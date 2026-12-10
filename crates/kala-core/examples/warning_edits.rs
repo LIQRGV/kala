@@ -37,7 +37,11 @@ fn sample(n: usize, card: Cardinality, trial: usize) -> Result<()> {
         }
         bulk += start.elapsed().as_nanos();
     }
-    // Last load touched hub 1. Start on hub 0 to force a cache miss.
+    // Loading left both hubs cached. A schema commit drops every cached
+    // side, so the first edit reads its hub's whole history again.
+    let mut schema = w.begin();
+    schema.declare_node_type("M")?;
+    schema.commit()?;
     let mut moved = [false; 2];
     let mut edit = |side: usize, entry: EntryId| -> Result<u128> {
         moved[side] = !moved[side];
@@ -62,6 +66,8 @@ fn sample(n: usize, card: Cardinality, trial: usize) -> Result<()> {
         warm.push(edit(0, middle[0])?);
     }
     warm.sort_unstable();
+    // Hub 1 pays its own miss once, outside the alternating sample.
+    edit(1, middle[1])?;
     let mut alternating = 0;
     for i in 0..100 {
         let side = 1 - i % 2;

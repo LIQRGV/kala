@@ -2,7 +2,9 @@
 
 mod warning_cache;
 use super::*;
-pub(super) use warning_cache::WarningCache;
+#[cfg(feature = "test-hooks")]
+pub use warning_cache::WarningCachePath;
+pub(super) use warning_cache::{WarningCache, WarningCaches};
 
 /// Warning state captured before publication and compared after the log append.
 pub(super) enum CapturedWarnings {
@@ -23,7 +25,7 @@ impl CapturedWarnings {
             Self::All(before) => before.warnings(world),
             Self::Partner(mut cache, partner) => {
                 let warnings = cache.finish(world, partner);
-                world.warning_cache = Some(cache);
+                world.warning_cache.put(*cache, world.latest_tx());
                 warnings
             }
         }

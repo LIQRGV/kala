@@ -183,8 +183,12 @@ impl Txn<'_> {
         self.world.journal.append(held.as_ref(), &encoded)?;
         // A group holds its outer lock and keeps this copy private until sync.
         drop(held);
+        let previous = self.world.latest_tx();
         let entries = self.apply(&encoded);
         self.world.finish_committed_tx(self.s.tx);
+        self.world
+            .warning_cache
+            .committed(previous, self.s.tx, schema_changed);
         self.world.journal.record(encoded.entries, self.s.tx);
         let warnings = before.warnings(self.world);
         Ok(CommitResult {
