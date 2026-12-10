@@ -515,33 +515,26 @@ pub(crate) fn scan_file(mut file: &File) -> Result<Scanned, Error> {
     })
 }
 
-/// Authenticate the same source bytes that are matched to the kept history.
-/// A long-lived handle may predate on-disk damage far behind its chain tip.
-pub(crate) fn checkpoint_digests<'a>(
-    mut file: &File,
+fn sha256(context: ring::digest::Context) -> [u8; 32] {
+    context
+        .finish()
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 is 32 bytes")
+}
+
+/// Decode the transactions in `from.offset..tip.end` one at a time and match
+/// each entry against the kept history. `each` sees a transaction's offset
+/// and encoded bytes once it has matched. The history must end with `tip`.
+fn match_txns<'a>(
+    input: &mut impl Read,
+    mut from: ScanFrom,
     tip: ChainTip,
     mut history: impl Iterator<Item = (EntryId, TxId, &'a EntryBody)>,
-    suffix_start: Option<u64>,
-) -> Result<([u8; 32], Option<[u8; 32]>), Error> {
-    if file.metadata()?.len() < tip.end {
-        return Err(Error::LogDiverged);
-    }
-    file.seek(SeekFrom::Start(0))?;
-    // Keep at most one transaction's encoded and decoded records at a time.
-    let mut input = std::io::BufReader::new(file.take(tip.end));
-    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut suffix = None;
-    let mut header = [0; HEADER_LEN];
-    input.read_exact(&mut header)?;
-    check_header(&header)?;
-    digest.update(&header);
-    let mut from = ScanFrom {
-        offset: HEADER_LEN as u64,
-        next_entry: 1,
-        next_tx: 0,
-        link: super::header_checksum(),
-    };
+    mut each: impl FnMut(u64, &[u8]),
+) -> Result<(), Error> {
     let mut last = None;
+    // Keep at most one transaction's encoded and decoded records at a time.
     let mut bytes = Vec::new();
     while from.offset < tip.end {
         let mut begin = [0; BEGIN_LEN];
@@ -573,13 +566,7 @@ pub(crate) fn checkpoint_digests<'a>(
         {
             return Err(Error::LogDiverged);
         }
-        digest.update(&bytes);
-        if Some(from.offset) == suffix_start {
-            suffix = Some(ring::digest::Context::new(&ring::digest::SHA256));
-        }
-        if let Some(context) = &mut suffix {
-            context.update(&bytes);
-        }
+        each(from.offset, &bytes);
         from = ScanFrom {
             offset: validated.end,
             next_tx: validated.tx.0 + 1,
@@ -588,17 +575,97 @@ pub(crate) fn checkpoint_digests<'a>(
         };
         last = Some(validated);
     }
-    if last != Some(tip) || history.next().is_some() || suffix_start.is_some() != suffix.is_some() {
+    if last != Some(tip) || history.next().is_some() {
         return Err(Error::LogDiverged);
     }
-    let finish = |context: ring::digest::Context| {
-        context
-            .finish()
-            .as_ref()
-            .try_into()
-            .expect("SHA-256 is 32 bytes")
+    Ok(())
+}
+
+/// Authenticate the same source bytes that are matched to the kept history.
+/// A long-lived handle may predate on-disk damage far behind its chain tip.
+pub(crate) fn checkpoint_digests<'a>(
+    mut file: &File,
+    tip: ChainTip,
+    history: impl Iterator<Item = (EntryId, TxId, &'a EntryBody)>,
+    suffix_start: Option<u64>,
+) -> Result<([u8; 32], Option<[u8; 32]>), Error> {
+    if file.metadata()?.len() < tip.end {
+        return Err(Error::LogDiverged);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut input = std::io::BufReader::new(file.take(tip.end));
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut suffix = None;
+    let mut header = [0; HEADER_LEN];
+    input.read_exact(&mut header)?;
+    check_header(&header)?;
+    digest.update(&header);
+    let from = ScanFrom {
+        offset: HEADER_LEN as u64,
+        next_entry: 1,
+        next_tx: 0,
+        link: super::header_checksum(),
     };
-    Ok((finish(digest), suffix.map(finish)))
+    match_txns(&mut input, from, tip, history, |offset, bytes| {
+        digest.update(bytes);
+        if Some(offset) == suffix_start {
+            suffix = Some(ring::digest::Context::new(&ring::digest::SHA256));
+        }
+        if let Some(context) = &mut suffix {
+            context.update(bytes);
+        }
+    })?;
+    if suffix_start.is_some() != suffix.is_some() {
+        return Err(Error::LogDiverged);
+    }
+    Ok((sha256(digest), suffix.map(sha256)))
+}
+
+/// [`checkpoint_digests`] for a publisher that keeps only the history after
+/// a verified full checkpoint at `base` covering `base_entries` entries. The
+/// bytes before `base.end` must still hash to `prefix`, the digest that was
+/// verified when those bytes were matched to the checkpoint's history. Every
+/// later transaction is decoded and matched to `history` as before. Returns
+/// the digest of `base.end..tip.end`.
+pub(crate) fn checkpoint_suffix_digest<'a>(
+    mut file: &File,
+    base: ChainTip,
+    base_entries: u64,
+    prefix: &[u8; 32],
+    tip: ChainTip,
+    history: impl Iterator<Item = (EntryId, TxId, &'a EntryBody)>,
+) -> Result<[u8; 32], Error> {
+    if file.metadata()?.len() < tip.end || base.end < HEADER_LEN as u64 || base.end >= tip.end {
+        return Err(Error::LogDiverged);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut input = std::io::BufReader::new(file.take(tip.end));
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0; 32768];
+    input.read_exact(&mut buf[..HEADER_LEN])?;
+    check_header(&buf[..HEADER_LEN])?;
+    digest.update(&buf[..HEADER_LEN]);
+    let mut left = base.end - HEADER_LEN as u64;
+    while left > 0 {
+        let n = left.min(buf.len() as u64) as usize;
+        input.read_exact(&mut buf[..n])?;
+        digest.update(&buf[..n]);
+        left -= n as u64;
+    }
+    if &sha256(digest) != prefix {
+        return Err(Error::LogDiverged);
+    }
+    let from = ScanFrom {
+        offset: base.end,
+        next_entry: base_entries + 1,
+        next_tx: base.tx.0 + 1,
+        link: base.checksum,
+    };
+    let mut suffix = ring::digest::Context::new(&ring::digest::SHA256);
+    match_txns(&mut input, from, tip, history, |_, bytes| {
+        suffix.update(bytes)
+    })?;
+    Ok(sha256(suffix))
 }
 
 /// Tentative lock-free tail read during open, or one under the caller's settle

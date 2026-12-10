@@ -472,10 +472,10 @@ pub(super) struct Indexes {
     /// per tick: a key whose current entry is a `DELETED` marker isn't
     /// counted. The last tick is the world's latest tick. Derived from the
     /// indexes; maintained by [`World::index_entry`] on commit and replay.
-    pub(super) tick_counts: BTreeMap<Tick, u64>,
+    pub(super) tick_counts: CountMap<Tick>,
     /// Final maximum at each committed transaction that changed it. With
     /// no preceding change the answer is Tick(0), including at genesis.
-    pub(super) tick_history: Vec<(TxId, Tick)>,
+    pub(super) tick_history: PrefixVec<(TxId, Tick)>,
     /// The planner's per-attribute estimates behind [`World::attr_stats`].
     /// Derived from the log like the indexes (never written to it):
     /// maintained by [`World::index_entry`] on commit and replay.
@@ -508,8 +508,8 @@ impl Indexes {
             vfold_latest: OrderedMap::new(),
             values: ValueTable::default(),
             content_hash,
-            tick_counts: BTreeMap::new(),
-            tick_history: Vec::new(),
+            tick_counts: CountMap::default(),
+            tick_history: PrefixVec::default(),
             attr_counts: HashMap::new(),
         }
     }
@@ -518,9 +518,7 @@ impl Indexes {
     /// (latest canon), or `Tick(0)` if there is none (see
     /// [`World::latest_tick`]).
     pub(super) fn latest_tick(&self) -> Tick {
-        self.tick_counts
-            .last_key_value()
-            .map_or(Tick(0), |(tick, _)| *tick)
+        self.tick_counts.last().unwrap_or(Tick(0))
     }
 
     /// The planner's estimates for attribute `attr` (see
@@ -633,13 +631,14 @@ impl Indexes {
             self.e_latest_precision.remove(at_key);
         }
         match (was_fact, mark.op().is_some()) {
-            (false, true) => *self.tick_counts.entry(fact.tick).or_insert(0) += 1,
+            (false, true) => {
+                let n = self.tick_counts.get(fact.tick).unwrap_or(0);
+                self.tick_counts.set(fact.tick, Some(n + 1));
+            }
             (true, false) => {
-                if let Some(n) = self.tick_counts.get_mut(&fact.tick) {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.tick_counts.remove(&fact.tick);
-                    }
+                if let Some(n) = self.tick_counts.get(fact.tick) {
+                    self.tick_counts
+                        .set(fact.tick, n.checked_sub(1).filter(|n| *n != 0));
                 }
             }
             _ => {}

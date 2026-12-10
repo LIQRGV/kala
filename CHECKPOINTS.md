@@ -19,6 +19,12 @@ On open, Kala tries the newest compatible generation, verifies the SHA-256 of th
 
 Each immutable index segment has a row count followed by length-prefixed keys and typed values in byte order. The process keeps a contiguous key buffer and a row-offset table in memory. Point reads and lower bounds binary-search that table. Writes, replacements and deletions go into an in-memory B-tree. Scans merge both sources in key order and suppress deleted or superseded base rows. A full snapshot writes the merged stream. Historical reads, corrections and transaction-local reads use these same index operations.
 
+## Sharing a decoded generation
+
+Handles opened in one process from the same full generation keep one decoded copy of it. Every open still verifies both SHA-256 digests of the file it reads. Only then does it look for a live copy under the journal's device and inode plus the payload digest, and it decodes the payload when there is none. The index tables, the kept entries, the unindexed string table, tick counts, latest-tick changes, planner statistics and correction chains are immutable once decoded. Each handle writes to its own overlay, so a commit on one handle stays invisible to the others until they catch up. The catalog is decoded per handle. The copy is freed with the last handle that reads it. Doctor never uses a shared copy.
+
+A full rotation ends the sharing for handles opened earlier. They keep the older generation, and the first handle opened afterwards decodes the new one. Reopen a long-lived handle after a rotation to return to one copy. Verify with `cargo test --locked -p kala-core --test shared_base`.
+
 ## Automatic checkpoints
 
 Writable accounts servers schedule a checkpoint after `checkpoint-log-size`

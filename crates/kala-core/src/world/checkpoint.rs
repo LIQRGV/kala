@@ -2,22 +2,38 @@
 //! Opening a checkpoint hashes the covered journal bytes. Only transactions
 //! following a verified prefix need journal decoding and semantic replay.
 mod delta;
+mod shared;
 use super::*;
 use borsh::{BorshDeserialize, BorshSerialize};
 use ring::digest::{Context, SHA256};
+use shared::BaseKey;
+#[cfg(feature = "test-hooks")]
+pub use shared::BaseRegistry;
+pub(super) use shared::{BaseProvider, DecodedBase, Unshared, process_bases};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
 
 const MAGIC: [u8; 8] = *b"KALACK04";
 // The final field of both checkpoint payloads is the original Borsh
 // Vec<EntryInfo>. Stream it to/from compact rows without a second journal.
-fn write_entries(w: &mut impl Write, preceding: u64, entries: &[StoredEntry]) -> io::Result<()> {
-    u32::try_from(entries.len())
+fn write_entries<'a>(
+    w: &mut impl Write,
+    preceding: u64,
+    count: usize,
+    entries: impl Iterator<Item = &'a StoredEntry>,
+) -> io::Result<()> {
+    u32::try_from(count)
         .map_err(io::Error::other)?
         .serialize(w)?;
-    for (i, entry) in entries.iter().enumerate() {
+    let mut written = 0;
+    for (i, entry) in entries.enumerate() {
         EntryId(preceding + i as u64 + 1).serialize(w)?;
         entry.serialize(w)?;
+        written += 1;
+    }
+    if written != count {
+        return Err(io::Error::other("entry count changed while encoding"));
     }
     Ok(())
 }
@@ -57,6 +73,48 @@ pub(super) struct Anchor {
     entry_count: u64,
     payload_digest: [u8; 32],
     bytes: u64,
+    /// The base's commit checksum and the digest of the journal bytes it
+    /// covers, both verified when this handle loaded the base.
+    chain: u32,
+    journal_digest: [u8; 32],
+}
+
+/// Why a cumulative delta could not be taken from, or published for, a
+/// handle. The caller publishes through [`World::checkpoint_incremental`]
+/// on a freshly opened handle instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeltaSkip {
+    /// The handle was not opened from a full checkpoint, or holds nothing
+    /// after it.
+    NoBase,
+    /// The delta exceeds the allowed share of its base. A full generation
+    /// is due.
+    TooLarge,
+    /// The journal or the published base is no longer the one this image
+    /// was taken from.
+    Diverged,
+}
+
+/// The changes of one handle since its full checkpoint, detached from the
+/// handle: see [`World::checkpoint_delta_image`]. It holds the changed index
+/// rows and the entries after the base, so its size follows the tail.
+pub struct DeltaImage {
+    path: PathBuf,
+    busy: std::time::Duration,
+    damaged: bool,
+    base: Anchor,
+    tip: log::ChainTip,
+    limit: u64,
+    image: delta::Image,
+}
+
+impl std::fmt::Debug for DeltaImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeltaImage")
+            .field("path", &self.path)
+            .field("tip", &self.tip)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(BorshSerialize, BorshDeserialize, PartialEq, Eq)]
@@ -92,8 +150,8 @@ struct Header {
 }
 
 impl Header {
-    fn matches_last_entry(&self, entries: &[StoredEntry]) -> bool {
-        entries.last().is_some_and(|e| {
+    fn matches_last_entry(&self, last: Option<&StoredEntry>) -> bool {
+        last.is_some_and(|e| {
             e.tx == self.tx && matches!(e.body, EntryBody::Commit { tx, checksum } if tx == self.tx && checksum == self.chain)
         })
     }
@@ -372,10 +430,195 @@ fn encode(
     ))
 }
 
+fn sidecar_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn delta_limit(base: &Anchor, percent: u8) -> u64 {
+    (u128::from(base.bytes) * u128::from(percent) / 100) as u64
+}
+
+fn valid_percent(percent: u8) -> Result<(), Error> {
+    if (1..=100).contains(&percent) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "checkpoint delta percentage must be 1 to 100",
+    )
+    .into())
+}
+
+/// Stage a delta payload under its byte cap. `None` when it does not fit.
+fn encode_delta(
+    temp: &mut tempfile::NamedTempFile,
+    h: &Header,
+    limit: u64,
+    image: &delta::Image,
+) -> io::Result<Option<[u8; 32]>> {
+    match encode(temp, h, |w| {
+        let mut capped = Capped {
+            inner: w,
+            left: limit.saturating_sub(borsh::object_length(h)? as u64),
+        };
+        image.write(&mut capped)
+    }) {
+        Ok(digest) => Ok(Some(digest)),
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Complete the staged file, sync it and rename it into a generation slot.
+/// Concurrent publishers choose their slot under the journal lock. An older
+/// handle cannot evict a newer published prefix, and a renamed or truncated
+/// journal cannot receive this sidecar.
+fn publish_staged(
+    mut temp: tempfile::NamedTempFile,
+    h: &Header,
+    path: &Path,
+    log: &log::LogFile,
+    anchor: Option<Anchor>,
+    busy: std::time::Duration,
+) -> Result<u64, Error> {
+    let tip = log::ChainTip {
+        tx: h.tx,
+        offset: h.offset,
+        end: h.end,
+        checksum: h.chain,
+    };
+    temp.seek(SeekFrom::Start(0))?;
+    h.serialize(&mut temp)?;
+    temp.as_file().sync_all()?;
+    #[cfg(feature = "test-hooks")]
+    log::fire_hook(log::LogHook::CheckpointSynced);
+    log::with_checkpoint_lock(path, busy, || -> Result<u64, Error> {
+        if !log.names_path(path)? || !log::chain_tip_holds(path, &tip)? {
+            return Err(Error::LogDiverged);
+        }
+        let paths = cache_paths(path);
+        let heads = paths
+            .each_ref()
+            .map(|p| header(p, log.file()).map(|(h, _)| h));
+        let Some(slot) = publication_slot(&heads, tip.end, anchor)? else {
+            return Ok(tip.end);
+        };
+        let slot = &paths[slot];
+        temp.persist(slot).map_err(|e| e.error)?;
+        #[cfg(feature = "test-hooks")]
+        log::fire_hook(log::LogHook::CheckpointPublished);
+        #[cfg(unix)]
+        File::open(sidecar_dir(path))?.sync_all()?;
+        Ok(tip.end)
+    })?
+    .ok_or(Error::LogDiverged)?
+}
+
+impl DeltaImage {
+    /// The journal offset this image covers.
+    pub fn end(&self) -> u64 {
+        self.tip.end
+    }
+
+    /// Publish this image as a cumulative delta beside its base, without the
+    /// handle it was taken from. Returns the covered journal end, as
+    /// [`World::checkpoint_incremental`] does, or the reason the caller
+    /// should publish from a freshly opened handle instead. Nothing is
+    /// published in that case.
+    ///
+    /// The journal before the base must still hash to the digest verified
+    /// when the handle loaded that base. Every later transaction is decoded
+    /// and compared with the entries in the image.
+    pub fn publish(&self) -> Result<Result<u64, DeltaSkip>, Error> {
+        let (path, tip, a) = (self.path.as_path(), self.tip, self.base);
+        let log = log::LogFile::open(path)?;
+        {
+            // As for a handle: only a durable tip may acquire a cache.
+            let _lock = log.settle_lock(self.busy)?.ok_or(Error::WorldLocked)?;
+            if !log::chain_tip_holds(path, &tip)? {
+                return Ok(Err(DeltaSkip::Diverged));
+            }
+            if self.damaged {
+                return Err(Error::RecoveryUnacknowledged);
+            }
+        }
+        // The published base must still be the generation this handle
+        // verified, payload included: a fresh reader would have rehashed it.
+        // Publication checks its identity again under the lock.
+        let based = cache_paths(path).iter().any(|slot| {
+            header(slot, log.file()).is_some_and(|(h, mut cache)| {
+                let mut payload = || -> io::Result<[u8; 32]> {
+                    let offset = cache.stream_position()?;
+                    let len = cache.metadata()?.len().saturating_sub(offset);
+                    hash_range(&cache, offset, len, payload_context(&h)?)
+                };
+                h.format.magic == MAGIC
+                    && h.payload_digest == a.payload_digest
+                    && h.journal_digest == a.journal_digest
+                    && (h.tx, h.end, h.entry_count, h.chain)
+                        == (a.tx, a.end, a.entry_count, a.chain)
+                    && payload().is_ok_and(|digest| digest == a.payload_digest)
+            })
+        });
+        if !based {
+            return Ok(Err(DeltaSkip::Diverged));
+        }
+        let entries = self.image.entries();
+        let base = log::ChainTip {
+            tx: a.tx,
+            offset: 0,
+            end: a.end,
+            checksum: a.chain,
+        };
+        let history = entries
+            .iter()
+            .zip(a.entry_count + 1..)
+            .map(|(e, id)| (EntryId(id), e.tx, &e.body));
+        let suffix = match log::checkpoint_suffix_digest(
+            log.file(),
+            base,
+            a.entry_count,
+            &a.journal_digest,
+            tip,
+            history,
+        ) {
+            Ok(digest) => digest,
+            Err(Error::LogDiverged) => return Ok(Err(DeltaSkip::Diverged)),
+            Err(e) => return Err(e),
+        };
+        let mut format = Format::current();
+        format.magic = delta::MAGIC;
+        let mut h = Header {
+            format,
+            identity: identity(log.file())?,
+            tx: tip.tx,
+            entry_count: a.entry_count + entries.len() as u64,
+            end: tip.end,
+            offset: tip.offset,
+            chain: tip.checksum,
+            journal_digest: suffix,
+            payload_digest: [0; 32],
+        };
+        let mut temp = tempfile::NamedTempFile::new_in(sidecar_dir(path))?;
+        let Some(digest) = encode_delta(&mut temp, &h, self.limit, &self.image)? else {
+            return Ok(Err(DeltaSkip::TooLarge));
+        };
+        h.payload_digest = digest;
+        match publish_staged(temp, &h, path, &log, Some(a), self.busy) {
+            Ok(end) => Ok(Ok(end)),
+            Err(Error::LogDiverged) => Ok(Err(DeltaSkip::Diverged)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 impl World {
     fn write_snapshot(&self, w: &mut impl Write) -> io::Result<()> {
         (&self.catalog, &self.indexes, &self.journal.chains).serialize(w)?;
-        write_entries(w, 0, self.journal.entries())
+        let entries = self.journal.entries();
+        write_entries(w, 0, entries.len(), entries.iter())
     }
 
     fn snapshot_digest(&self, h: &Header) -> io::Result<[u8; 32]> {
@@ -401,19 +644,46 @@ impl World {
     /// the encoded delta fits the given percentage of its file size (1–100).
     /// Otherwise publish a full generation. Returns the covered journal end.
     pub fn checkpoint_incremental(&self, max_delta_percent: u8) -> Result<u64, Error> {
-        if !(1..=100).contains(&max_delta_percent) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "checkpoint delta percentage must be 1 to 100",
-            )
-            .into());
-        }
+        valid_percent(max_delta_percent)?;
         self.save_checkpoint(Some(max_delta_percent))
     }
 
-    fn save_checkpoint(&self, percent: Option<u8>) -> Result<u64, Error> {
-        let path = self
-            .journal
+    /// Copy what a cumulative delta at this handle's committed tip needs,
+    /// so that [`DeltaImage::publish`] can write it after the handle is
+    /// released or has moved on. Reads no file. The cost follows the changes
+    /// since the handle's full checkpoint, not the world.
+    ///
+    /// The inner error says why this handle cannot source a delta within
+    /// `max_delta_percent` (1–100) of its base: publish through
+    /// [`World::checkpoint_incremental`] on another handle instead.
+    pub fn checkpoint_delta_image(
+        &self,
+        max_delta_percent: u8,
+    ) -> Result<Result<DeltaImage, DeltaSkip>, Error> {
+        valid_percent(max_delta_percent)?;
+        let path = self.checkpoint_path()?;
+        let tip = self.journal.chain_tip().ok_or(Error::LogDiverged)?;
+        let Some(base) = self.delta_base(&tip) else {
+            return Ok(Err(DeltaSkip::NoBase));
+        };
+        let limit = delta_limit(&base, max_delta_percent);
+        let image = match delta::Image::collect(self, &base, limit)? {
+            Ok(image) => image,
+            Err(skip) => return Ok(Err(skip)),
+        };
+        Ok(Ok(DeltaImage {
+            path: path.to_owned(),
+            busy: self.busy_timeout(),
+            damaged: self.recovery().cause == Some(CutCause::Damaged),
+            base,
+            tip,
+            limit,
+            image,
+        }))
+    }
+
+    fn checkpoint_path(&self) -> Result<&Path, Error> {
+        self.journal
             .log
             .as_ref()
             .map(|log| log.path())
@@ -423,7 +693,19 @@ impl World {
                     io::ErrorKind::InvalidInput,
                     "checkpoint requires a file-backed world",
                 )
-            })?;
+                .into()
+            })
+    }
+
+    /// The verified full generation under this handle, if `tip` is past it.
+    fn delta_base(&self, tip: &log::ChainTip) -> Option<Anchor> {
+        self.journal
+            .checkpoint_base
+            .filter(|a| a.end < tip.end && a.tx < tip.tx)
+    }
+
+    fn save_checkpoint(&self, percent: Option<u8>) -> Result<u64, Error> {
+        let path = self.checkpoint_path()?;
         let tip = self.journal.chain_tip().ok_or(Error::LogDiverged)?;
         let log = log::LogFile::open(path)?;
         // A bounded shared lock prevents an unfsynced or withdrawn commit
@@ -440,11 +722,7 @@ impl World {
         // The tip is durable. Scanning the known prefix and building the
         // sidecar can run concurrently with new commits beyond that tip.
         drop(_lock);
-        let mut anchor = self
-            .journal
-            .checkpoint_base
-            .zip(percent)
-            .filter(|(a, _)| a.end < tip.end && a.tx < tip.tx);
+        let mut anchor = self.delta_base(&tip).zip(percent);
         let (full_digest, suffix_digest) = log::checkpoint_digests(
             log.file(),
             tip,
@@ -464,64 +742,38 @@ impl World {
             journal_digest: full_digest,
             payload_digest: [0; 32],
         };
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(sidecar_dir(path))?;
         if let Some(((a, percent), suffix)) = anchor.zip(suffix_digest) {
             h.format.magic = delta::MAGIC;
             h.journal_digest = suffix;
-            let limit = (u128::from(a.bytes) * u128::from(percent) / 100) as u64;
-            match encode(&mut temp, &h, |w| {
-                let mut capped = Capped {
-                    inner: w,
-                    left: limit.saturating_sub(borsh::object_length(&h)? as u64),
-                };
-                delta::write(self, &a, &mut capped)
-            }) {
-                Ok(digest) => h.payload_digest = digest,
-                Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
+            let limit = delta_limit(&a, percent);
+            // A handle and a detached image share one encoder.
+            let staged = match delta::Image::collect(self, &a, limit)? {
+                Ok(image) => encode_delta(&mut temp, &h, limit, &image)?,
+                Err(_) => None,
+            };
+            match staged {
+                Some(digest) => h.payload_digest = digest,
+                None => {
                     temp.as_file_mut().set_len(0)?;
                     temp.seek(SeekFrom::Start(0))?;
                     h.format.magic = MAGIC;
                     h.journal_digest = full_digest;
                     anchor = None;
                 }
-                Err(e) => return Err(e.into()),
             }
         }
         if anchor.is_none() {
             h.payload_digest = encode(&mut temp, &h, |w| self.write_snapshot(w))?;
         }
-        temp.seek(SeekFrom::Start(0))?;
-        h.serialize(&mut temp)?;
-        temp.as_file().sync_all()?;
-        #[cfg(feature = "test-hooks")]
-        log::fire_hook(log::LogHook::CheckpointSynced);
-        // Concurrent publishers choose their slot under the journal lock.
-        // An older handle cannot evict a newer published prefix, and a
-        // renamed or truncated journal cannot receive this sidecar.
-        log::with_checkpoint_lock(path, self.busy_timeout(), || -> Result<u64, Error> {
-            if !log.names_path(path)? || !log::chain_tip_holds(path, &tip)? {
-                return Err(Error::LogDiverged);
-            }
-            let paths = cache_paths(path);
-            let heads = paths
-                .each_ref()
-                .map(|p| header(p, log.file()).map(|(h, _)| h));
-            let Some(slot) = publication_slot(&heads, tip.end, anchor.map(|(a, _)| a))? else {
-                return Ok(tip.end);
-            };
-            let slot = &paths[slot];
-            temp.persist(slot).map_err(|e| e.error)?;
-            #[cfg(feature = "test-hooks")]
-            log::fire_hook(log::LogHook::CheckpointPublished);
-            #[cfg(unix)]
-            File::open(dir)?.sync_all()?;
-            Ok(tip.end)
-        })?
-        .ok_or(Error::LogDiverged)?
+        publish_staged(
+            temp,
+            &h,
+            path,
+            &log,
+            anchor.map(|(a, _)| a),
+            self.busy_timeout(),
+        )
     }
 
     /// Most recent compatible checkpoint offset, for scheduling. Its header
@@ -577,7 +829,8 @@ impl World {
                     let reference_digest = reference.snapshot_digest(&h).ok()?;
                     let other = cache_paths(path).into_iter().find(|p| p != &slot)?;
                     let (b, f) = header(&other, log.file())?;
-                    let mut world = Self::load_base(&b, f, log.file())?;
+                    // Check the file's own bytes, not a copy another handle decoded.
+                    let mut world = Self::load_base(&b, f, log.file(), &Unshared)?;
                     delta::load(&h, cache, log.file(), &b, &mut world)?;
                     let actual = world.snapshot_digest(&h).ok()?;
                     (actual == reference_digest).then_some(())
@@ -592,7 +845,14 @@ impl World {
 
     /// Load the newest snapshot whose exact source prefix and complete native
     /// payload verify. A miss leaves the ordinary whole-journal path available.
-    pub(super) fn verified_checkpoint(path: &Path, file: &File) -> Option<(Self, log::ChainTip)> {
+    ///
+    /// `bases` may supply the decoded form of a full generation whose file
+    /// has just verified, so handles on one file hold it once.
+    pub(super) fn verified_checkpoint(
+        path: &Path,
+        file: &File,
+        bases: &dyn BaseProvider,
+    ) -> Option<(Self, log::ChainTip)> {
         let mut candidates: Vec<_> = cache_paths(path)
             .iter()
             .filter_map(|p| header(p, file))
@@ -604,7 +864,7 @@ impl World {
                 pending = Some((h, f));
                 continue;
             }
-            if let Some(mut world) = Self::load_base(&h, f, file) {
+            if let Some(mut world) = Self::load_base(&h, f, file, bases) {
                 let tip = pending
                     .take()
                     .and_then(|(d, f)| delta::load(&d, f, file, &h, &mut world))
@@ -620,27 +880,55 @@ impl World {
         None
     }
 
-    fn load_base(h: &Header, f: File, file: &File) -> Option<Self> {
+    fn load_base(h: &Header, f: File, file: &File, bases: &dyn BaseProvider) -> Option<Self> {
         if h.format.magic != MAGIC {
             return None;
         }
         let bytes = f.metadata().ok()?.len();
+        // Both digests of this file are checked here on every load, before
+        // any base is looked up: a file that fails never reaches `bases`.
         let mut source = verified_payload(f, h, file).ok()?;
-        let (catalog, indexes, chains) = BorshDeserialize::deserialize_reader(&mut source).ok()?;
-        let entries = read_entries(&mut source, 0, h.entry_count).ok()?;
-        if !h.matches_last_entry(&entries) {
+        let catalog = Catalog::deserialize_reader(&mut source).ok()?;
+        // The payload digest covers the header fields and every payload
+        // byte. A live base under the same digest was decoded from these
+        // exact bytes, so decoding them again would only build a second
+        // copy of the same tables.
+        let key = BaseKey::new(h.identity, h.payload_digest);
+        let base = match bases.lookup(&key) {
+            Some(base) => base,
+            None => {
+                let (indexes, chains) = BorshDeserialize::deserialize_reader(&mut source).ok()?;
+                let entries = read_entries(&mut source, 0, h.entry_count).ok()?;
+                bases.offer(
+                    key,
+                    Arc::new(DecodedBase {
+                        indexes,
+                        chains,
+                        entries: PrefixVec::over(entries),
+                    }),
+                )
+            }
+        };
+        if u64::try_from(base.entries.len()).ok() != Some(h.entry_count)
+            || !h.matches_last_entry(base.entries.last())
+        {
             return None;
         }
         let mut journal = Journal::in_memory();
+        // Clones share the base's immutable tables; the overlays start empty.
+        journal.chains = base.chains.clone();
+        journal.entries = base.entries.clone();
+        let indexes = base.indexes.clone();
         journal.checkpoint_base = Some(Anchor {
             tx: h.tx,
             end: h.end,
             entry_count: h.entry_count,
             payload_digest: h.payload_digest,
             bytes,
+            chain: h.chain,
+            journal_digest: h.journal_digest,
         });
-        journal.chains = chains;
-        journal.entries = entries;
+        journal.shared_base = Some(base);
         journal.set_latest_tx(h.tx);
         let world = Self {
             catalog,
@@ -676,7 +964,7 @@ mod tests {
             let bytes = borsh::to_vec(&legacy).unwrap();
             let compact = read_entries(&mut bytes.as_slice(), preceding, total).unwrap();
             let mut encoded = Vec::new();
-            write_entries(&mut encoded, preceding, &compact).unwrap();
+            write_entries(&mut encoded, preceding, compact.len(), compact.iter()).unwrap();
             assert_eq!(encoded, bytes);
             assert_eq!(
                 borsh::from_slice::<Vec<EntryInfo>>(&encoded).unwrap(),

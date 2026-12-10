@@ -34,7 +34,8 @@ def main():
             shutil.copyfile(args.journal, path)
             command(args.exe, "--prepare-review-tail", path)
             sizes.append(path.stat().st_size)
-        for n, prefix in [(1, ""), (2, ""), (1, "shared-")]:
+        # writer-: the delta is published from an image of the live writer.
+        for n, prefix in [(1, ""), (2, ""), (1, "shared-"), (1, "writer-"), (2, "writer-")]:
             for trial in range(1, 6):
                 for mode in (["alone", "worker"] if trial % 2 else ["worker", "alone"]):
                     for path, size in zip(paths[:n], sizes):

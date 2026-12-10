@@ -8,6 +8,12 @@
 //! a checkpoint is loaded, its sorted table stays immutable and new writes
 //! go to an overlay; callers continue to read the merged key order.
 //!
+//! The derived tables beside the indexes follow the same shape, so every
+//! large structure a checkpoint decodes is an immutable base that handles
+//! on that checkpoint share: [`GrownMap`] and [`GrownSet`] (hash tables
+//! that only gain rows), [`CountMap`] (ordered counters) and [`PrefixVec`]
+//! (append-only sequences).
+//!
 //! The contract is deliberately small:
 //!
 //! - keys are byte strings, ordered as bytes (layouts in the private `key`
@@ -78,7 +84,14 @@ pub(crate) trait OrderedKv {
     }
 }
 
+mod counts;
+mod grown;
+mod prefix;
 mod snapshot;
+
+pub(crate) use counts::CountMap;
+pub(crate) use grown::{GrownMap, GrownSet};
+pub(crate) use prefix::PrefixVec;
 
 /// The engine used by native temporal indexes.
 pub(crate) use snapshot::SnapshotMap as OrderedMap;

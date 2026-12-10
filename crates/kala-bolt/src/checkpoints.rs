@@ -29,8 +29,8 @@ impl Signals {
     }
 }
 
-// A builder without a current serving snapshot opens another world. Allow different worlds to
-// progress concurrently while bounding aggregate open handles.
+// A builder without a current serving snapshot or a usable writer opens another world. Allow
+// different worlds to progress concurrently while bounding aggregate open handles.
 const MAX_BUILDERS: usize = 2;
 
 struct Schedule {
@@ -49,7 +49,24 @@ fn save(db: &Database, percent: u8) -> Result<u64, kala_core::Error> {
     if let Some(world) = db.checkpoint_snapshot() {
         return world.checkpoint_incremental(percent);
     }
-    World::open_read_only(&db.path)?.checkpoint_incremental(percent)
+    // A writer-only world: publish the writer's changes since its base
+    // instead of decoding a second copy of the world.
+    let skipped = match db.writer_delta_image(percent) {
+        Some(Ok(image)) => match image.publish()? {
+            Ok(end) => return Ok(end),
+            Err(skip) => Some(skip),
+        },
+        Some(Err(skip)) => Some(skip),
+        None => None,
+    };
+    db.checkpoint_opens.fetch_add(1, Ordering::Relaxed);
+    let end = World::open_read_only(&db.path)?.checkpoint_incremental(percent)?;
+    if skipped.is_some() {
+        // The writer's base is absent, outgrown or replaced, and this
+        // publication did not change that handle.
+        db.release_writer();
+    }
+    Ok(end)
 }
 
 impl Schedule {
@@ -312,6 +329,76 @@ mod tests {
         drop(lock);
         worker.finish().unwrap();
         assert!(World::checkpoint_offset(&blocked).is_some());
+    }
+    #[test]
+    fn a_writer_only_world_checkpoints_from_its_writer_without_a_second_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("varrow.kala");
+        let layer = path.with_extension("kala.checkpoint.1");
+        load_fixture_to(SEED, &path).unwrap().checkpoint().unwrap();
+        let registry = Registry::open(dir.path(), None, SystemDb::Skip).unwrap();
+        let db = registry.checkpoint_databases().pop().unwrap();
+        let commit = |n: i64| {
+            registry
+                .write("varrow", Duration::from_secs(2), 0, |w| {
+                    let greg = w.entity_by_handle("greg").unwrap();
+                    w.assert(
+                        greg,
+                        "alias",
+                        Value::Str(format!("w{n}")),
+                        Some(Tick(900 + n)),
+                    )
+                    .unwrap();
+                    Ok(w.chain_tip().unwrap().end)
+                })
+                .unwrap()
+        };
+        let opens = || db.checkpoint_opens.load(Ordering::Relaxed);
+        let magic = |slot: &Path| fs::read(slot).unwrap()[..8].to_vec();
+
+        // Only a writer is cached. Its changes since the base are published
+        // and no other handle of the world is opened, twice over.
+        for n in 1..=2 {
+            let end = commit(n);
+            assert!(db.checkpoint_snapshot().is_none());
+            assert_eq!(save(&db, 100).unwrap(), end);
+            assert_eq!(World::checkpoint_offset(&path), Some(end));
+            assert_eq!(magic(&layer), b"KALADL01");
+            assert_eq!((opens(), registry.opens("varrow")), (0, (0, 1)));
+        }
+        let reopened = World::open_read_only(&path).unwrap();
+        assert_eq!(reopened.replayed_commits(), 0);
+        assert!(World::invalid_checkpoints(&path).unwrap().is_empty());
+        drop(reopened);
+
+        // Another handle's commit is beyond the cached writer: the worker
+        // opens its own handle, as before, and the writer is kept.
+        let mut outside = World::open(&path).unwrap();
+        let greg = outside.entity_by_handle("greg").unwrap();
+        outside
+            .assert(greg, "alias", Value::Str("outside".into()), Some(Tick(950)))
+            .unwrap();
+        let end = outside.chain_tip().unwrap().end;
+        drop(outside);
+        assert_eq!(save(&db, 100).unwrap(), end);
+        assert_eq!((opens(), registry.opens("varrow")), (1, (0, 1)));
+
+        // A delta over the limit rotates to a full generation through a
+        // fresh handle. The writer is released to reopen on the new base.
+        let end = commit(3);
+        assert_eq!(save(&db, 1).unwrap(), end);
+        assert_eq!(magic(&layer), b"KALACK04");
+        assert_eq!((opens(), registry.opens("varrow")), (2, (0, 1)));
+        let end = commit(4);
+        assert_eq!(registry.opens("varrow"), (0, 2));
+        assert_eq!(save(&db, 100).unwrap(), end);
+        assert_eq!(
+            magic(&path.with_extension("kala.checkpoint.0")),
+            b"KALADL01"
+        );
+        assert_eq!((opens(), registry.opens("varrow")), (2, (0, 2)));
+        assert_eq!(World::open_read_only(&path).unwrap().replayed_commits(), 0);
+        assert!(World::invalid_checkpoints(&path).unwrap().is_empty());
     }
 }
 

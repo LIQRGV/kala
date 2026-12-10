@@ -79,6 +79,10 @@ mod txn;
 mod view;
 mod write_gate;
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use checkpoint::BaseRegistry;
+
 use crate::error::{Error, WorkInterruptReason};
 use crate::id::{AttrId, EdgeId, EntityId, IdError, MAX_NODE_TYPE, NodeTypeId};
 use crate::interval::IntervalSet;
@@ -94,10 +98,11 @@ use crate::schema::{AttrDef, Cardinality, Kind, RefDirection, Schema};
 use crate::schema::{
     AttributeOptions, MigrationOptions, MigrationReport, SchemaChange, SchemaEdit,
 };
-use crate::store::{OrderedKv, OrderedMap};
+use crate::store::{CountMap, GrownMap, GrownSet, OrderedKv, OrderedMap, PrefixVec};
 use crate::tick::{Precision, Tick};
 use crate::value::{Value, ValueType, fold_for_search};
 use crate::value_table::{ContentHash, ValueTable, fnv1a64};
+pub use checkpoint::{DeltaImage, DeltaSkip};
 pub use concurrency::{Concurrency, Finalized, FinalizedOp, IdMap, MAX_READ_KEYS, TickMoved};
 pub use index::IndexDump;
 pub(crate) use index::{Index, decode_e_row, decode_v_row, decode_vfold_row};
@@ -435,8 +440,10 @@ impl std::hash::Hasher for IdHasher {
     }
 }
 
-/// A set of entity IDs with a cheap membership test.
-type IdSet = HashSet<EntityId, std::hash::BuildHasherDefault<IdHasher>>;
+/// A set of entity IDs with a cheap membership test. Layered like the
+/// other derived tables: the IDs a checkpoint supplied are an immutable
+/// base that handles on it share.
+type IdSet = GrownSet<EntityId, std::hash::BuildHasherDefault<IdHasher>>;
 
 /// The distinct entities, values and pairs behind one attribute's
 /// [`AttrStats`]. Each distinct value is numbered once (by its `E`-key
@@ -446,8 +453,8 @@ type IdSet = HashSet<EntityId, std::hash::BuildHasherDefault<IdHasher>>;
 #[derive(Debug, Default, Clone, borsh::BorshSerialize, borsh::BorshDeserialize)]
 struct AttrCounts {
     entities: IdSet,
-    values: HashMap<Box<[u8]>, usize>,
-    pairs: HashSet<(EntityId, usize)>,
+    values: GrownMap<Box<[u8]>, usize>,
+    pairs: GrownSet<(EntityId, usize)>,
 }
 
 impl AttrCounts {

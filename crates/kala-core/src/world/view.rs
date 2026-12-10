@@ -215,19 +215,20 @@ impl View<'_> {
         if self.latest {
             return self.world.latest_tick();
         }
-        let mut remaining = self.world.indexes.tick_history.as_slice();
+        let history = &self.world.indexes.tick_history;
+        let (mut from, mut to) = (0, history.len());
         let mut best = Tick(0);
-        while !remaining.is_empty() && self.work.add(1) {
-            let mid = remaining.len() / 2;
-            let (tx, tick) = remaining[mid];
+        while from < to && self.work.add(1) {
+            let mid = from + (to - from) / 2;
+            let (tx, tick) = history[mid];
             if tx <= self.canon {
                 best = tick;
                 if tx == self.canon {
                     break;
                 }
-                remaining = &remaining[mid + 1..];
+                from = mid + 1;
             } else {
-                remaining = &remaining[..mid];
+                to = mid;
             }
         }
         best
@@ -362,7 +363,7 @@ impl View<'_> {
                 let outgoing = (!inverse)
                     .then_some(&counts.entities)
                     .into_iter()
-                    .flatten()
+                    .flat_map(|ids| ids.iter())
                     .copied()
                     .take_while(|_| self.work.id());
                 let incoming = (inverse || both)

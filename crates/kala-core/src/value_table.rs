@@ -19,10 +19,10 @@
 //! that first store each value, both by a live commit and by a replay, so a
 //! reopened world assigns exactly the references the live one did.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::key::ValueRef;
+use crate::store::GrownMap;
 
 /// The function that hashes an unindexed string's UTF-8 content into the
 /// first half of its [`ValueRef`].
@@ -43,13 +43,17 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
 
 /// Distinct unindexed string values and their references (see the module
 /// docs). Values are keyed by their full [`Value`](crate::Value) encoding.
+///
+/// Each map keeps the rows a checkpoint supplied as an immutable base (see
+/// [`GrownMap`]): handles opened from one checkpoint share them, and a
+/// clone copies only the values interned since.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ValueTable {
-    by_encoding: HashMap<Arc<[u8]>, ValueRef>,
-    by_ref: HashMap<ValueRef, Arc<[u8]>>,
+    by_encoding: GrownMap<Arc<[u8]>, ValueRef>,
+    by_ref: GrownMap<ValueRef, Arc<[u8]>>,
     /// Per content hash, the ordinal the next new value with that hash gets
     /// (`u32::MAX + 1` once every ordinal is spent, hence a u64).
-    next_ordinal: HashMap<u64, u64>,
+    next_ordinal: GrownMap<u64, u64>,
 }
 
 // Store each long string once. Loading restores the shared allocation and
@@ -62,17 +66,20 @@ impl borsh::BorshSerialize for ValueTable {
 
 impl borsh::BorshDeserialize for ValueTable {
     fn deserialize_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        use std::collections::HashMap;
         let by_ref = HashMap::<ValueRef, Arc<[u8]>>::deserialize_reader(reader)?;
-        let mut table = ValueTable {
-            by_ref,
-            ..Self::default()
-        };
-        for (&reference, encoding) in &table.by_ref {
-            table.by_encoding.insert(Arc::clone(encoding), reference);
-            let next = table.next_ordinal.entry(reference.hash).or_default();
+        let mut by_encoding = HashMap::with_capacity(by_ref.len());
+        let mut next_ordinal = HashMap::<u64, u64>::new();
+        for (&reference, encoding) in &by_ref {
+            by_encoding.insert(Arc::clone(encoding), reference);
+            let next = next_ordinal.entry(reference.hash).or_default();
             *next = (*next).max(u64::from(reference.ordinal) + 1);
         }
-        Ok(table)
+        Ok(ValueTable {
+            by_encoding: GrownMap::over(by_encoding),
+            by_ref: GrownMap::over(by_ref),
+            next_ordinal: GrownMap::over(next_ordinal),
+        })
     }
 }
 
@@ -91,6 +98,14 @@ impl ValueTable {
     /// The full encoding of the value `r` refers to, if it is in the table.
     pub(crate) fn resolve(&self, r: ValueRef) -> Option<&[u8]> {
         self.by_ref.get(&r).map(|e| &e[..])
+    }
+
+    /// Whether both tables read the same immutable base allocations.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn shares_base_with(&self, other: &Self) -> bool {
+        self.by_encoding.shares_base_with(&other.by_encoding)
+            && self.by_ref.shares_base_with(&other.by_ref)
+            && self.next_ordinal.shares_base_with(&other.next_ordinal)
     }
 
     /// The ordinal the next new value with content hash `hash` gets, as a
@@ -116,9 +131,8 @@ impl ValueTable {
         let shared: Arc<[u8]> = Arc::from(encoding);
         self.by_encoding.insert(Arc::clone(&shared), r);
         self.by_ref.insert(r, shared);
-        let next = u64::from(r.ordinal) + 1;
-        let slot = self.next_ordinal.entry(r.hash).or_insert(0);
-        *slot = (*slot).max(next);
+        let next = (u64::from(r.ordinal) + 1).max(self.next_ordinal(r.hash));
+        self.next_ordinal.insert(r.hash, next);
     }
 }
 
