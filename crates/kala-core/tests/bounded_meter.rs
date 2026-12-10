@@ -359,13 +359,14 @@ fn cancellation_covers_lazy_id_reads_and_empty_prefix_walks() {
     ));
     assert!(ids.next().is_none());
     let meter = WorkMeter::bounded(100, None);
-    limited(
+    assert!(
         w.at_canon(w.latest_tx())
             .metered(&meter)
             .attr_scan("score", Tick(0))
-            .map(|v| v.len()),
-        &meter,
+            .unwrap()
+            .is_empty()
     );
+    assert_eq!(meter.keys(), 0);
 }
 
 #[test]
@@ -469,4 +470,65 @@ fn exact_key_limit_succeeds_and_take_resets_an_interrupted_meter() {
         expected
     );
     assert_eq!(small.keys(), keys);
+}
+
+#[test]
+fn point_read_skips_revisions_at_one_tick() {
+    let mut w = world(0);
+    let e = w.create_entity("N", None).unwrap();
+    let value = Value::I64(1);
+    let original = w
+        .assert(e, "score", value.clone(), Some(Tick(-1)))
+        .unwrap()
+        .entries[0];
+    let first = w.latest_tx();
+    for n in 1..=4096 {
+        let precision = if n % 2 == 1 {
+            Precision::Day
+        } else {
+            Precision::Year
+        };
+        w.correct(
+            original,
+            Correction::Replace {
+                value: None,
+                tick: None,
+                op: None,
+                precision: Some(precision),
+            },
+        )
+        .unwrap();
+        if [1, 2, 256, 4096].contains(&n) {
+            for delta in [0, n / 2, n] {
+                let budget = (n - delta + 1).min(10);
+                let meter = WorkMeter::bounded(budget, None);
+                let view = w.at_canon(TxId(first.0 + delta)).metered(&meter);
+                assert!(view.as_of_value(e, "score", &value, Tick(-1)).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_scan_work_is_independent_of_unrelated_entities() {
+    let mut w = world(12);
+    let first = w.latest_tx();
+    let probe = |w: &World, canon| {
+        let meter = WorkMeter::bounded(128, None);
+        let view = w.at_canon(canon).metered(&meter);
+        assert_eq!(view.attr_scan("score", Tick(0)).unwrap().len(), 12);
+        let point = meter.take();
+        assert_eq!(view.history_scan("score").unwrap().len(), 12);
+        (point, meter.take())
+    };
+    let mut counts = Vec::new();
+    for _ in 0..2 {
+        let mut tx = w.begin();
+        for _ in 0..100_000 {
+            tx.create_entity("N", None).unwrap();
+        }
+        tx.commit_quiet().unwrap();
+        counts.push((probe(&w, first), probe(&w, w.latest_tx())));
+    }
+    assert_eq!(counts[0], counts[1]);
 }

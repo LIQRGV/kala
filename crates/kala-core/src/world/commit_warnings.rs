@@ -1,6 +1,34 @@
 //! Determine which cardinality overlaps a commit introduced or resolved.
 
+mod warning_cache;
 use super::*;
+pub(super) use warning_cache::WarningCache;
+
+/// Warning state captured before publication and compared after the log append.
+pub(super) enum CapturedWarnings {
+    All(OverlapsBefore),
+    Partner(Box<WarningCache>, EntityId),
+}
+
+impl CapturedWarnings {
+    pub(super) fn capture(scope: WarningScope, world: &mut World, schema_changed: bool) -> Self {
+        if !schema_changed && let Some((cache, partner)) = WarningCache::start(world, &scope) {
+            return Self::Partner(cache, partner);
+        }
+        Self::All(OverlapsBefore::capture(scope, world))
+    }
+
+    pub(super) fn warnings(self, world: &mut World) -> Warnings {
+        match self {
+            Self::All(before) => before.warnings(world),
+            Self::Partner(mut cache, partner) => {
+                let warnings = cache.finish(world, partner);
+                world.warning_cache = Some(cache);
+                warnings
+            }
+        }
+    }
+}
 
 impl Txn<'_> {
     /// Which overlap checks this commit's warnings compare before and

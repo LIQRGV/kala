@@ -202,22 +202,35 @@ fn verified_payload_from(
     log: &File,
     start: u64,
 ) -> io::Result<BufReader<io::Take<File>>> {
-    if hash_range(
-        log,
-        start,
-        h.end.checked_sub(start).ok_or(io::ErrorKind::InvalidData)?,
-        Context::new(&SHA256),
-    )? != h.journal_digest
-    {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
+    let journal_len = h.end.checked_sub(start).ok_or(io::ErrorKind::InvalidData)?;
     let offset = cache.stream_position()?;
     let len = cache
         .metadata()?
         .len()
         .checked_sub(offset)
         .ok_or(io::ErrorKind::InvalidData)?;
-    if hash_range(&cache, offset, len, payload_context(h)?)? != h.payload_digest {
+    let journal_hash = || hash_range(log, start, journal_len, Context::new(&SHA256));
+    let payload_hash = || hash_range(&cache, offset, len, payload_context(h)?);
+    // Independent file cursors. Finish both digest checks before decoding
+    // any native data, including when the journal or payload is truncated.
+    let (journal_digest, payload_digest) = if journal_len.min(len) >= 1024 * 1024 {
+        std::thread::scope(|scope| -> io::Result<_> {
+            let job = std::thread::Builder::new()
+                .name("kala-journal-digest".into())
+                .spawn_scoped(scope, journal_hash);
+            let payload = payload_hash()?;
+            let journal = match job {
+                Ok(job) => job
+                    .join()
+                    .map_err(|_| io::Error::other("journal digest worker failed"))??,
+                Err(_) => journal_hash()?,
+            };
+            Ok((journal, payload))
+        })?
+    } else {
+        (journal_hash()?, payload_hash()?)
+    };
+    if journal_digest != h.journal_digest || payload_digest != h.payload_digest {
         return Err(io::ErrorKind::InvalidData.into());
     }
     cache.seek(SeekFrom::Start(offset))?;
@@ -597,6 +610,8 @@ impl World {
             catalog,
             indexes,
             neighbor_snapshots: None,
+            warning_cache: None,
+            query_scope: Default::default(),
             journal,
             gate: WriteGate::open(),
         };

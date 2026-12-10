@@ -30,6 +30,12 @@ one builder per server process. Two worlds may build concurrently and the
 remaining worlds queue. The worker releases its read handle after publication
 and checks for commits that arrived during the build.
 
+On the 120,000-event benchmark, checkpointing a writer-only world nearly
+doubled peak process memory because the worker opened a second handle.
+One large-world trial also measured commit p95 of 8.438 ms during a delta
+checkpoint against 2.331 ms with the writer alone. These two limits remain
+open. [Measured limits and reproduction commands](research/open-performance/README.md#known-performance-limits)
+
 The first generation is full. A later worker writes a cumulative delta in the
 other slot, replacing any prior delta relative to the same base. Its size
 limit is `checkpoint-delta-percent` of the full file, including the headers

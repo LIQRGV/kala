@@ -524,7 +524,7 @@ impl Exec<'_, '_> {
             Orientation::Either => Direction::Both,
         };
         self.budget.step(1)?;
-        let found = self.read_view().neighbors(from, attr, dir, t);
+        let found = self.read_neighbors(from, attr, dir, t);
         self.charge_index_work()?;
         let found = absent_as_empty(found)?.unwrap_or_default();
         self.budget.step(found.len() as u64)?;
@@ -689,7 +689,7 @@ impl Exec<'_, '_> {
         };
         let mut values = Vec::new();
         if def.value_type == ValueType::Ref {
-            let found = self.read_view().neighbors(id, key, Direction::Out, t)?;
+            let found = self.read_neighbors(id, key, Direction::Out, t)?;
             self.charge_index_work()?;
             self.budget.charge_bytes(found.len().saturating_mul(64))?;
             values.extend(found.into_iter().map(|(e, _)| Val::Ref(e)));

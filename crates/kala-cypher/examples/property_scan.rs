@@ -66,6 +66,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 assert_eq!(result.rows.len(), expected as usize);
                 steps = usage.steps;
             }
+            if std::env::args().any(|arg| arg == "--datalog") {
+                let version = canon.replace(" CANON ", " :canon ");
+                let source =
+                    format!("[:find ?p :at 45{version} :where [?p :date ?v] [(<= ?v {cutoff})]]");
+                let plan = kala_datalog::prepare(&w, &source)?.plan;
+                let (rows, usage) = run_with(&w, &plan, &Params::new(), RunOptions::default())?;
+                assert_eq!(rows.rows.len(), expected as usize);
+                eprintln!("datalog,{case},{canon},{},{expected}", usage.steps);
+            }
             times.sort();
             println!(
                 "{case},{},{},{},{steps},{expected},{write}",

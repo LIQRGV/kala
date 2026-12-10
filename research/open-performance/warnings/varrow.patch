@@ -1,0 +1,65 @@
+diff --git a/crates/kala-core/examples/cold_open.rs b/crates/kala-core/examples/cold_open.rs
+index 74fc69c..bd0cdd4 100644
+--- a/crates/kala-core/examples/cold_open.rs
++++ b/crates/kala-core/examples/cold_open.rs
+@@ -111,6 +111,11 @@ fn sample(path: &Path, size: &str, run: &str) -> Result<()> {
+ 
+ fn main() -> Result<()> {
+     let args: Vec<_> = std::env::args().skip(1).collect();
++    if args == ["--varrow-warnings"] {
++        let world = kala_fixture::load_fixture(include_str!("../tests/fixtures/varrow.yaml"))?;
++        assert_eq!(world.latest_tx(), TxId(12));
++        return Ok(());
++    }
+     let large = match args.as_slice() {
+         [flag] if flag == "--checkpoint-baseline" => return comparison::run(false),
+         [flag] if flag == "--checkpoint-comparison" => return comparison::run(true),
+diff --git a/crates/kala-core/src/world/commit_warnings.rs b/crates/kala-core/src/world/commit_warnings.rs
+index 1a60689..7e8d75a 100644
+--- a/crates/kala-core/src/world/commit_warnings.rs
++++ b/crates/kala-core/src/world/commit_warnings.rs
+@@ -15,6 +15,7 @@ impl CapturedWarnings {
+         if !schema_changed && let Some((cache, partner)) = WarningCache::start(world, &scope) {
+             return Self::Partner(cache, partner);
+         }
++        eprintln!("trace,{},ordinary", world.latest_tx().0+1);
+         Self::All(OverlapsBefore::capture(scope, world))
+     }
+ 
+diff --git a/crates/kala-core/src/world/commit_warnings/warning_cache.rs b/crates/kala-core/src/world/commit_warnings/warning_cache.rs
+index 2925918..90e803a 100644
+--- a/crates/kala-core/src/world/commit_warnings/warning_cache.rs
++++ b/crates/kala-core/src/world/commit_warnings/warning_cache.rs
+@@ -84,8 +84,10 @@ impl WarningCache {
+             .as_ref()
+             .is_some_and(|c| (c.entity, c.attr, c.canon) == (entity, attr, canon))
+         {
++            eprintln!("trace,{},hit",canon.0+1);
+             return Some((world.warning_cache.take()?, partner));
+         }
++        eprintln!("trace,{},miss",canon.0+1);
+         let mut cache = Box::new(Self {
+             entity,
+             attr,
+diff --git a/crates/kala-fixture/src/apply.rs b/crates/kala-fixture/src/apply.rs
+index e6cb2ac..f1617f9 100644
+--- a/crates/kala-fixture/src/apply.rs
++++ b/crates/kala-fixture/src/apply.rs
+@@ -48,7 +48,7 @@ pub(super) fn run(plan: &Plan, world: &mut World) -> Result<(), FixtureError> {
+             r.handles.insert(h.clone(), id);
+         }
+     }
+-    tx.commit_quiet().map_err(|e| store(None, e))?;
++    tx.commit().map_err(|e| store(None, e))?;
+     for t in &plan.txns {
+         r.txn(world, t)?;
+     }
+@@ -68,7 +68,7 @@ impl Runner<'_> {
+             stored.push(s);
+         }
+         let last = t.ops.last().map(|(at, _)| at.clone());
+-        let res = tx.commit_quiet().map_err(|e| store(last.clone(), e))?;
++        let res = tx.commit().map_err(|e| store(last.clone(), e))?;
+         // Entries are listed in write order, `changed` per op.
+         let mut next = res.entries.iter();
+         for (changed, label) in stored {

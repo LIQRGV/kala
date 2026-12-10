@@ -408,3 +408,19 @@ fn historical_type_label_falls_back_to_stored_label() {
             .is_empty()
     );
 }
+
+#[test]
+fn dense_attribute_uses_value_seek_only_for_a_narrow_literal_range() {
+    let w = ring();
+    for (predicate, seek) in [("p.id <= 2", true), ("p.id <= 63", false)] {
+        let q = format!("MATCH (p:Person) WHERE {predicate} RETURN p");
+        assert_eq!(
+            kala_cypher::prepare(&w, &q)
+                .unwrap()
+                .plan
+                .explain(&w)
+                .contains("via value index <="),
+            seek
+        );
+    }
+}

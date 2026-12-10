@@ -44,15 +44,9 @@ fn wide_world() -> World {
 const SCAN: &str = "[:find ?e ?v :where [?e :rare ?v]]";
 
 #[test]
-fn scan_over_many_defined_ids_exhausts_a_small_step_budget() {
+fn scan_skips_unrelated_ids_under_a_small_step_budget() {
     let w = wide_world();
-    match go(&w, SCAN, &steps(1_000)) {
-        Err(QueryError::StepBudget { limit: 1_000 }) => {}
-        other => panic!(
-            "scan visits ~20,000 IDs; expected StepBudget under 1,000 steps, got {:?}",
-            other.map(|r| r.rows)
-        ),
-    }
+    assert_eq!(go(&w, SCAN, &steps(1_000)).unwrap().rows.len(), 1);
 }
 
 #[test]

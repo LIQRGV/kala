@@ -2710,6 +2710,16 @@ fn run(batch1: Vec<TxnSpec>, batch2: Vec<TxnSpec>) {
 fn run_with(batch1: Vec<TxnSpec>, batch2: Vec<TxnSpec>, extra_canons: Vec<u64>) {
     let mut sys = setup();
     sys.extra_canons = extra_canons;
+    // Keep the preparation across the same random commits checked by the
+    // naive model. Its graph comparison probes both sides of each event.
+    let choice = sys.extra_canons.first().copied().unwrap_or(0);
+    let entity = sys.real[&sys.m.ents[choice as usize % sys.m.ents.len()].0];
+    let attr = ATTRS[(choice % 2) as usize].name;
+    let direction = [Direction::Both, Direction::In, Direction::Out][(choice % 3) as usize];
+    let ticks = [Tick(-4), Tick(0), Tick(5), Tick(10 + (choice % 8) as i64)];
+    sys.w()
+        .prepare_neighbor_snapshots(entity, attr, direction, &ticks)
+        .unwrap();
     sys.compare_all("setup");
     for (i, s) in batch1.iter().enumerate() {
         let label = format!("b1 txn#{i} {:?}", s.mode);
@@ -2724,6 +2734,9 @@ fn run_with(batch1: Vec<TxnSpec>, batch2: Vec<TxnSpec>, extra_canons: Vec<u64>) 
     sys.check_doctor("end of batch 1, older canon", mid);
     sys.reopen();
     sys.compare_all("after reopen 1");
+    sys.w()
+        .prepare_neighbor_snapshots(entity, attr, direction, &ticks)
+        .unwrap();
     sys.check_doctor("after reopen 1", None);
     for (i, s) in batch2.iter().enumerate() {
         let label = format!("b2 txn#{i} {:?}", s.mode);

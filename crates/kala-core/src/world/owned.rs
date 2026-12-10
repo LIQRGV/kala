@@ -133,6 +133,8 @@ impl World {
             indexes: self.indexes.clone(),
             // Private edits share one provisional tx until commit.
             neighbor_snapshots: None,
+            warning_cache: None,
+            query_scope: Default::default(),
             journal: self.journal.detached(),
             gate: WriteGate::read_only(Default::default()),
         }

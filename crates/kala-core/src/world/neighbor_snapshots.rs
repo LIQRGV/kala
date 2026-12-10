@@ -297,6 +297,10 @@ impl World {
     /// Release this handle's optional adjacency snapshots.
     pub fn clear_neighbor_snapshots(&mut self) {
         self.neighbor_snapshots = None;
+        *self
+            .query_scope
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -348,9 +352,234 @@ impl View<'_> {
     }
 }
 
+/// A disposable adjacency scope pinned to one execution's world and canon.
+/// The ordinary neighbor reader handles retirements, direction and edge identity.
+pub struct QueryNeighborSnapshots<'w> {
+    base: MeteredView<'w>,
+    slot: std::sync::MutexGuard<'w, Option<CachedScope>>,
+}
+
+#[derive(Debug)]
+pub(super) struct CachedScope {
+    pub(super) canon: Option<TxId>,
+    scope: Prepared,
+}
+
+impl QueryNeighborSnapshots<'_> {
+    /// Conservative allocation allowance for the capped facts, events and anchors.
+    pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+    pub fn view(&self) -> MeteredView<'_> {
+        MeteredView {
+            view: View {
+                prepared: self.slot.as_ref().map(|cached| &cached.scope),
+                ..self.base.view
+            },
+        }
+    }
+}
+
+impl<'w> MeteredView<'w> {
+    /// Borrow an already prepared scope for this world and canon. A concurrent
+    /// user keeps its scope; other queries continue on the ordinary indexes.
+    pub fn cached_neighbor_snapshots(
+        &self,
+        entity: EntityId,
+        name: &str,
+        dir: Direction,
+    ) -> Option<QueryNeighborSnapshots<'w>> {
+        let view = self.view;
+        if view.prepared.is_some() || view.world.journal.transaction_context.is_some() {
+            return None;
+        }
+        let slot = view.world.query_scope.try_lock().ok()?;
+        let cache = slot.as_ref()?;
+        let scope = &cache.scope;
+        if cache.canon != Some(view.canon) || scope.entity != entity {
+            return None;
+        }
+        let (attr, dir) = view.neighbor_direction(entity, name, dir).ok()?;
+        if attr != scope.attr
+            || (dir.reads_in() && scope.incoming.is_none())
+            || (dir.reads_out() && scope.out.is_none())
+        {
+            return None;
+        }
+        Some(QueryNeighborSnapshots { base: *self, slot })
+    }
+
+    /// Prepare one repeatedly enumerated directed endpoint. Limit temporary and
+    /// retained allocations even when its complete history would be very large.
+    pub fn query_neighbor_snapshots(
+        &self,
+        entity: EntityId,
+        name: &str,
+        dir: Direction,
+    ) -> Result<Option<QueryNeighborSnapshots<'w>>, Error> {
+        const LIMIT: usize = 4096;
+        let view = self.view;
+        let (attr, dir) = view.neighbor_direction(entity, name, dir)?;
+        if dir == Direction::Both || view.prepared.is_some() {
+            return Ok(None);
+        }
+        if view.world.journal.transaction_context.is_some() {
+            return Ok(None);
+        }
+        let Ok(mut slot) = view.world.query_scope.try_lock() else {
+            return Ok(None);
+        };
+        // Drop the previous scope before allocating its replacement.
+        *slot = None;
+        let ix = &view.world.indexes;
+        let outgoing = dir == Direction::Out;
+        let (index, prefix) = if outgoing {
+            (&ix.e_index, key::e_attr_prefix(entity, attr))
+        } else {
+            (&ix.r_index, key::r_attr_prefix(entity, attr))
+        };
+        let count = under(index, &prefix, view.work).take(LIMIT + 1).count();
+        view.work.finish(Ok(()))?;
+        if !(64..=LIMIT).contains(&count) {
+            return Ok(None);
+        }
+        let mut facts: Vec<_> = if outgoing {
+            view.e_current(&prefix)
+                .into_iter()
+                .filter_map(|(t, v, op, _)| match Value::decode(v).ok()? {
+                    Value::Ref(p) => Some((t, p, op)),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            view.r_current(entity, attr)
+                .into_iter()
+                .map(|(p, t, op, _)| (t, p, op))
+                .collect()
+        };
+        view.work.finish(Ok(()))?;
+        if facts.is_empty() {
+            return Ok(None);
+        }
+        facts.sort_unstable_by_key(|f| f.0);
+        let mut members = BTreeSet::new();
+        let mut peak_members = 0;
+        for &(_, partner, op) in &facts {
+            match op {
+                Op::Assert => {
+                    members.insert(partner);
+                }
+                Op::Retract => {
+                    members.remove(&partner);
+                }
+            }
+            peak_members = peak_members.max(members.len());
+        }
+        // Denser timelines need fewer anchors to respect the same space cap.
+        // Include per-anchor overhead even for empty or single-member sets.
+        let anchors = (24_576 / (peak_members + 16)).clamp(2, 512);
+        let mut ticks: Vec<_> = (0..anchors)
+            .map(|i| facts[i * (facts.len() - 1) / (anchors - 1)].0)
+            .collect();
+        ticks.dedup();
+        let timeline = Timeline::build(&ticks, view.canon, facts);
+        let (out, incoming) = if outgoing {
+            (Some(timeline), None)
+        } else {
+            (None, Some(timeline))
+        };
+        *slot = Some(CachedScope {
+            canon: Some(view.canon),
+            scope: Prepared {
+                entity,
+                attr,
+                out,
+                incoming,
+            },
+        });
+        Ok(Some(QueryNeighborSnapshots { base: *self, slot }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrections_patch_prepared_reads_and_repreparation_discards_old_dates() {
+        let schema = Schema::new().node_type("N").attribute(
+            AttrDef::new("visits", ValueType::Ref, Kind::State, Cardinality::Many).directed(),
+        );
+        let mut world = World::in_memory(schema).unwrap();
+        let from = world.create_entity("N", None).unwrap();
+        let to = world.create_entity("N", None).unwrap();
+        let initial = world.latest_tx();
+        let fact = world
+            .assert(from, "visits", Value::Ref(to), Some(Tick(1)))
+            .unwrap()
+            .entries[0];
+        let ticks = [Tick(0), Tick(16), Tick(33)];
+        world
+            .prepare_neighbor_snapshots(from, "visits", Direction::Out, &ticks)
+            .unwrap();
+        let attr = world.catalog.attr_by_name["visits"];
+        let mut prepared = 0;
+        let mut fallback = 0;
+        let mut patches = 0;
+        for date in 2..=32 {
+            world
+                .correct(
+                    fact,
+                    Correction::Replace {
+                        tick: Some(Tick(date)),
+                        op: None,
+                        value: None,
+                        precision: None,
+                    },
+                )
+                .unwrap();
+            let tx = world.latest_tx();
+            let timeline = world
+                .neighbor_snapshots
+                .as_ref()
+                .unwrap()
+                .out
+                .as_ref()
+                .unwrap();
+            patches += usize::from(timeline.anchors[1].since == tx);
+            for canon in [tx, initial] {
+                let mut members = Vec::new();
+                if world.at_canon(canon).prepared_partners(
+                    from,
+                    attr,
+                    Direction::Out,
+                    ticks[1],
+                    |p| members.push(p),
+                ) {
+                    prepared += 1;
+                    assert_eq!(members.contains(&to), date <= 16);
+                } else {
+                    fallback += 1;
+                    assert_eq!(canon, initial);
+                }
+            }
+        }
+        assert_eq!((prepared, fallback, patches), (31, 31, 1));
+        let events = |w: &World| {
+            w.neighbor_snapshots
+                .as_ref()
+                .unwrap()
+                .out
+                .as_ref()
+                .unwrap()
+                .events
+                .len()
+        };
+        assert_eq!(events(&world), 32);
+        world
+            .prepare_neighbor_snapshots(from, "visits", Direction::Out, &ticks)
+            .unwrap();
+        assert_eq!(events(&world), 1);
+    }
 
     #[test]
     fn moving_a_departure_probes_only_the_changed_snapshot_and_the_first_agreement() {

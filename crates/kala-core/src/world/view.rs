@@ -345,6 +345,39 @@ impl View<'_> {
         out
     }
 
+    // The planner already retains every stored subject and distinct value,
+    // even after a correction. A ref value is the subject of an inverse scan.
+    fn attribute_subjects(
+        &self,
+        attr: AttrId,
+        inverse: bool,
+    ) -> impl Iterator<Item = EntityId> + '_ {
+        let both = self.world.catalog.is_bidirectional(attr);
+        self.world
+            .indexes
+            .attr_counts
+            .get(&attr)
+            .into_iter()
+            .flat_map(move |counts| {
+                let outgoing = (!inverse)
+                    .then_some(&counts.entities)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .take_while(|_| self.work.id());
+                let incoming = (inverse || both)
+                    .then_some(&counts.values)
+                    .into_iter()
+                    .flat_map(|v| v.keys())
+                    .take_while(|_| self.work.id())
+                    .filter_map(move |value| match Value::decode(value).ok()? {
+                        Value::Ref(id) if inverse || !counts.entities.contains(&id) => Some(id),
+                        _ => None,
+                    });
+                outgoing.chain(incoming)
+            })
+    }
+
     /// Every `(entity, value)` pair of `attr` that holds at tick `t` in this
     /// canon: the pairs whose latest op with tick `<= t` is an assert, with
     /// corrections honoured exactly as in [`View::as_of`] (it is the same
@@ -358,11 +391,8 @@ impl View<'_> {
     ///   attribute's pairs swapped, `(child, parent)`, read through `R`.
     /// - Unindexed string attributes return their full values.
     ///
-    /// Cost: one `E` (or `R`) prefix seek per defined entity and edge ID,
-    /// plus one seek per distinct value each has ever had for `attr`: linear
-    /// in the world's ID count even for a rare attribute. Fine for
-    /// milestone 0's small worlds; an attribute-first index would make it
-    /// proportional to the attribute's own histories.
+    /// Visits historical carriers of this attribute, including incoming
+    /// endpoints for inverse and bidirectional scans.
     ///
     /// Fails with [`Error::UnknownAttribute`] for a name that is neither an
     /// attribute nor an inverse name.
@@ -372,16 +402,12 @@ impl View<'_> {
         let mut out = Vec::new();
         if let Some(&attr_id) = world.catalog.attr_by_name.get(attr) {
             self.require_definition(attr_id)?;
-            // IDs ascend and each entity's values come sorted, so `out` is
-            // sorted and duplicate-free as built.
-            for id in world.catalog.defined_ids() {
-                if !self.work.id() {
-                    break;
-                }
+            for id in self.attribute_subjects(attr_id, false) {
                 for v in self.values_holding(id, attr_id, t) {
                     out.push((id, v));
                 }
             }
+            out.sort_unstable();
             return Ok(out);
         }
         let &attr_id = world
@@ -395,16 +421,12 @@ impl View<'_> {
         }
         // Inverse names belong to directed attributes only, so each stored
         // pair `source -> id` is read once, from `R|id|attr|`.
-        for id in world.catalog.defined_ids() {
-            if !self.work.id() {
-                break;
-            }
-            let start = out.len();
+        for id in self.attribute_subjects(attr_id, true) {
             self.for_each_partner_holding(id, attr_id, false, true, t, |source| {
                 out.push((id, Value::Ref(source)));
             });
-            out[start..].sort_unstable();
         }
+        out.sort_unstable();
         Ok(out)
     }
 
@@ -1208,10 +1230,8 @@ impl View<'_> {
     /// pointing at it, with `Ref(source)` as value (as [`View::attr_scan`]
     /// lists `(child, parent)`).
     ///
-    /// Cost: one `E` (or `R`) prefix seek per defined ID (plus one `R` seek
-    /// for a bidirectional attribute), and a walk over each ID's own keys:
-    /// linear in the world's ID count even for a rare attribute, like
-    /// [`View::attr_scan`]. Fails with [`Error::UnknownAttribute`] for a
+    /// Visits the same historical carriers as [`View::attr_scan`].
+    /// Fails with [`Error::UnknownAttribute`] for a
     /// name that is neither an attribute nor an inverse name.
     pub fn history_scan(&self, attr: &str) -> Result<Vec<(EntityId, Change)>, Error> {
         self.resolve_attribute(attr)?;
@@ -1232,10 +1252,7 @@ impl View<'_> {
             return Err(Error::UnknownAttribute(attr.into()));
         }
         let mut out = Vec::new();
-        for id in world.catalog.defined_ids() {
-            if !self.work.id() {
-                break;
-            }
+        for id in self.attribute_subjects(attr_id, inverse) {
             if !self.id_visible(id) {
                 continue;
             }
@@ -1246,6 +1263,8 @@ impl View<'_> {
             };
             out.extend(changes.into_iter().map(|c| (id, c)));
         }
+        // Preserve each subject's existing (tick, encoded value) order.
+        out.sort_by_key(|(id, _)| *id);
         Ok(out)
     }
 
@@ -1420,7 +1439,7 @@ impl View<'_> {
 
     /// Whether `side` of `attr` is labelled cardinality one on a state
     /// attribute, i.e. has overlaps to check.
-    fn is_checked(&self, attr: AttrId, side: Side) -> bool {
+    pub(super) fn is_checked(&self, attr: AttrId, side: Side) -> bool {
         let Some(def) = self.definition(attr) else {
             return false;
         };

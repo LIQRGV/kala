@@ -1,6 +1,6 @@
 //! Publish a staged transaction and report the overlaps changed by its commit.
 
-use super::commit_warnings::OverlapsBefore;
+use super::commit_warnings::CapturedWarnings;
 use super::*;
 
 impl Txn<'_> {
@@ -172,12 +172,13 @@ impl Txn<'_> {
         let latest_tick_moved = self.tick_moved(&self.s.ops);
         let encoded = self.encode_ordered()?;
         let scope = self.warning_scope(warn);
+        let schema_changed = self.s.schema_before.is_some();
         // The staged schema edits were applied provisionally; the world is
         // the committed one again until the log has the transaction.
         if let Some(before) = self.s.schema_before.take() {
             before.restore(&mut self.world.catalog);
         }
-        let before = OverlapsBefore::capture(scope, self.world);
+        let before = CapturedWarnings::capture(scope, self.world, schema_changed);
         self.check_deadline()?;
         self.world.journal.append(held.as_ref(), &encoded)?;
         // A group holds its outer lock and keeps this copy private until sync.

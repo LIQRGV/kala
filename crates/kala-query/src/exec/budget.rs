@@ -49,7 +49,7 @@ pub(super) struct Budget<'a> {
     pub(super) cmp: CmpWork,
     /// The per-row read memo, its bytes included in `bytes`. Held here so a
     /// charge that would exceed the budget can drop it first.
-    pub(super) memo: Memo,
+    pub(super) memo: Memo<'a>,
     pub(super) limits: Limits,
 }
 
@@ -99,6 +99,12 @@ impl<'a> Budget<'a> {
             });
         }
         Ok(())
+    }
+
+    pub(super) fn keep_neighbors(&mut self, scope: kala_core::QueryNeighborSnapshots<'a>) {
+        if self.charge_memo(kala_core::QueryNeighborSnapshots::MAX_BYTES) {
+            self.memo.neighbors = Some(scope);
+        }
     }
 
     /// Drops the whole memo and releases its bytes. Deterministic: whether
@@ -207,7 +213,8 @@ impl<'a> Budget<'a> {
 /// and dropped whole when the budget needs the room ([`Budget::evict_memo`]),
 /// so it never makes a query fail.
 #[derive(Default)]
-pub(super) struct Memo {
+pub(super) struct Memo<'a> {
+    pub(super) neighbors: Option<kala_core::QueryNeighborSnapshots<'a>>,
     /// Keyed by attribute name as written, so a lookup needn't allocate.
     attrs: HashMap<String, AttrMemo>,
     /// Bytes charged for everything in `attrs`.

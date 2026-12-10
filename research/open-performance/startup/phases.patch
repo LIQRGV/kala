@@ -1,0 +1,55 @@
+diff --git a/crates/kala-core/src/world/checkpoint.rs b/crates/kala-core/src/world/checkpoint.rs
+index 9ff5b6b..783f1bc 100644
+--- a/crates/kala-core/src/world/checkpoint.rs
++++ b/crates/kala-core/src/world/checkpoint.rs
+@@ -161,9 +161,13 @@ fn hash_range(
+ ) -> io::Result<[u8; 32]> {
+     file.seek(SeekFrom::Start(offset))?;
+     let mut source = file.take(len);
++    let mut read_us = std::time::Duration::ZERO;
++    let start = std::time::Instant::now();
+     let mut buf = [0; 32768];
+     loop {
++        let before_read = std::time::Instant::now();
+         let n = source.read(&mut buf)?;
++        read_us += before_read.elapsed();
+         if n == 0 {
+             break;
+         }
+@@ -172,7 +176,9 @@ fn hash_range(
+     if source.limit() != 0 {
+         return Err(io::ErrorKind::UnexpectedEof.into());
+     }
+-    Ok(checksum(context))
++    let hash = checksum(context);
++    eprintln!("hash,{offset},{},{},{}",len,start.elapsed().as_micros(),read_us.as_micros());
++    Ok(hash)
+ }
+ 
+ struct HashWriter<W> {
+@@ -586,11 +592,20 @@ impl World {
+             return None;
+         }
+         let bytes = f.metadata().ok()?.len();
+-        let Ok((catalog, indexes, chains, entries)) = verified_payload(f, h, file)
+-            .and_then(|mut source| borsh::from_reader::<_, Snapshot>(&mut source))
+-        else {
+-            return None;
+-        };
++        let start = std::time::Instant::now();
++        let mut source = verified_payload(f, h, file).ok()?;
++        let verify = start.elapsed();
++        let t = std::time::Instant::now();
++        let catalog = Catalog::deserialize_reader(&mut source).ok()?;
++        let catalog_us = t.elapsed();
++        let t = std::time::Instant::now();
++        let indexes = Indexes::deserialize_reader(&mut source).ok()?;
++        let index_us = t.elapsed();
++        let t = std::time::Instant::now();
++        let chains = HashMap::<EntryId, Chain>::deserialize_reader(&mut source).ok()?;
++        let entries = Vec::<EntryInfo>::deserialize_reader(&mut source).ok()?;
++        if source.read(&mut [0u8]).ok()? != 0 { return None; }
++        eprintln!("phases,{},{},{},{}", verify.as_micros(),catalog_us.as_micros(),index_us.as_micros(),t.elapsed().as_micros());
+         if entries.len() as u64 != h.entry_count || !entries.last().is_some_and(|e|
+                 e.id.0 == h.entry_count && e.tx == h.tx && matches!(e.body, EntryBody::Commit {tx,checksum} if tx == h.tx && checksum == h.chain)) {
+                 return None;

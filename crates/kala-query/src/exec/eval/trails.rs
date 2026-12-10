@@ -233,7 +233,7 @@ impl Exec<'_, '_> {
             }
             if depth < *max && typed {
                 self.budget.step(1)?;
-                let found = self.read_view().neighbors(from, attr, dir, t)?;
+                let found = self.read_neighbors(from, attr, dir, t)?;
                 self.charge_index_work()?;
                 self.budget.step(found.len() as u64)?;
                 let bytes = 64 + found.len().saturating_mul(32);

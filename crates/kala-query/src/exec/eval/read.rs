@@ -151,7 +151,7 @@ impl Exec<'_, '_> {
     /// `e` paired with every entity the inverse name `name` gives it at `t`
     /// (`[e child_of x]`: one `neighbors` read).
     fn sources_at(&mut self, e: EntityId, name: &str, t: Tick) -> Result<Pairs, QueryError> {
-        let ns = self.read_view().neighbors(e, name, Direction::Out, t);
+        let ns = self.read_neighbors(e, name, Direction::Out, t);
         self.charge_index_work()?;
         Ok(absent_as_empty(ns)?
             .unwrap_or_default()
@@ -192,7 +192,7 @@ impl Exec<'_, '_> {
         name: &str,
         t: Tick,
     ) -> Result<Pairs, QueryError> {
-        let ns = self.read_view().neighbors(y, name, Direction::In, t);
+        let ns = self.read_neighbors(y, name, Direction::In, t);
         self.charge_index_work()?;
         Ok(absent_as_empty(ns)?
             .unwrap_or_default()
