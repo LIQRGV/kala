@@ -870,3 +870,114 @@ fn a_transaction_that_staged_nothing_commits_without_writing() {
     assert_eq!(bytes(&sd.path), before);
     assert_eq!(w.latest_tx(), TxId(1));
 }
+
+#[test]
+fn read_view_isolates_creates_handles_edges_and_restores_in_place_writes_after_rollback_and_commit()
+{
+    let mut sd = seeded();
+    let c = sd.c;
+    // Build a multi-tx tail with an unindexed string, handles, and edges.
+    let mut t = sd.w.begin();
+    t.declare_attribute(
+        AttrDef::new("note", ValueType::Str, Kind::State, Cardinality::One).unindexed(),
+    )
+    .unwrap();
+    t.commit().unwrap();
+    let e_pre =
+        sd.w.assert(
+            c.edwin,
+            "note",
+            s("pre-existing long note"),
+            Some(Tick(100)),
+        )
+        .unwrap()
+        .entries[0];
+    let pre_tx = sd.w.latest_tx();
+
+    // First OwnedTxn creates entities, handles, edges, updates scalar, and corrects an entry,
+    // calls read_view() multiple times, then rolls back.
+    let mut owned = sd.w.into_transaction();
+    let mira = owned.with(|t| {
+        let mira = t.create_entity("CHARACTER", Some("mira")).unwrap();
+        t.assert(mira, "located_in", Value::Ref(c.varrow), Some(Tick(200)))
+            .unwrap();
+        t.assert(mira, "note", s("staged note"), Some(Tick(200)))
+            .unwrap();
+        t.correct(e_pre, Correction::Delete).unwrap();
+        mira
+    });
+    let view1 = owned.read_view().unwrap();
+    assert_eq!(view1.entity_by_handle("mira"), Some(mira));
+    assert_eq!(view1.handle_of(mira), Some("mira"));
+    let edge = view1.edge_id(mira, "located_in", c.varrow).unwrap();
+    assert_eq!(
+        view1.edge(edge),
+        Some((mira, "located_in".into(), c.varrow))
+    );
+    assert_eq!(
+        view1.as_of(mira, "note", far()).unwrap(),
+        vec![s("staged note")]
+    );
+    assert!(view1.as_of(c.edwin, "note", far()).unwrap().is_empty());
+    assert_eq!(
+        view1
+            .at_canon(pre_tx)
+            .as_of(c.edwin, "note", far())
+            .unwrap(),
+        vec![s("pre-existing long note")]
+    );
+    // The underlying committed snapshot stays isolated from the staged view.
+    assert_eq!(owned.world().entity_by_handle("mira"), None);
+    assert!(
+        owned
+            .world()
+            .edge_id(mira, "located_in", c.varrow)
+            .is_none()
+    );
+
+    // Staging more writes and taking another read_view reflects both edits.
+    owned.with(|t| {
+        t.assert(c.greg, "tag", s("extra"), Some(Tick(201)))
+            .unwrap();
+    });
+    let view2 = owned.read_view().unwrap();
+    assert_eq!(view2.as_of(c.greg, "tag", far()).unwrap(), vec![s("extra")]);
+    assert_eq!(view2.entity_by_handle("mira"), Some(mira));
+
+    let w = owned.rollback();
+    assert_eq!(w.latest_tx(), pre_tx);
+    assert_eq!(w.entity_by_handle("mira"), None);
+    assert!(w.edge(edge).is_none());
+    assert_eq!(
+        w.as_of(c.edwin, "note", far()).unwrap(),
+        vec![s("pre-existing long note")]
+    );
+
+    // Subsequent writes and commits work cleanly (including reusing the handle)
+    // once the forked view has been dropped.
+    let mut owned = w.into_transaction();
+    let mira2 = owned.with(|t| {
+        let mira2 = t.create_entity("CHARACTER", Some("mira")).unwrap();
+        t.assert(mira2, "located_in", Value::Ref(c.ashford), Some(Tick(210)))
+            .unwrap();
+        mira2
+    });
+    let view3 = owned.read_view().unwrap();
+    assert_eq!(view3.entity_by_handle("mira"), Some(mira2));
+    let (mut w, res) = owned.commit();
+    assert!(res.unwrap().committed);
+    assert_eq!(w.entity_by_handle("mira"), Some(mira2));
+    assert_eq!(w.handle_of(mira2), Some("mira"));
+    assert_eq!(
+        w.as_of(mira2, "located_in", far()).unwrap(),
+        vec![Value::Ref(c.ashford)]
+    );
+    // Further in-place mutations on `w` remain isolated and persist properly.
+    w.assert(mira2, "tag", s("post-commit"), Some(Tick(220)))
+        .unwrap();
+    assert_eq!(
+        w.as_of(mira2, "tag", far()).unwrap(),
+        vec![s("post-commit")]
+    );
+    clean(&w, &sd.path);
+}

@@ -84,6 +84,16 @@ impl borsh::BorshDeserialize for ValueTable {
 }
 
 impl ValueTable {
+    /// Shares all already-interned encodings behind frozen `Arc` bases while
+    /// keeping new inserts isolated to each fork.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            by_encoding: self.by_encoding.fork(),
+            by_ref: self.by_ref.fork(),
+            next_ordinal: self.next_ordinal.fork(),
+        }
+    }
+
     /// Whether the table holds no value.
     pub(crate) fn is_empty(&self) -> bool {
         self.by_ref.is_empty()

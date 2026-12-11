@@ -15,9 +15,9 @@ pub(super) struct Catalog {
     /// Indexed by `NodeTypeId.0`.
     pub(super) node_types: Vec<NodeType>,
     pub(super) node_type_by_name: HashMap<String, NodeTypeId>,
-    pub(super) entity_by_handle: HashMap<String, EntityId>,
+    pub(super) entity_by_handle: GrownMap<String, EntityId>,
     /// The reverse of `entity_by_handle`, for [`World::handle_of`].
-    pub(super) handle_by_entity: HashMap<EntityId, String>,
+    pub(super) handle_by_entity: GrownMap<EntityId, String>,
     /// Indexed by `AttrId.0`.
     pub(super) attributes: Vec<AttrDef>,
     pub(super) attribute_history: Vec<Vec<(TxId, AttrDef)>>,
@@ -30,11 +30,11 @@ pub(super) struct Catalog {
     pub(super) inverse_by_name: HashMap<String, AttrId>,
     /// Interned edges: entry `i` is the triple of the edge with seq `i + 1`
     /// (edge sequences are assigned without gaps).
-    pub(super) edges: Vec<Triple>,
+    pub(super) edges: PrefixVec<Triple>,
     /// The transaction that defined each edge, parallel to `edges` (so
     /// ascending): what [`View::edge`] checks against its canon.
-    pub(super) edges_defined_in: Vec<TxId>,
-    pub(super) edge_by_triple: HashMap<Triple, EdgeId>,
+    pub(super) edges_defined_in: PrefixVec<TxId>,
+    pub(super) edge_by_triple: GrownMap<Triple, EdgeId>,
 }
 
 /// The name tables of a genesis schema's attributes: attribute name -> ID
@@ -42,6 +42,26 @@ pub(super) struct Catalog {
 type AttrNames = (HashMap<String, AttrId>, HashMap<String, AttrId>);
 
 impl Catalog {
+    /// Shares entity/edge/handle collections behind frozen `Arc` bases while
+    /// cloning the small schema tables.
+    pub(super) fn fork(&self) -> Self {
+        Catalog {
+            node_types: self.node_types.iter().map(NodeType::fork).collect(),
+            node_type_by_name: self.node_type_by_name.clone(),
+            entity_by_handle: self.entity_by_handle.fork(),
+            handle_by_entity: self.handle_by_entity.fork(),
+            attributes: self.attributes.clone(),
+            attribute_history: self.attribute_history.clone(),
+            node_origins: self.node_origins.clone(),
+            settings: self.settings.clone(),
+            attr_by_name: self.attr_by_name.clone(),
+            inverse_by_name: self.inverse_by_name.clone(),
+            edges: self.edges.fork(),
+            edges_defined_in: self.edges_defined_in.fork(),
+            edge_by_triple: self.edge_by_triple.fork(),
+        }
+    }
+
     pub(super) fn is_system(&self) -> bool {
         self.node_type_by_name.contains_key(crate::SYSTEM_NODE_TYPE)
     }
@@ -58,17 +78,17 @@ impl Catalog {
         Ok(Catalog {
             node_types,
             node_type_by_name,
-            entity_by_handle: HashMap::new(),
-            handle_by_entity: HashMap::new(),
+            entity_by_handle: GrownMap::default(),
+            handle_by_entity: GrownMap::default(),
             attributes: defs.to_vec(),
             attribute_history: defs.iter().map(|d| vec![(TxId(0), d.clone())]).collect(),
             node_origins: names.iter().map(|_| vec![(TxId(0), false)]).collect(),
             settings: Vec::new(),
             attr_by_name,
             inverse_by_name,
-            edges: Vec::new(),
-            edges_defined_in: Vec::new(),
-            edge_by_triple: HashMap::new(),
+            edges: PrefixVec::default(),
+            edges_defined_in: PrefixVec::default(),
+            edge_by_triple: GrownMap::default(),
         })
     }
 
@@ -166,7 +186,7 @@ fn genesis_node_types(
         }
         node_types.push(NodeType {
             name: name.clone(),
-            defined_in: Vec::new(),
+            defined_in: PrefixVec::default(),
         });
     }
     Ok((node_types, node_type_by_name))

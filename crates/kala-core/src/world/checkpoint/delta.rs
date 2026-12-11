@@ -8,7 +8,7 @@ type Changes<V> = BTreeMap<Vec<u8>, Option<V>>;
 
 fn overlay<V>(map: &OrderedMap<V>) -> Option<(usize, &Changes<V>)> {
     match map {
-        OrderedMap::Layered { len, changes, .. } => Some((*len, changes)),
+        OrderedMap::Layered { len, changes, .. } => Some((*len, changes.as_ref())),
         _ => None,
     }
 }
@@ -34,7 +34,7 @@ macro_rules! tables {
                 $(let OrderedMap::Layered {changes, len, ..} = &mut i.$name else {
                     unreachable!("verified base has immutable index tables")
                 };
-                (*len, *changes) = self.$name;)+
+                (*len, *changes) = (self.$name.0, Arc::new(self.$name.1));)+
             }
         }
     };

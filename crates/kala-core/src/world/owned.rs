@@ -129,8 +129,8 @@ impl World {
 
     fn detached_snapshot(&self) -> World {
         World {
-            catalog: self.catalog.clone(),
-            indexes: self.indexes.clone(),
+            catalog: self.catalog.fork(),
+            indexes: self.indexes.fork(),
             // Private edits share one provisional tx until commit.
             neighbor_snapshots: None,
             warning_cache: Default::default(),

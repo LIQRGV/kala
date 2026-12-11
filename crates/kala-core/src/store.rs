@@ -237,9 +237,20 @@ mod conformance {
         fn checkpoint_overlay_matches_ordered_kv_contract(before in operations(), after in operations()) {
             let initial = check(OrderedMap::new(), &[], &before);
             let rows: Vec<_> = initial.iter().map(|(k, v)| (k.to_vec(), *v)).collect();
+            let forked_mem = check(initial.fork(), &rows, &after);
+            assert_eq!(
+                borsh::from_slice::<OrderedMap<u16>>(&borsh::to_vec(&forked_mem).unwrap()).unwrap(),
+                forked_mem
+            );
             let bytes = borsh::to_vec(&initial).unwrap();
             let layered = borsh::from_slice::<OrderedMap<u16>>(&bytes).unwrap();
             let changed = check(layered, &rows, &after);
+            let changed_rows: Vec<_> = changed.iter().map(|(k, v)| (k.to_vec(), *v)).collect();
+            let forked_layered = check(changed.fork(), &changed_rows, &before);
+            assert_eq!(
+                borsh::from_slice::<OrderedMap<u16>>(&borsh::to_vec(&forked_layered).unwrap()).unwrap(),
+                forked_layered
+            );
             let reopened = borsh::from_slice::<OrderedMap<u16>>(&borsh::to_vec(&changed).unwrap()).unwrap();
             assert_eq!(reopened, changed);
         }

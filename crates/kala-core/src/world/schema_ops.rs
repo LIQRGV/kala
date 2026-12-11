@@ -397,7 +397,7 @@ impl Catalog {
             }
             self.node_types.push(NodeType {
                 name: name.to_owned(),
-                defined_in: Vec::new(),
+                defined_in: PrefixVec::default(),
             });
             self.node_origins.push(vec![(tx, inferred)]);
             self.node_type_by_name.insert(name.to_owned(), id);

@@ -1,8 +1,7 @@
 //! An ordered table of counters split into an immutable sorted base and one
 //! handle's changes. A table decoded from a checkpoint becomes the base;
-//! cloning shares it. A table that never had a base is a plain B-tree.
+//! cloning shares it. Forking freezes the current changes behind an `Arc`.
 use borsh::{BorshDeserialize, BorshSerialize};
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -11,8 +10,9 @@ use std::sync::Arc;
 pub(crate) struct CountMap<K> {
     /// Ascending by key.
     base: Option<Arc<Vec<(K, u64)>>>,
-    /// `None` hides a base row. A key the base lacks is never `None`.
-    changes: BTreeMap<K, Option<u64>>,
+    frozen: Option<Arc<BTreeMap<K, Option<u64>>>>,
+    /// `None` hides an underlying row.
+    changes: Arc<BTreeMap<K, Option<u64>>>,
     len: usize,
 }
 
@@ -20,7 +20,8 @@ impl<K> Default for CountMap<K> {
     fn default() -> Self {
         Self {
             base: None,
-            changes: BTreeMap::new(),
+            frozen: None,
+            changes: Arc::new(BTreeMap::new()),
             len: 0,
         }
     }
@@ -38,6 +39,13 @@ impl<K: Ord + Copy> CountMap<K> {
             .map(|i| rows[i].1)
     }
 
+    fn under_get(&self, key: K) -> Option<u64> {
+        if let Some(change) = self.frozen.as_ref().and_then(|f| f.get(&key)) {
+            return *change;
+        }
+        self.base_get(key)
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.len
@@ -46,20 +54,52 @@ impl<K: Ord + Copy> CountMap<K> {
     pub(crate) fn get(&self, key: K) -> Option<u64> {
         match self.changes.get(&key) {
             Some(change) => *change,
-            None => self.base_get(key),
+            None => self.under_get(key),
         }
     }
 
     /// Stores `count` at `key`, or removes the key for `None`.
     pub(crate) fn set(&mut self, key: K, count: Option<u64>) {
         let before = self.get(key).is_some();
-        let shared = self.base_get(key);
+        let shared = self.under_get(key);
         if shared == count {
-            self.changes.remove(&key);
+            if self.changes.contains_key(&key) {
+                Arc::make_mut(&mut self.changes).remove(&key);
+            }
         } else {
-            self.changes.insert(key, count);
+            Arc::make_mut(&mut self.changes).insert(key, count);
         }
         self.len = self.len + usize::from(count.is_some()) - usize::from(before);
+    }
+
+    /// Freezes current changes behind an `Arc` so a detached snapshot starts
+    /// with empty mutable changes.
+    pub(crate) fn fork(&self) -> Self {
+        if self.frozen.is_none() {
+            return Self {
+                base: self.base.clone(),
+                frozen: (!self.changes.is_empty()).then(|| Arc::clone(&self.changes)),
+                changes: Arc::new(BTreeMap::new()),
+                len: self.len,
+            };
+        }
+        if self.changes.is_empty() {
+            return self.clone();
+        }
+        let mut combined = self
+            .frozen
+            .as_ref()
+            .map(|f| (**f).clone())
+            .unwrap_or_default();
+        for (&k, &v) in self.changes.iter() {
+            combined.insert(k, v);
+        }
+        Self {
+            base: self.base.clone(),
+            frozen: Some(Arc::new(combined)),
+            changes: Arc::new(BTreeMap::new()),
+            len: self.len,
+        }
     }
 
     /// The greatest key present.
@@ -69,37 +109,63 @@ impl<K: Ord + Copy> CountMap<K> {
             .iter()
             .rev()
             .find_map(|(k, change)| change.map(|_| *k));
-        // A changed base row either is hidden or is at most `own`.
-        let shared = self
-            .shared()
-            .iter()
-            .rev()
-            .map(|(k, _)| *k)
-            .find(|k| !self.changes.contains_key(k));
-        own.max(shared)
+        let frozen = self.frozen.as_ref().and_then(|f| {
+            f.iter()
+                .rev()
+                .filter(|(k, _)| !self.changes.contains_key(*k))
+                .find_map(|(k, change)| change.map(|_| *k))
+        });
+        let shared = self.shared().iter().rev().map(|(k, _)| *k).find(|k| {
+            !self.changes.contains_key(k)
+                && !self.frozen.as_ref().is_some_and(|f| f.contains_key(k))
+        });
+        own.max(frozen).max(shared)
     }
 
     /// Every row, ascending by key.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (K, u64)> {
         let mut shared = self.shared().iter().copied().peekable();
+        let mut frozen = self
+            .frozen
+            .iter()
+            .flat_map(|f| f.iter().map(|(k, c)| (*k, *c)))
+            .peekable();
         let mut changes = self.changes.iter().map(|(k, c)| (*k, *c)).peekable();
         std::iter::from_fn(move || {
             loop {
-                let order = match (shared.peek(), changes.peek()) {
-                    (Some((k, _)), Some((changed, _))) => k.cmp(changed),
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
-                    (None, None) => return None,
+                let sk = shared.peek().map(|(k, _)| *k);
+                let fk = frozen.peek().map(|(k, _)| *k);
+                let ck = changes.peek().map(|(k, _)| *k);
+                let min_key = [sk, fk, ck].into_iter().flatten().min()?;
+                let sv = if sk == Some(min_key) {
+                    shared.next().map(|(_, v)| v)
+                } else {
+                    None
                 };
-                if order == Ordering::Less {
-                    return shared.next();
+                let fv = if fk == Some(min_key) {
+                    Some(frozen.next().expect("peeked frozen counter").1)
+                } else {
+                    None
+                };
+                let cv = if ck == Some(min_key) {
+                    Some(changes.next().expect("peeked changed counter").1)
+                } else {
+                    None
+                };
+                if let Some(c) = cv {
+                    if let Some(v) = c {
+                        return Some((min_key, v));
+                    }
+                    continue;
                 }
-                if order == Ordering::Equal {
-                    shared.next();
+                if let Some(f) = fv {
+                    if let Some(v) = f {
+                        return Some((min_key, v));
+                    }
+                    continue;
                 }
-                let (key, change) = changes.next().expect("peeked change");
-                if let Some(count) = change {
-                    return Some((key, count));
+                if let Some(v) = sv {
+                    return Some((min_key, v));
                 }
             }
         })
@@ -140,7 +206,8 @@ impl<K: Ord + Copy + BorshDeserialize> BorshDeserialize for CountMap<K> {
         Ok(Self {
             len: rows.len(),
             base: Some(Arc::new(rows)),
-            changes: BTreeMap::new(),
+            frozen: None,
+            changes: Arc::new(BTreeMap::new()),
         })
     }
 }
@@ -185,6 +252,12 @@ mod tests {
             // The other handle on the base saw none of it.
             prop_assert!(sibling.shares_base_with(&map));
             prop_assert!(sibling.iter().eq(frozen.iter().map(|(k, n)| (*k, *n))));
+
+            // Forking shares prior changes and isolates new writes.
+            let mut forked = map.fork();
+            let mut forked_model = model.clone();
+            apply(&mut forked, &mut forked_model, &before);
+            prop_assert!(map.iter().eq(model.iter().map(|(k, n)| (*k, *n))));
         }
     }
 

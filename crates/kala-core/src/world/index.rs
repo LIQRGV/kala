@@ -514,6 +514,34 @@ impl Indexes {
         }
     }
 
+    /// Shares the current index maps and tails behind frozen `Arc` overlays
+    /// so a detached read view costs `O(staged ops)` rather than copying the
+    /// uncheckpointed tail.
+    pub(super) fn fork(&self) -> Self {
+        Indexes {
+            e_index: self.e_index.fork(),
+            r_index: self.r_index.fork(),
+            e_latest: self.e_latest.fork(),
+            r_latest: self.r_latest.fork(),
+            active_refs: self.active_refs.fork(),
+            e_precision: self.e_precision.fork(),
+            e_latest_precision: self.e_latest_precision.fork(),
+            v_index: self.v_index.fork(),
+            v_latest: self.v_latest.fork(),
+            vfold_index: self.vfold_index.fork(),
+            vfold_latest: self.vfold_latest.fork(),
+            values: self.values.fork(),
+            content_hash: self.content_hash,
+            tick_counts: self.tick_counts.fork(),
+            tick_history: self.tick_history.fork(),
+            attr_counts: self
+                .attr_counts
+                .iter()
+                .map(|(attr, counts)| (*attr, counts.fork()))
+                .collect(),
+        }
+    }
+
     /// The world's latest tick: the highest tick any key holds a fact at
     /// (latest canon), or `Tick(0)` if there is none (see
     /// [`World::latest_tick`]).

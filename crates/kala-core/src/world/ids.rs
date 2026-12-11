@@ -11,10 +11,18 @@ pub(super) struct NodeType {
     /// so the length is the last sequence, 0 = none). Non-decreasing,
     /// because entities are defined in tx order: the entities visible at a
     /// canon are a prefix.
-    pub(super) defined_in: Vec<TxId>,
+    pub(super) defined_in: PrefixVec<TxId>,
 }
 
 impl NodeType {
+    /// Shares committed sequence definitions behind a frozen `Arc` prefix.
+    pub(super) fn fork(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            defined_in: self.defined_in.fork(),
+        }
+    }
+
     /// Sequence number of the last entity created with this type (0 = none).
     fn last_seq(&self) -> u64 {
         // A Vec's length always fits a u64.

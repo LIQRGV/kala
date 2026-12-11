@@ -2,6 +2,8 @@
 //! own tail. A sequence decoded from a checkpoint becomes the prefix;
 //! cloning shares it, so handles on one checkpoint keep a single copy of
 //! the history it covers and each holds only what it appended since.
+//! Forking freezes the current tail behind an `Arc` so detached snapshots
+//! copy nothing up front.
 use borsh::{BorshDeserialize, BorshSerialize};
 use std::io::{self, Read, Write};
 use std::ops::Index;
@@ -9,17 +11,19 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PrefixVec<T> {
-    /// `None` until a checkpoint supplies one: a fresh sequence allocates
-    /// nothing.
+    /// `None` until a checkpoint or fork supplies one: a fresh sequence
+    /// allocates nothing.
     prefix: Option<Arc<Vec<T>>>,
-    tail: Vec<T>,
+    frozen: Option<Arc<Vec<T>>>,
+    tail: Arc<Vec<T>>,
 }
 
 impl<T> Default for PrefixVec<T> {
     fn default() -> Self {
         Self {
             prefix: None,
-            tail: Vec::new(),
+            frozen: None,
+            tail: Arc::new(Vec::new()),
         }
     }
 }
@@ -29,7 +33,8 @@ impl<T> PrefixVec<T> {
     pub(crate) fn over(prefix: Vec<T>) -> Self {
         Self {
             prefix: Some(Arc::new(prefix)),
-            tail: Vec::new(),
+            frozen: None,
+            tail: Arc::new(Vec::new()),
         }
     }
 
@@ -37,8 +42,12 @@ impl<T> PrefixVec<T> {
         self.prefix.as_ref().map_or(&[], |p| p.as_slice())
     }
 
+    fn frozen_slice(&self) -> &[T] {
+        self.frozen.as_ref().map_or(&[], |p| p.as_slice())
+    }
+
     pub(crate) fn len(&self) -> usize {
-        self.shared().len() + self.tail.len()
+        self.shared().len() + self.frozen_slice().len() + self.tail.len()
     }
 
     #[cfg(test)]
@@ -48,18 +57,28 @@ impl<T> PrefixVec<T> {
 
     pub(crate) fn get(&self, index: usize) -> Option<&T> {
         let shared = self.shared();
-        match index.checked_sub(shared.len()) {
-            None => shared.get(index),
+        let Some(rest) = index.checked_sub(shared.len()) else {
+            return shared.get(index);
+        };
+        let frozen = self.frozen_slice();
+        match rest.checked_sub(frozen.len()) {
+            None => frozen.get(rest),
             Some(own) => self.tail.get(own),
         }
     }
 
     pub(crate) fn last(&self) -> Option<&T> {
-        self.tail.last().or_else(|| self.shared().last())
+        self.tail
+            .last()
+            .or_else(|| self.frozen_slice().last())
+            .or_else(|| self.shared().last())
     }
 
-    pub(crate) fn push(&mut self, item: T) {
-        self.tail.push(item);
+    pub(crate) fn push(&mut self, item: T)
+    where
+        T: Clone,
+    {
+        Arc::make_mut(&mut self.tail).push(item);
     }
 
     /// Drops every item. The prefix is released, not changed: other
@@ -69,18 +88,24 @@ impl<T> PrefixVec<T> {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> + Clone {
-        self.shared().iter().chain(&self.tail)
+        self.shared()
+            .iter()
+            .chain(self.frozen_slice())
+            .chain(self.tail.iter())
     }
 
     /// The items from position `start` on (none if it is past the end).
     pub(crate) fn iter_from(&self, start: usize) -> impl Iterator<Item = &T> + Clone {
         let shared = self.shared();
-        let own = start.saturating_sub(shared.len());
+        let frozen = self.frozen_slice();
+        let frozen_start = start.saturating_sub(shared.len());
+        let tail_start = frozen_start.saturating_sub(frozen.len());
         shared
             .get(start..)
             .unwrap_or_default()
             .iter()
-            .chain(self.tail.get(own..).unwrap_or_default())
+            .chain(frozen.get(frozen_start..).unwrap_or_default())
+            .chain(self.tail.get(tail_start..).unwrap_or_default())
     }
 
     /// The first position whose item fails `in_front`, for a sequence
@@ -89,9 +114,45 @@ impl<T> PrefixVec<T> {
         let shared = self.shared();
         let split = shared.partition_point(&mut in_front);
         if split < shared.len() {
-            split
-        } else {
-            split + self.tail.partition_point(in_front)
+            return split;
+        }
+        let frozen = self.frozen_slice();
+        let mid = frozen.partition_point(&mut in_front);
+        if mid < frozen.len() {
+            return split + mid;
+        }
+        split + mid + self.tail.partition_point(in_front)
+    }
+
+    /// Freezes the current tail behind an `Arc` so a detached snapshot starts
+    /// with an empty tail and shares all prior items.
+    pub(crate) fn fork(&self) -> Self
+    where
+        T: Clone,
+    {
+        if self.frozen.is_none() {
+            if self.prefix.is_none() {
+                return Self {
+                    prefix: Some(Arc::clone(&self.tail)),
+                    frozen: None,
+                    tail: Arc::new(Vec::new()),
+                };
+            }
+            return Self {
+                prefix: self.prefix.clone(),
+                frozen: (!self.tail.is_empty()).then(|| Arc::clone(&self.tail)),
+                tail: Arc::new(Vec::new()),
+            };
+        }
+        if self.tail.is_empty() {
+            return self.clone();
+        }
+        let mut combined = self.frozen_slice().to_vec();
+        combined.extend(self.tail.iter().cloned());
+        Self {
+            prefix: self.prefix.clone(),
+            frozen: Some(Arc::new(combined)),
+            tail: Arc::new(Vec::new()),
         }
     }
 
@@ -113,9 +174,9 @@ impl<T> Index<usize> for PrefixVec<T> {
     }
 }
 
-impl<T> Extend<T> for PrefixVec<T> {
+impl<T: Clone> Extend<T> for PrefixVec<T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
-        self.tail.extend(items);
+        Arc::make_mut(&mut self.tail).extend(items);
     }
 }
 
@@ -202,6 +263,14 @@ mod tests {
             // Appends stay on the handle that made them.
             prop_assert!(sibling.iter().eq(&frozen));
             prop_assert_eq!(sibling.shares_prefix_with(&seq), shared);
+
+            // Forked sequences share prior items and isolate later appends.
+            let mut forked = seq.fork();
+            forked.push(99);
+            prop_assert_eq!(seq.len(), model.len());
+            prop_assert_eq!(forked.len(), model.len() + 1);
+            prop_assert_eq!(forked.last(), Some(&99));
+            prop_assert!(forked.iter().take(model.len()).eq(&model));
         }
 
         #[test]
@@ -216,6 +285,11 @@ mod tests {
             seq.extend(items[split..].iter().copied());
             prop_assert_eq!(
                 seq.partition_point(|n| *n < bound),
+                items.partition_point(|n| *n < bound)
+            );
+            let forked = seq.fork();
+            prop_assert_eq!(
+                forked.partition_point(|n| *n < bound),
                 items.partition_point(|n| *n < bound)
             );
         }
