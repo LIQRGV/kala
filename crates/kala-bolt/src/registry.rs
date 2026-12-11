@@ -74,6 +74,24 @@ impl Database {
         world.checkpoint_delta_image(percent).ok()
     }
 
+    /// Cache `world` as this database's live writer when no cached writer is
+    /// present or `world` is strictly newer, so a writer-only checkpoint can
+    /// source deltas directly after explicit transactions commit.
+    pub(crate) fn adopt_writer(&self, world: World) {
+        let mut writer = self.writer.lock().unwrap_or_else(|poisoned| {
+            let mut lock = poisoned.into_inner();
+            *lock = None;
+            self.writer.clear_poison();
+            lock
+        });
+        let replace = writer
+            .as_ref()
+            .is_none_or(|prev| prev.latest_tx() < world.latest_tx());
+        if replace {
+            *writer = Some(world);
+        }
+    }
+
     /// Release a cached writer that can no longer source a delta, so the
     /// next statement opens one on the newly published base.
     pub(crate) fn release_writer(&self) {
@@ -336,7 +354,7 @@ impl Registry {
         let before = world.latest_tx();
         let result = f(world);
         if world.latest_tx() != before {
-            self.signal_checkpoint(&db, world);
+            self.signal_checkpoint_tip(&db, world.chain_tip());
         }
         if result.as_ref().is_err_and(|failure| failure.handle_lost) {
             *cached = None;
@@ -585,14 +603,16 @@ impl Registry {
         self.discovery.registered().values().cloned().collect()
     }
 
-    pub(crate) fn committed(&self, name: &str, world: &World) {
+    pub(crate) fn committed(&self, name: &str, world: World) {
         if let Some(db) = self.discovery.known(name) {
-            self.signal_checkpoint(&db, world);
+            let tip = world.chain_tip();
+            db.adopt_writer(world);
+            self.signal_checkpoint_tip(&db, tip);
         }
     }
 
-    fn signal_checkpoint(&self, db: &Arc<Database>, world: &World) {
-        let Some(tip) = world.chain_tip() else { return };
+    fn signal_checkpoint_tip(&self, db: &Arc<Database>, tip: Option<kala_core::log::ChainTip>) {
+        let Some(tip) = tip else { return };
         let due = db.checkpoint_due.load(Ordering::Relaxed);
         if tip.end >= due
             && db

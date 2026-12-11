@@ -400,6 +400,72 @@ mod tests {
         assert_eq!(World::open_read_only(&path).unwrap().replayed_commits(), 0);
         assert!(World::invalid_checkpoints(&path).unwrap().is_empty());
     }
+
+    #[test]
+    fn explicit_commit_adopts_writer_for_zero_open_delta_checkpoint_and_releases_on_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("varrow.kala");
+        load_fixture_to(SEED, &path).unwrap().checkpoint().unwrap();
+
+        let layer = path.with_extension("kala.checkpoint.1");
+        let registry = Registry::open(dir.path(), Some("varrow".into()), SystemDb::Skip).unwrap();
+        let db = registry.checkpoint_databases().pop().unwrap();
+        let opens = || db.checkpoint_opens.load(Ordering::Relaxed);
+        let magic = |slot: &Path| fs::read(slot).unwrap()[..8].to_vec();
+
+        // Explicit-tx commit on an independent opened writer (as Bolt sessions do)
+        // hands its World to `Registry::committed`, which adopts it cleanly.
+        let writer = registry
+            .open_writer("varrow", Duration::from_secs(2))
+            .unwrap();
+        let greg = writer.entity_by_handle("greg").unwrap();
+        let mut owned = writer.into_transaction();
+        owned
+            .with(|t| t.assert(greg, "alias", Value::Str("exp1".into()), Some(Tick(901))))
+            .unwrap();
+        let (world, res) = owned.commit();
+        res.unwrap();
+        let end = world.chain_tip().unwrap().end;
+        registry.committed("varrow", world);
+
+        assert!(db.checkpoint_snapshot().is_none());
+        assert_eq!(save(&db, 100).unwrap(), end);
+        assert_eq!(World::checkpoint_offset(&path), Some(end));
+        assert_eq!(magic(&layer), b"KALADL01");
+        assert_eq!(opens(), 0);
+
+        // Rotation through full checkpoint releases the adopted writer so the
+        // next write reopens onto the new base.
+        let writer2 = registry
+            .open_writer("varrow", Duration::from_secs(2))
+            .unwrap();
+        let mut owned2 = writer2.into_transaction();
+        let long = "x".repeat(64);
+        owned2
+            .with(|t| {
+                for i in 0..25i64 {
+                    t.assert(
+                        greg,
+                        "alias",
+                        Value::Str(format!("{long}-{i}")),
+                        Some(Tick(902 + i)),
+                    )?;
+                }
+                Ok::<_, kala_core::Error>(())
+            })
+            .unwrap();
+        let (world2, res2) = owned2.commit();
+        res2.unwrap();
+        let end2 = world2.chain_tip().unwrap().end;
+        registry.committed("varrow", world2);
+        assert_eq!(save(&db, 1).unwrap(), end2);
+        assert_eq!(magic(&layer), b"KALACK04");
+        assert_eq!(opens(), 1);
+        registry
+            .write("varrow", Duration::from_secs(2), 0, |_| Ok(()))
+            .unwrap();
+        assert_eq!(registry.opens("varrow"), (0, 3));
+    }
 }
 
 #[cfg(test)]

@@ -38,7 +38,7 @@ Of 2,800 worker-arm commits, 91 took more than 1.5× the pooled alone p95. The j
 
 What this does and does not establish: the delay is inside `sync_data`, and it coincides mostly with the worker reading and decoding the world. It does not show whether the cause is disk contention, CPU contention on the pinned cores or the host. A change that removes or shortens the reader open is the first thing to try; the lock handoff does not need changing for this. Ubuntu was not re-run.
 
-Reproduce with `cargo build --release --locked -p kala-core --example cold_open` and `taskset -c 2,4,6,8 python3 research/open-performance/writer/phases.py target/release/examples/cold_open LARGE.kala --scratch EXT4_DIR --raw phases.csv`.
+Reproduce with `cargo build --release --locked -p kala-core --example cold_open --features test-hooks` and `taskset -c 2,4,6,8 python3 research/open-performance/writer/phases.py target/release/examples/cold_open LARGE.kala --scratch EXT4_DIR --raw phases.csv`.
 
 ### After the shared base and writer delta were merged
 
@@ -47,3 +47,24 @@ Same harness, host and pinning, on master `4b3f5e4` with these timers. Raw rows 
 Paired p95 ratios were 1.24, 1.08, 0.90, 0.87, 0.88, 1.06 and 1.31: all seven pairs within the 1.5× limit, where one of seven exceeded it before. The worker's reader open fell from a median of 107 ms to 43 ms because it reuses the writer's decoded base, and it completed 186 cycles in the time it previously completed 98.
 
 This is one host and one run, and the run was noisy: the writer-alone arm had a 66.8 ms commit and a 6.2 ms p95 in the last pair. Pooled worker p95 was 4,055 µs against 2,987 µs alone. Of 2,800 worker-arm commits, 116 took more than 1.5× the pooled alone p95, 114 of them with the journal `fsync` as the longest phase. The slow syncs are still there; the pairs pass because they are spread more thinly. **7.3 is not closed** until the 7-pair criterion also holds on Ubuntu and on a repeat here. The harness's worker arm still opens a reader each cycle, so the writer-image path, which opens none, is not what this measures.
+
+### Measuring the writer-delta path (`--worker-mode writer-delta`)
+
+Added `--writer-review writer-delta-phases` in `cold_open` and `--worker-mode writer-delta` in `phases.py`, and updated Bolt's `Registry::committed` (`Database::adopt_writer`) so explicit Bolt commits keep the cached writer available for `writer_delta_image` instead of reopening a second handle. Seven alternated pairs on WSL2, ext4, `taskset -c 2,4,6,8`, 400 commits per arm, `writer-delta` looping `checkpoint_delta_image(25)` + `publish()` (raw rows in `phases-writer-delta.csv`):
+
+| Arm | Measure | p50 µs | p95 µs | max µs |
+| --- | --- | ---: | ---: | ---: |
+| alone | total_us | 2,855 | 4,733 | 38,152 |
+| alone | TurnWait | 0 | 0 | 4 |
+| alone | LockPoll | 1 | 4 | 37 |
+| alone | Append | 4 | 8 | 429 |
+| alone | Sync | 2,771 | 4,664 | 38,073 |
+| worker | total_us | 3,040 | 5,857 | 84,213 |
+| worker | TurnWait | 0 | 1,453 | 10,005 |
+| worker | LockPoll | 1 | 3 | 1,105 |
+| worker | Append | 5 | 12 | 1,210 |
+| worker | Sync | 2,900 | 5,107 | 84,129 |
+
+Paired p95 ratios were 1.33, 1.04, 1.32, 1.32, 1.46, 1.05 and **2.08** (6 of 7 within 1.5×; trial 7 was 3,438 µs alone vs 7,140 µs with worker). All 201 `delta_image` + `ok` cycles succeeded with zero lock failures (`delta_image` median 5,640 µs, `ok` median 58,736 µs). Of 2,800 worker-arm commits, 57 exceeded 1.5× pooled alone p95 (7,100 µs): 43 had `Sync` longest (`fsync` contention during publication) and 14 had `TurnWait` longest (handoff queueing as back-to-back publications ran 201 cycles without an intermediate reader open). Because one pair still reached 2.08×, **7.3 remains open**.
+
+Reproduce with `cargo build --release --locked -p kala-core --example cold_open --features test-hooks` and `taskset -c 2,4,6,8 python3 research/open-performance/writer/phases.py target/release/examples/cold_open LARGE.kala --scratch EXT4_DIR --worker-mode writer-delta --raw research/open-performance/writer/phases-writer-delta.csv`.

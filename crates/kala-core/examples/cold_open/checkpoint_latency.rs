@@ -36,6 +36,24 @@ fn publish(reader: &World) -> std::result::Result<&'static str, kala_core::Error
     }
 }
 
+fn publish_delta_image(
+    image: kala_core::DeltaImage,
+) -> std::result::Result<&'static str, kala_core::Error> {
+    let synced = Rc::new(Cell::new(false));
+    let observer = Rc::clone(&synced);
+    on_log_hook(LogHook::CheckpointSynced, move || observer.set(true));
+    match image.publish() {
+        Ok(Ok(_)) => Ok("ok"),
+        Ok(Err(_)) => Ok("not_applicable"),
+        Err(kala_core::Error::WorldLocked) => Ok(if synced.get() {
+            "world_locked_after_sync"
+        } else {
+            "world_locked_before_sync"
+        }),
+        Err(e) => Err(e),
+    }
+}
+
 pub(super) fn sample(mode: &str, path: &Path) -> Result<()> {
     if mode == "lock-diagnostic" {
         // Hold the same OS lock as a syncing writer, on a disposable journal.
@@ -110,12 +128,13 @@ struct Window {
 /// row per commit and one `worker` row per reader open or publication, with
 /// the phase columns of the header in microseconds.
 fn phases(mode: &str, path: &Path) -> Result<()> {
-    if !matches!(mode, "worker" | "alone") {
-        return Err("expected worker-phases or alone-phases".into());
+    if !matches!(mode, "worker" | "writer-delta" | "alone") {
+        return Err("expected worker-phases, writer-delta-phases or alone-phases".into());
     }
-    let mut w = World::open(path)?;
+    let w = World::open(path)?;
     let guide = w.entity_by_handle("guide").ok_or("missing guide")?;
     let mut tick = w.latest_tick().0;
+    let shared_w = Mutex::new(w);
     let done = AtomicBool::new(false);
     let start = Barrier::new(2);
     let windows = Mutex::new(Vec::new());
@@ -132,14 +151,48 @@ fn phases(mode: &str, path: &Path) -> Result<()> {
                     phases: take_phase_nanos(),
                 });
             };
-            while mode == "worker" && !done.load(Ordering::Acquire) {
-                let began = Instant::now();
-                let reader = World::open_read_only(path).map_err(|e| e.to_string())?;
-                record("open", began);
-                let began = Instant::now();
-                let status = publish(&reader).map_err(|e| e.to_string())?;
-                record(status, began);
-                if status != "ok" {
+            while !done.load(Ordering::Acquire) {
+                if mode == "worker" {
+                    let began = Instant::now();
+                    let reader = World::open_read_only(path).map_err(|e| e.to_string())?;
+                    record("open", began);
+                    let began = Instant::now();
+                    let status = publish(&reader).map_err(|e| e.to_string())?;
+                    record(status, began);
+                    if status != "ok" {
+                        break;
+                    }
+                } else if mode == "writer-delta" {
+                    let began = Instant::now();
+                    let extracted = {
+                        let guard = shared_w.lock().unwrap();
+                        guard
+                            .checkpoint_delta_image(25)
+                            .map_err(|e| e.to_string())?
+                    };
+                    record("delta_image", began);
+                    match extracted {
+                        Ok(image) => {
+                            let began = Instant::now();
+                            let status = publish_delta_image(image).map_err(|e| e.to_string())?;
+                            record(status, began);
+                            if status != "ok" {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let began = Instant::now();
+                            let reader = World::open_read_only(path).map_err(|e| e.to_string())?;
+                            record("open", began);
+                            let began = Instant::now();
+                            let status = publish(&reader).map_err(|e| e.to_string())?;
+                            record(status, began);
+                            if status != "ok" {
+                                break;
+                            }
+                        }
+                    }
+                } else {
                     break;
                 }
             }
@@ -151,7 +204,10 @@ fn phases(mode: &str, path: &Path) -> Result<()> {
         while commits.len() < 400 {
             tick += 1;
             let began = Instant::now();
-            let result = w.assert(guide, "score", Value::I64(tick), Some(Tick(tick)))?;
+            let result = {
+                let mut guard = shared_w.lock().unwrap();
+                guard.assert(guide, "score", Value::I64(tick), Some(Tick(tick)))?
+            };
             let elapsed = began.elapsed();
             assert_eq!(result.changed, 1);
             commits.push((
