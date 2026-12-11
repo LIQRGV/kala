@@ -809,6 +809,7 @@ impl Compiler<'_> {
         let mut checked = self.loose_node_checks(path, &vars, &scope.tick);
         let mut consumed = self.handle_lookups(path, &vars, &scope.tick)?;
         if !optional {
+            self.where_handle_seeks(path, &vars, &scope.tick, predicate)?;
             if let Some((pos, map_index)) =
                 self.property_seek(path, &vars, &scope.tick, predicate)?
             {

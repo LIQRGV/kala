@@ -630,6 +630,7 @@ impl Session<'_> {
             db: name,
             read_only: options.read_only,
             concurrency: options.concurrency,
+            compact_summary: options.compact_summary,
             forms: Vec::new(),
             bytes: 0,
             queried: false,
@@ -693,7 +694,8 @@ impl Session<'_> {
                 &result,
                 forms.len(),
             );
-            let mut summary = write::Summary::new(self.config.max_message_bytes);
+            let mut summary = write::Summary::new(self.config.max_message_bytes)
+                .with_compact(transaction.compact_summary);
             let completed: Vec<_> = forms
                 .into_iter()
                 .map(|form| {

@@ -2060,3 +2060,73 @@ fn pessimistic_begin_obeys_read_mode_and_releases_lock_on_idle_expiry() {
     owner.send(0x12, vec![]);
     owner.failure("Neo.ClientError.Transaction.TransactionTimedOut");
 }
+
+#[test]
+fn pulling_created_element_id_from_write_return_pins_it_but_discarding_allows_remapping() {
+    for pull in [false, true] {
+        let server = writable_server();
+        let mut a = Client::ready(&server);
+        let mut b = Client::ready(&server);
+        a.send(
+            0x11,
+            vec![map(&[(
+                "tx_metadata",
+                map(&[("concurrency_mode", string("weak"))]),
+            )])],
+        );
+        a.success();
+        a.run_empty("CREATE (n:CHARACTER {kala_handle:'mine'}) RETURN elementId(n)");
+        if pull {
+            let (rows, _) = a.pull(-1);
+            assert!(matches!(&rows[0][0], Value::String(id) if id.starts_with("CHARACTER#")));
+        } else {
+            a.send(0x2f, vec![map(&[("n", Value::Integer(-1))])]);
+            a.success();
+        }
+        b.query("CREATE (:CHARACTER {kala_handle:'theirs'})");
+        a.send(0x12, vec![]);
+        if pull {
+            a.failure(CONFLICT);
+        } else {
+            a.success();
+        }
+        assert_eq!(world(&server).entity_by_handle("mine").is_some(), !pull);
+    }
+}
+
+#[test]
+fn explicit_transaction_summary_details_supports_compact_and_rejects_invalid() {
+    let server = writable_server();
+    let mut client = Client::ready(&server);
+    client.send(
+        0x11,
+        vec![map(&[(
+            "tx_metadata",
+            map(&[("summary_details", string("minimal"))]),
+        )])],
+    );
+    client.failure(INVALID);
+    client.reset();
+
+    client.send(
+        0x11,
+        vec![map(&[(
+            "tx_metadata",
+            map(&[("summary_details", string("compact"))]),
+        )])],
+    );
+    client.success();
+    client.query("UNWIND [1, 2, 3] AS v CREATE (:CHARACTER {hp:v}) AT TICK 910");
+    client.send(0x12, vec![]);
+    let summary = client.success();
+    let Value::Map(kala) = &summary["kala"] else {
+        panic!("{summary:?}")
+    };
+    assert_eq!(kala.get("changed"), Some(&Value::Integer(3)));
+    assert_eq!(kala.get("ops"), Some(&Value::List(vec![])));
+    assert_eq!(kala.get("entries"), Some(&Value::List(vec![])));
+    assert_eq!(kala.get("ops_omitted"), Some(&Value::Integer(6)));
+    assert_eq!(kala.get("entries_omitted"), Some(&Value::Integer(3)));
+    assert_eq!(kala.get("tick_min"), Some(&Value::Integer(910)));
+    assert_eq!(kala.get("tick_max"), Some(&Value::Integer(910)));
+}

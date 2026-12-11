@@ -266,7 +266,7 @@ impl Execution<'_> {
                         ops,
                         ..staged.staged
                     };
-                    let mut summary = write::Summary::new(max);
+                    let mut summary = write::Summary::new(max).with_compact(options.compact_summary);
                     summary.add(world, &result, std::slice::from_ref(&form), held.read);
                     summary.operations(1, &form.ops);
                     Ok((output, summary.metadata(db, rw, max, depth)))
@@ -408,7 +408,8 @@ impl Execution<'_> {
                     held,
                 )?;
             }
-            let mut summary = write::Summary::new(self.config.max_message_bytes);
+            let mut summary = write::Summary::new(self.config.max_message_bytes)
+                .with_compact(options.compact_summary);
             self.registry.write(
                 db,
                 self.config

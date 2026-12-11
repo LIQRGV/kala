@@ -274,6 +274,7 @@ fn apply(
         cols: &input.property_columns,
         snapshot: Vec::new(),
         touched: BTreeMap::new(),
+        provisional_element_ids: input.result.provisional_element_ids,
         meter: WorkMeter::bounded(
             input.options.limits.max_steps.saturating_sub(input.steps),
             input.options.cancel,
@@ -285,6 +286,7 @@ fn apply(
         step_bound: false,
     };
     let mut rows = Vec::new();
+    let mut element_ids = Vec::new();
     let mut properties = Vec::new();
     let mut row_ticks = Vec::new();
     let origin = RowOrigin::of(stmt, params);
@@ -390,6 +392,12 @@ fn apply(
                             key.len() + std::mem::size_of::<(usize, usize, EntityId, String)>(),
                         )?;
                         properties.push((rows.len(), col, *id, key.clone()));
+                    } else if let Expr::Function(kala_query::RowFn::ElementId, arg) = &item.expr
+                        && let Expr::Var(entity) = arg.as_ref()
+                        && let Some(Datum::Value(Value::Ref(id))) = row.get(entity)
+                    {
+                        writer.charge(std::mem::size_of::<(usize, usize, EntityId)>())?;
+                        element_ids.push((rows.len(), col, *id));
                     }
                     let d = writer.eval(&item.expr, &row, true)?;
                     cells.push(d);
@@ -431,10 +439,11 @@ fn apply(
     Ok(WriteResult {
         retained_bytes: writer.stager.retained_bytes(),
         staged: writer.stager.finish(),
-        provisional_element_ids: input.result.provisional_element_ids,
+        provisional_element_ids: writer.provisional_element_ids,
         rows,
         row_ticks,
         tick,
+        element_ids,
         properties,
         limits: input.options.limits,
         render_bytes: writer.bytes,
@@ -450,6 +459,7 @@ struct Writer<'a, 't> {
     cols: &'a BTreeMap<(String, String), usize>,
     snapshot: Vec<Datum>,
     touched: BTreeMap<EntityId, BTreeSet<String>>,
+    provisional_element_ids: std::collections::HashSet<String>,
     meter: WorkMeter<'a>,
     bytes: usize,
     steps: u64,
@@ -636,6 +646,37 @@ impl Writer<'_, '_> {
                     return Err(invalid("map rows must be accessed through row.key"));
                 }
             },
+            Expr::Function(kala_query::RowFn::ElementId, arg) => {
+                let Expr::Var(name) = arg.as_ref() else {
+                    return Err(invalid("elementId() takes a node or relationship variable"));
+                };
+                match row.get(name) {
+                    Some(Datum::Null) => return Ok(Datum::Null),
+                    Some(Datum::Value(Value::Ref(id))) => {
+                        let id = *id;
+                        let text = self.tx.format_id(id);
+                        self.charge(text.len())?;
+                        if self.tx.is_provisional(id) {
+                            if returned {
+                                if !self.provisional_element_ids.contains(&text) {
+                                    self.charge(64 + text.len())?;
+                                    self.provisional_element_ids.insert(text.clone());
+                                }
+                            } else {
+                                self.tx.set_ids_exposed(true);
+                            }
+                        }
+                        return Ok(Datum::Value(Value::Str(text)));
+                    }
+                    Some(_) => {
+                        return Err(QueryError::TypeMismatch(
+                            "elementId needs a node or relationship".into(),
+                        )
+                        .into());
+                    }
+                    None => return Err(invalid("unbound write variable")),
+                }
+            }
             Expr::List(xs) => {
                 return xs
                     .iter()

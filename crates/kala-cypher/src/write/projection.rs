@@ -14,8 +14,9 @@ pub struct WriteResult {
     pub tick: Tick,
     /// Effective tick of each RETURN row, including the transaction default.
     pub row_ticks: Vec<Tick>,
-    /// Provisional ID strings evaluated in the reading part.
+    /// Provisional ID strings evaluated in the reading part or returned by writes.
     pub provisional_element_ids: std::collections::HashSet<String>,
+    pub(super) element_ids: Vec<(usize, usize, EntityId)>,
     pub(super) properties: Vec<(usize, usize, EntityId, String)>,
     pub(super) limits: kala_query::Limits,
     pub(super) render_bytes: usize,
@@ -77,6 +78,17 @@ impl WriteResult {
             for d in row {
                 remap(d, ids);
             }
+        }
+        for (r, c, id) in std::mem::take(&mut self.element_ids) {
+            meter.check()?;
+            let entity = ids.resolve(id);
+            let cell = rows
+                .get_mut(r)
+                .and_then(|row| row.get_mut(c))
+                .ok_or_else(|| invalid("RETURN projection was modified before rendering"))?;
+            let text = world.format_id(entity);
+            reserve(text.len())?;
+            *cell = Datum::Value(Value::Str(text));
         }
         for (r, c, id, key) in std::mem::take(&mut self.properties) {
             meter.check()?;
