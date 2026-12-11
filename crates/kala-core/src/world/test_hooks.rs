@@ -13,6 +13,13 @@ impl World {
         self.journal.replayed_commits
     }
 
+    /// Whether this handle still holds snapshots from
+    /// [`World::prepare_neighbor_snapshots`]. Not part of the supported API.
+    #[doc(hidden)]
+    pub fn has_neighbor_snapshots(&self) -> bool {
+        self.neighbor_snapshots.is_some()
+    }
+
     /// What a world-scope commit (a rename, cardinality change or migration)
     /// keeps in ONE of its two warning snapshots of this world, as
     /// `(sides, values)`. A side with fewer than two values can form no

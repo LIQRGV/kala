@@ -2,6 +2,74 @@
 use super::*;
 use std::collections::BTreeSet;
 
+/// Event keys a timeline may add after it is built. Corrections to new dates
+/// add one key each and none is ever removed, so past this allowance the
+/// preparation is dropped and reads use the ordinary indexes until the
+/// caller prepares again.
+const EVENT_ALLOWANCE: usize = 4096;
+
+/// One outcome of the prepared read or patch path. Tests count these to
+/// prove a workload reaches each of them.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotPath {
+    /// A read of another entity or attribute used the ordinary indexes.
+    ForeignEndpoint,
+    /// A read of a side that was not prepared used the ordinary indexes.
+    UnpreparedSide,
+    /// A read outside the prepared tick range used the ordinary indexes.
+    TickOutOfRange,
+    /// A read at a canon older than the retained undo used the ordinary indexes.
+    CanonTooOld,
+    /// A read at a snapshot's own tick and canon returned its members.
+    ExactAnchor,
+    /// A read one change behind a snapshot replayed its undo list.
+    UndoReplay,
+    /// A read between snapshots walked the events from the nearest one.
+    EventWalk,
+    /// A commit changed a snapshot's members.
+    AnchorPatched,
+    /// A commit stopped patching at the first snapshot that already agreed.
+    PatchStoppedEarly,
+    /// A commit outgrew the event allowance and dropped the preparation.
+    EventsOverflowed,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl SnapshotPath {
+    /// Every path, in counter order.
+    pub const ALL: [Self; 10] = [
+        Self::ForeignEndpoint,
+        Self::UnpreparedSide,
+        Self::TickOutOfRange,
+        Self::CanonTooOld,
+        Self::ExactAnchor,
+        Self::UndoReplay,
+        Self::EventWalk,
+        Self::AnchorPatched,
+        Self::PatchStoppedEarly,
+        Self::EventsOverflowed,
+    ];
+
+    /// How often this process has taken the path.
+    pub fn count(self) -> u64 {
+        COUNTS[self as usize].load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+static COUNTS: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// Counts `path` for tests; nothing in an ordinary build.
+#[inline]
+fn note(path: SnapshotPath) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    COUNTS[path as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let _ = path;
+}
+
 #[derive(Debug)]
 pub(super) struct Prepared {
     entity: EntityId,
@@ -46,6 +114,8 @@ struct Timeline {
     // Includes old event positions so an older canon can still use the anchor.
     // Pair seeks at the requested tick/canon resolve moves and redundant ops.
     events: BTreeSet<(Tick, EntityId)>,
+    /// The most event keys this timeline may hold (see [`EVENT_ALLOWANCE`]).
+    event_limit: usize,
     touched: BTreeMap<EntityId, (Tick, Tick)>,
 }
 
@@ -87,9 +157,15 @@ impl Timeline {
         }
         Self {
             anchors,
+            event_limit: events.len() + EVENT_ALLOWANCE,
             events,
             touched: BTreeMap::new(),
         }
+    }
+
+    /// Whether corrections have added more event keys than the allowance.
+    fn overflowed(&self) -> bool {
+        self.events.len() > self.event_limit
     }
 
     fn touch(&mut self, partner: EntityId, t: Tick) {
@@ -132,9 +208,13 @@ impl Timeline {
         let from = self.anchors.partition_point(|s| s.tick < first);
         for anchor in &mut self.anchors[from..] {
             let changed = anchor.patch(partner, holds(anchor.tick), tx);
+            if changed {
+                note(SnapshotPath::AnchorPatched);
+            }
             // Past the last edit, both histories see the same subsequent
             // operations. Once membership agrees it cannot diverge again.
             if anchor.tick >= last && !changed {
+                note(SnapshotPath::PatchStoppedEarly);
                 break;
             }
         }
@@ -167,6 +247,7 @@ impl Timeline {
     ) {
         let work = view.work;
         if t == anchor.tick && view.canon >= anchor.since {
+            note(SnapshotPath::ExactAnchor);
             for &p in &anchor.members {
                 if !work.add(1) {
                     return;
@@ -182,7 +263,11 @@ impl Timeline {
             }
             members.insert(p);
         }
+        if t != anchor.tick {
+            note(SnapshotPath::EventWalk);
+        }
         if view.canon < anchor.since {
+            note(SnapshotPath::UndoReplay);
             for &p in &anchor.undo {
                 if !work.add(1) {
                     return;
@@ -234,13 +319,24 @@ impl Prepared {
         }
     }
 
-    pub(super) fn publish(&mut self, index: &LatestIndex, tx: TxId) {
+    /// Patches the snapshots a commit touched. Returns whether the
+    /// preparation is still within its event allowance; the caller drops one
+    /// that is not.
+    #[must_use]
+    pub(super) fn publish(&mut self, index: &LatestIndex, tx: TxId) -> bool {
+        let mut kept = true;
         if let Some(side) = &mut self.out {
             side.publish(index, self.entity, self.attr, Direction::Out, tx);
+            kept &= !side.overflowed();
         }
         if let Some(side) = &mut self.incoming {
             side.publish(index, self.entity, self.attr, Direction::In, tx);
+            kept &= !side.overflowed();
         }
+        if !kept {
+            note(SnapshotPath::EventsOverflowed);
+        }
+        kept
     }
 }
 
@@ -317,6 +413,7 @@ impl View<'_> {
             return false;
         };
         if p.entity != subject || p.attr != attr {
+            note(SnapshotPath::ForeignEndpoint);
             return false;
         }
         let timeline = if side == Direction::In {
@@ -325,12 +422,15 @@ impl View<'_> {
             &p.out
         };
         let Some(timeline) = timeline else {
+            note(SnapshotPath::UnpreparedSide);
             return false;
         };
         let Some(anchor) = timeline.nearest(t, self.work) else {
+            note(SnapshotPath::TickOutOfRange);
             return false;
         };
         if self.canon < anchor.previous_since {
+            note(SnapshotPath::CanonTooOld);
             return false;
         }
         let indexes = &self.world.indexes;

@@ -110,6 +110,8 @@ pub use index::IndexDump;
 pub(crate) use index::{Index, decode_e_row, decode_v_row, decode_vfold_row};
 pub use meter::{MeteredView, WorkMeter};
 pub use neighbor_snapshots::QueryNeighborSnapshots;
+#[cfg(feature = "test-hooks")]
+pub use neighbor_snapshots::SnapshotPath;
 pub(crate) use open::ReplayFault;
 pub use owned::{OwnedCommit, OwnedTxn};
 use schema_ops::{OrderedEntry, SchemaSnapshot};
@@ -744,8 +746,10 @@ impl World {
         {
             self.indexes.tick_history.push((tx, tick));
         }
-        if let Some(prepared) = &mut self.neighbor_snapshots {
-            prepared.publish(&self.indexes.r_latest, tx);
+        if let Some(prepared) = &mut self.neighbor_snapshots
+            && !prepared.publish(&self.indexes.r_latest, tx)
+        {
+            self.neighbor_snapshots = None;
         }
         self.journal.set_latest_tx(tx);
     }

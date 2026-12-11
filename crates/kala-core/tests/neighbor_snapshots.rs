@@ -269,3 +269,44 @@ fn query_scope_is_capped_and_reads_at_its_preparation_canon() {
             .is_none()
     );
 }
+
+#[test]
+fn corrections_past_the_event_allowance_drop_the_preparation_and_reads_stay_correct() {
+    let mut w = World::in_memory(schema()).unwrap();
+    let place = w.create_entity("N", None).unwrap();
+    let greg = w.create_entity("N", None).unwrap();
+    let arrival = w
+        .assert(greg, "visits", Value::Ref(place), Some(Tick(1)))
+        .unwrap()
+        .entries[0];
+    let ticks = [Tick(0), Tick(10_000)];
+    w.prepare_neighbor_snapshots(greg, "visits", Direction::Out, &ticks)
+        .unwrap();
+    let there = |w: &World, t: i64| {
+        !w.neighbors(greg, "visits", Direction::Out, Tick(t))
+            .unwrap()
+            .is_empty()
+    };
+    // Each move to a new date adds one event key and removes none. The
+    // arrival's own key is the first; 4,096 more are allowed.
+    for date in 2..=4_097 {
+        w.correct(arrival, moved(date)).unwrap();
+        assert!(w.has_neighbor_snapshots(), "dropped early at {date}");
+    }
+    assert!(!there(&w, 4_096) && there(&w, 4_097));
+    let before = kala_core::SnapshotPath::EventsOverflowed.count();
+    w.correct(arrival, moved(4_098)).unwrap();
+    assert!(!w.has_neighbor_snapshots());
+    assert!(kala_core::SnapshotPath::EventsOverflowed.count() > before);
+    // The ordinary indexes answer from here on.
+    assert!(!there(&w, 4_097) && there(&w, 4_098) && there(&w, 10_000));
+    w.correct(arrival, moved(5_000)).unwrap();
+    assert!(!there(&w, 4_999) && there(&w, 5_000));
+    // Preparing again starts from the one current date.
+    w.prepare_neighbor_snapshots(greg, "visits", Direction::Out, &ticks)
+        .unwrap();
+    assert!(w.has_neighbor_snapshots());
+    w.correct(arrival, moved(6_000)).unwrap();
+    assert!(w.has_neighbor_snapshots());
+    assert!(!there(&w, 5_999) && there(&w, 6_000));
+}
