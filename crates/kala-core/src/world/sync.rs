@@ -89,6 +89,22 @@ impl World {
         self.catch_up_within(log::CATCH_UP_WAIT)
     }
 
+    /// Validates and applies a sequence of complete committed standby delta
+    /// transactions in memory without touching disk. On failure, callers must
+    /// discard this handle so partial or poisoned state is never reused.
+    pub fn validate_standby_tail(&mut self, bytes: &[u8]) -> Result<usize, Error> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let tip = self
+            .journal
+            .chain_tip()
+            .ok_or_else(|| Error::Corrupt("standby validator has no chain tip".into()))?;
+        let next_entry = self.journal.next_entry();
+        let tail = log::parse_standby_tail(bytes, tip, next_entry)?;
+        self.apply_tail(tail, None)
+    }
+
     /// [`World::catch_up`], waiting up to `wait` for a writer to release
     /// its lock (zero: not at all).
     fn catch_up_within(&mut self, wait: Duration) -> Result<usize, Error> {

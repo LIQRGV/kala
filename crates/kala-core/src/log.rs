@@ -282,8 +282,8 @@ pub(crate) use file::read_log_file;
 pub(crate) use survey::{SurveyedTxn, TaggedFinding, survey};
 pub(crate) use writer::{
     CATCH_UP_WAIT, LogFile, LogWriter, PreparedGroup, READ_SETTLE_WAIT, Tail, WriterLock,
-    checkpoint_digests, checkpoint_suffix_digest, file_len, read_tail_at, scan_after_checkpoint,
-    scan_file, with_checkpoint_lock,
+    checkpoint_digests, checkpoint_suffix_digest, file_len, parse_standby_tail, read_tail_at,
+    scan_after_checkpoint, scan_file, with_checkpoint_lock,
 };
 pub use writer::{DEFAULT_BUSY_TIMEOUT, with_file_lock};
 

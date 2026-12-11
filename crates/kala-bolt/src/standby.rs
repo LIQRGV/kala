@@ -45,7 +45,7 @@ mod unix {
     use crate::log::{LogLimit, logln};
     use kala_core::{World, log::archive};
     use std::fs::{self, File, OpenOptions};
-    use std::io::{Read, Write};
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
@@ -56,7 +56,7 @@ mod unix {
         io::Error::new(io::ErrorKind::InvalidInput, msg)
     }
 
-    #[derive(PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     struct Stamp {
         dev: u64,
         ino: u64,
@@ -77,6 +77,42 @@ mod unix {
         })
     }
 
+    fn open_local_writer(local: &Path, expected: &Stamp) -> io::Result<File> {
+        fs::set_permissions(local, fs::Permissions::from_mode(0o600))?;
+        let opened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(local);
+        let restored = fs::set_permissions(local, fs::Permissions::from_mode(0o400));
+        let file = opened?;
+        restored?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || (meta.dev(), meta.ino()) != (expected.dev, expected.ino) {
+            return Err(invalid("standby journal identity changed during open"));
+        }
+        Ok(file)
+    }
+
+    fn append_durable(writer: &mut File, expected_len: u64, bytes: &[u8]) -> io::Result<()> {
+        writer.lock()?;
+        let res = (|| -> io::Result<()> {
+            let len = writer.metadata()?.len();
+            if len != expected_len {
+                return Err(invalid("local standby journal length changed unexpectedly"));
+            }
+            writer.seek(SeekFrom::End(0))?;
+            if let Err(e) = writer.write_all(bytes).and_then(|()| writer.sync_all()) {
+                let _ = writer.set_len(expected_len);
+                let _ = writer.sync_all();
+                return Err(e);
+            }
+            Ok(())
+        })();
+        let _ = writer.unlock();
+        res
+    }
+
     pub(crate) struct Standby {
         source: PathBuf,
         local: PathBuf,
@@ -84,7 +120,10 @@ mod unix {
         mark_path: PathBuf,
         mark: Option<Vec<u8>>,
         stamps: Option<(Stamp, Stamp)>,
-        applied_tx: u64,
+        stream: Option<((u64, u64), archive::StandbyStream)>,
+        validator: Option<World>,
+        local_writer: Option<((u64, u64), File)>,
+        pub(super) applied_tx: u64,
         _lock: File,
     }
 
@@ -163,6 +202,9 @@ mod unix {
                 mark_path,
                 mark,
                 stamps: None,
+                stream: None,
+                validator: None,
+                local_writer: None,
                 applied_tx: 0,
                 _lock: lock,
             };
@@ -170,7 +212,26 @@ mod unix {
             Ok(Some(s))
         }
 
-        fn refresh(&mut self) -> io::Result<()> {
+        fn reset_incremental(&mut self) {
+            self.stamps = None;
+            self.stream = None;
+            self.validator = None;
+            self.local_writer = None;
+        }
+
+        fn write_watermark(&mut self, watermark: &[u8]) -> io::Result<()> {
+            if self.mark.as_deref() != Some(watermark) {
+                let mut marker = NamedTempFile::new_in(&self.dir)?;
+                marker.write_all(watermark)?;
+                marker.as_file().sync_all()?;
+                marker.persist(&self.mark_path)?;
+                File::open(&self.dir)?.sync_all()?;
+                self.mark = Some(watermark.to_vec());
+            }
+            Ok(())
+        }
+
+        pub(super) fn refresh(&mut self) -> io::Result<()> {
             let source = stamp(&self.source)?;
             let previous = match stamp(&self.local) {
                 Ok(local) => Some(local),
@@ -191,9 +252,82 @@ mod unix {
                 {
                     return Ok(());
                 }
+                let can_incremental = self
+                    .stream
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == (source.dev, source.ino))
+                    && self.validator.is_some()
+                    && self
+                        .local_writer
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == (local.dev, local.ino));
+                if can_incremental {
+                    return self.refresh_incremental(source);
+                }
             }
+            self.refresh_full(source, previous)
+        }
+
+        fn refresh_incremental(&mut self, source: Stamp) -> io::Result<()> {
+            let delta = {
+                let (_, stream) = self.stream.as_ref().expect("incremental requires stream");
+                match stream.prepare_delta(&self.source) {
+                    Ok(Some(delta)) => delta,
+                    Ok(None) => {
+                        self.stamps = Some((source, stamp(&self.local)?));
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        self.reset_incremental();
+                        return Err(io::Error::other(e));
+                    }
+                }
+            };
+            let validator = self
+                .validator
+                .as_mut()
+                .expect("incremental requires validator");
+            if validator.validate_standby_tail(&delta.bytes).is_err() {
+                self.reset_incremental();
+                return Err(invalid("standby image failed replay validation"));
+            }
+            let expected_len = self
+                .stream
+                .as_ref()
+                .expect("incremental requires stream")
+                .1
+                .offset();
+            let (_, writer) = self
+                .local_writer
+                .as_mut()
+                .expect("incremental requires local writer");
+            if let Err(e) = append_durable(writer, expected_len, &delta.bytes) {
+                self.reset_incremental();
+                return Err(e);
+            }
+            let through = delta.through.0;
+            let added = delta.added;
+            if let Err(e) = self.write_watermark(&delta.watermark) {
+                self.reset_incremental();
+                return Err(e);
+            }
+            if let Some((_, stream)) = self.stream.as_mut() {
+                stream.commit_delta(delta);
+            }
+            logln!(
+                "event=standby_caught_up through_tx={} applied={} sampled_lag_tx=0",
+                through,
+                added
+            );
+            self.applied_tx = through;
+            self.stamps = Some((source, stamp(&self.local)?));
+            Ok(())
+        }
+
+        fn refresh_full(&mut self, source: Stamp, previous: Option<Stamp>) -> io::Result<()> {
+            self.reset_incremental();
             let mut image = NamedTempFile::new_in(&self.dir)?;
-            let progress = archive::replica_image(
+            let (stream, progress) = archive::StandbyStream::bootstrap(
                 &self.source,
                 previous.as_ref().map(|_| self.local.as_path()),
                 self.mark.as_deref(),
@@ -206,7 +340,6 @@ mod unix {
             if crate::system::is_system(&checked) {
                 return Err(invalid("standby source may not contain system accounts"));
             }
-            drop(checked);
             // A durable empty marker records intentionally managed state before
             // the first publication. Unmanaged existing files are never adopted.
             if !self.mark_path.try_exists()? {
@@ -215,7 +348,12 @@ mod unix {
                 marker.persist_noclobber(&self.mark_path)?;
                 File::open(&self.dir)?.sync_all()?;
             }
-            if staged {
+            let rw = if staged {
+                let rw = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(image.path())?;
                 image
                     .as_file()
                     .set_permissions(fs::Permissions::from_mode(0o400))?;
@@ -226,22 +364,27 @@ mod unix {
                     image.persist_noclobber(&self.local)?;
                 }
                 File::open(&self.dir)?.sync_all()?;
-            }
-            if self.mark.as_ref() != Some(&progress.watermark) {
-                let mut marker = NamedTempFile::new_in(&self.dir)?;
-                marker.write_all(&progress.watermark)?;
-                marker.as_file().sync_all()?;
-                marker.persist(&self.mark_path)?;
-                File::open(&self.dir)?.sync_all()?;
-                self.mark = Some(progress.watermark);
-            }
+                rw
+            } else {
+                open_local_writer(
+                    &self.local,
+                    previous
+                        .as_ref()
+                        .expect("non-staged refresh implies previous local file"),
+                )?
+            };
+            self.write_watermark(&progress.watermark)?;
             logln!(
                 "event=standby_caught_up through_tx={} applied={} sampled_lag_tx=0",
                 progress.through.0,
                 progress.added
             );
             self.applied_tx = progress.through.0;
-            self.stamps = Some((source, stamp(&self.local)?));
+            let local_stamp = stamp(&self.local)?;
+            self.local_writer = Some(((local_stamp.dev, local_stamp.ino), rw));
+            self.validator = Some(checked);
+            self.stream = Some(((source.dev, source.ino), stream));
+            self.stamps = Some((source, local_stamp));
             Ok(())
         }
 
@@ -288,5 +431,41 @@ impl Standby {
             io::ErrorKind::Unsupported,
             "filesystem standby requires Unix",
         ))
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub struct StandbyBench(Standby);
+
+#[cfg(feature = "test-hooks")]
+impl StandbyBench {
+    pub fn prepare(dir: &Path, cfg: &ServerConfig) -> io::Result<Option<Self>> {
+        Standby::prepare(dir, cfg).map(|opt| opt.map(Self))
+    }
+
+    pub fn refresh(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.0.refresh()
+        }
+        #[cfg(not(unix))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "filesystem standby requires Unix",
+            ))
+        }
+    }
+
+    pub fn applied_tx(&self) -> u64 {
+        #[cfg(unix)]
+        {
+            self.0.applied_tx
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
     }
 }

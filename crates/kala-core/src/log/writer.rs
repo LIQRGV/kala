@@ -683,6 +683,34 @@ pub(crate) fn scan_after_checkpoint(
     read_tail(file, tip, next_entry, true, Duration::ZERO)
 }
 
+/// Scan an exact slice of complete committed standby delta transactions
+/// continuing after `tip` and `next_entry` into a [`Tail`] without disk I/O.
+pub(crate) fn parse_standby_tail(
+    bytes: &[u8],
+    tip: ChainTip,
+    next_entry: EntryId,
+) -> Result<Tail, Error> {
+    let from = ScanFrom {
+        offset: tip.end,
+        next_tx: tip.tx.0 + 1,
+        next_entry: next_entry.0,
+        link: tip.checksum,
+    };
+    let scan = scan_txns(bytes, from)?;
+    if scan.cause.is_some() || scan.valid_len != bytes.len() {
+        return Err(Error::Corrupt(
+            "standby delta contains incomplete or trailing bytes".into(),
+        ));
+    }
+    Ok(Tail {
+        entries: scan.entries,
+        tip: scan.tip,
+        rest: Vec::new(),
+        cause: None,
+        bytes_read: bytes.len() as u64,
+    })
+}
+
 /// How long an explicit catch-up (`World::catch_up`) waits for the shared
 /// lock while a writer holds the exclusive one, before it reports "nothing
 /// yet". A commit holds its lock for a write and an fsync, so this is
@@ -724,6 +752,32 @@ impl LogFile {
             .settle_lock(DEFAULT_BUSY_TIMEOUT)?
             .ok_or(Error::WorldLocked)?;
         read_to_len(&self.0)
+    }
+
+    /// Copy settled bytes starting at `from` through the current file end.
+    pub(super) fn settled_tail(&self, from: u64) -> Result<Vec<u8>, Error> {
+        let _held = self
+            .settle_lock(DEFAULT_BUSY_TIMEOUT)?
+            .ok_or(Error::WorldLocked)?;
+        let mut file = &self.0;
+        let len = file.metadata()?.len();
+        if len < from {
+            return Err(Error::Corrupt(
+                "source fell behind the standby watermark".into(),
+            ));
+        }
+        file.seek(SeekFrom::Start(from))?;
+        let expected = len - from;
+        let mut bytes = Vec::with_capacity(usize::try_from(expected).unwrap_or(0));
+        file.take(expected).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "log file shrank during standby tail read",
+            )
+            .into());
+        }
+        Ok(bytes)
     }
 
     /// [`scan_file`] of this file.

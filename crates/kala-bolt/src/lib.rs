@@ -20,6 +20,9 @@ pub mod transport;
 #[doc(hidden)]
 pub use server::{Hook, OpenCounts};
 pub use server::{Server, ServerConfig};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use standby::StandbyBench;
 
 // The `system` database lives in kala-system; `crate::system` names it here.
 use kala_system::system;
