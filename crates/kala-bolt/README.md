@@ -648,10 +648,32 @@ as one transaction; any failed form discards everything and enters Failed.
 BEGIN and auto-commit RUN accept `db`, `mode` (`r`/`w`, default `w`),
 `tx_timeout` (nonnegative milliseconds, capped by the server; zero uses the cap),
 `tx_metadata` (a map, at most 16 KiB), and `bookmarks`.
-`tx_metadata.concurrency_mode` is `weak` or `optimistic`; other metadata is ignored.
+`tx_metadata.concurrency_mode` is `weak` or `optimistic`;
+`tx_metadata.summary_details` is `full` (default) or `compact` (omits per-op
+`kala.ops` and `kala.entries` while keeping totals, `ops_omitted`,
+`entries_omitted`, `tick_*`, `stats`, `bookmark`, and `notifications`); other
+metadata is ignored.
 A leading `[:concurrency :weak]` or `:optimistic` overrides this default, but only
 the first write form may set it inside an explicit transaction.
 Notification preferences are accepted and ignored. Impersonation is refused.
+
+Reproduce the wire-size and latency measurements for write `RETURN elementId(n)`
+and `tx_metadata.summary_details` (`full` vs `compact`) over loopback Bolt with:
+
+```sh
+cargo run --release --locked -p kala-bolt --example write_element_id
+```
+
+| Case | Median / p95 (µs) | `RECORD` bytes | `SUCCESS` summary bytes | Total bytes |
+| --- | ---: | ---: | ---: | ---: |
+| `single_return_node` (`full`) | 3,390 / 4,315 | 1,103 | 984 | 2,087 |
+| `single_return_element_id` (`full`) | 3,312 / 3,691 | 11 | 991 | 1,002 |
+| `single_return_element_id_compact` | 3,256 / 3,551 | 11 | 355 | 366 |
+| `batch200_return_node` (`full`) | 20,917 / 223,924 | 119,098 | 127,857 | 246,955 |
+| `batch200_return_element_id` (`full`) | 16,064 / 18,064 | 2,600 | 127,864 | 130,464 |
+| `batch200_return_element_id_compact` | 13,596 / 14,419 | 2,600 | 365 | 2,965 |
+| `two_roundtrip_link` | 3,851 / 4,161 | 43 | 459 | 502 |
+| `one_roundtrip_link` | 3,249 / 3,871 | 11 | 402 | 413 |
 
 **Snapshots.** Every BEGIN, in any mode, pins the shared read snapshot (after any
 bookmark wait) and costs nothing else: drivers begin in write mode by default,

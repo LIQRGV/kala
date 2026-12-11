@@ -1895,3 +1895,68 @@ fn indexed_property_endpoints_see_staged_writes_and_commit_one_edge() {
         vec![vec![string("Target")]]
     );
 }
+
+#[test]
+fn autocommit_write_returns_final_element_id_and_stores_it() {
+    let server = writable_server();
+    let mut client = Client::ready(&server);
+    let created = client.query("CREATE (n:CHARACTER {kala_handle:'auto_el'}) RETURN elementId(n)");
+    assert_eq!(created.len(), 1);
+    let expected = client.query("MATCH (n {kala_handle:'auto_el'}) RETURN elementId(n)");
+    assert_eq!(created, expected);
+    let stored = client.query(
+        "MATCH (m {kala_handle:'greg'}) CREATE (n:CHARACTER {kala_handle:'auto_link', ref_id: elementId(m)}) RETURN n.ref_id, elementId(m)",
+    );
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0][0], stored[0][1]);
+}
+
+#[test]
+fn compact_summary_details_omit_per_op_and_entry_lists_while_keeping_totals_and_notifications() {
+    let server = writable_server();
+    let mut client = Client::ready(&server);
+    let values = Value::List((0..20).map(Value::Integer).collect());
+    client.run(
+        "UNWIND $values AS v CREATE (:CHARACTER {hp:v}) AT TICK 905",
+        map(&[("values", values)]),
+        map(&[(
+            "tx_metadata",
+            map(&[("summary_details", string("compact"))]),
+        )]),
+    );
+    let (records, summary) = client.pull(-1);
+    assert!(records.is_empty());
+    assert!(summary.contains_key("bookmark"));
+    assert_eq!(summary.get("type"), Some(&string("rw")));
+    let Value::Map(stats) = &summary["stats"] else {
+        panic!("{summary:?}")
+    };
+    assert_eq!(stats.get("nodes-created"), Some(&Value::Integer(20)));
+    assert_eq!(stats.get("properties-set"), Some(&Value::Integer(20)));
+    let Value::Map(kala) = &summary["kala"] else {
+        panic!("{summary:?}")
+    };
+    assert_eq!(kala.get("changed"), Some(&Value::Integer(20)));
+    assert_eq!(kala.get("ops"), Some(&Value::List(vec![])));
+    assert_eq!(kala.get("entries"), Some(&Value::List(vec![])));
+    assert_eq!(kala.get("ops_omitted"), Some(&Value::Integer(40)));
+    assert_eq!(kala.get("entries_omitted"), Some(&Value::Integer(20)));
+    assert_eq!(kala.get("tick_min"), Some(&Value::Integer(905)));
+    assert_eq!(kala.get("tick_max"), Some(&Value::Integer(905)));
+    assert_eq!(kala.get("tick_count"), Some(&Value::Integer(40)));
+
+    // Overlap notifications still arrive under compact summary_details.
+    client.run(
+        "MATCH (g {kala_handle:'greg'}) SET g.located_in = 'ashford' AT TICK -300",
+        map(&[]),
+        map(&[(
+            "tx_metadata",
+            map(&[("summary_details", string("compact"))]),
+        )]),
+    );
+    let (_, overlap_summary) = client.pull(-1);
+    let Value::List(notes) = &overlap_summary["notifications"] else {
+        panic!("{overlap_summary:?}")
+    };
+    assert!(!notes.is_empty());
+}

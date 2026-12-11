@@ -22,6 +22,7 @@ use std::{
 pub(crate) struct Options {
     pub read_only: bool,
     pub concurrency: ConcurrencyMode,
+    pub compact_summary: bool,
     pub timeout: Duration,
     pub bookmark: u64,
 }
@@ -34,6 +35,7 @@ impl Options {
             _ => return Err(Failure::invalid()),
         };
         let mut concurrency = ConcurrencyMode::default();
+        let mut compact_summary = false;
         if let Some(metadata) = extra.get("tx_metadata") {
             let Value::Map(metadata) = metadata else {
                 return Err(Failure::invalid());
@@ -46,6 +48,18 @@ impl Options {
             .map_err(|_| Failure::new(INVALID, "tx_metadata exceeds the 16 KiB limit"))?;
             if let Some(mode) = metadata.get("concurrency_mode") {
                 concurrency = ConcurrencyMode::parse(mode)?;
+            }
+            if let Some(details) = metadata.get("summary_details") {
+                match details {
+                    Value::String(s) if s == "full" => compact_summary = false,
+                    Value::String(s) if s == "compact" => compact_summary = true,
+                    _ => {
+                        return Err(Failure::new(
+                            INVALID,
+                            "summary_details must be full or compact",
+                        ));
+                    }
+                }
             }
         }
         let timeout = match extra.get("tx_timeout") {
@@ -84,6 +98,7 @@ impl Options {
         Ok(Self {
             read_only,
             concurrency,
+            compact_summary,
             timeout,
             bookmark,
         })
@@ -125,6 +140,7 @@ pub(crate) struct Transaction {
     pub read_only: bool,
     /// The selected mode; applied to a writer when it opens.
     pub concurrency: ConcurrencyMode,
+    pub compact_summary: bool,
     pub forms: Vec<StagedWrite>,
     pub bytes: usize,
     pub queried: bool,
@@ -308,6 +324,52 @@ mod tests {
                 failure.message,
                 "concurrency_mode must be weak, optimistic or pessimistic"
             );
+        }
+    }
+
+    #[test]
+    fn begin_metadata_selects_summary_details() {
+        let config = ServerConfig::default();
+        assert!(
+            !Options::parse(&Map::new(), "varrow", &config)
+                .unwrap()
+                .compact_summary
+        );
+        let full = Map::from([(
+            "tx_metadata".into(),
+            Value::Map(Map::from([(
+                "summary_details".into(),
+                Value::String("full".into()),
+            )])),
+        )]);
+        assert!(
+            !Options::parse(&full, "varrow", &config)
+                .unwrap()
+                .compact_summary
+        );
+        let compact = Map::from([(
+            "tx_metadata".into(),
+            Value::Map(Map::from([(
+                "summary_details".into(),
+                Value::String("compact".into()),
+            )])),
+        )]);
+        assert!(
+            Options::parse(&compact, "varrow", &config)
+                .unwrap()
+                .compact_summary
+        );
+
+        for invalid in [Value::String("minimal".into()), Value::Integer(1)] {
+            let extra = Map::from([(
+                "tx_metadata".into(),
+                Value::Map(Map::from([("summary_details".into(), invalid)])),
+            )]);
+            let Err(failure) = Options::parse(&extra, "varrow", &config) else {
+                panic!("invalid summary_details accepted");
+            };
+            assert_eq!(failure.code, INVALID);
+            assert_eq!(failure.message, "summary_details must be full or compact");
         }
     }
 }

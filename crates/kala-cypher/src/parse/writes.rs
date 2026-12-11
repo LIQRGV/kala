@@ -110,6 +110,12 @@ impl Parser<'_> {
                             return Err(self.err("returning a path after writes is not supported yet"));
                         }
                     }
+                    Expr::Function(kala_query::RowFn::ElementId, arg) => {
+                        let Expr::Var(n) = arg.as_ref() else {
+                            return Err(self.err("elementId() takes a node or relationship variable"));
+                        };
+                        self.is_bound(n, &bindings)?;
+                    }
                     Expr::Param(_) | Expr::Value(_) | Expr::Null => {}
                     _ => return Err(self.err("aggregates and computed expressions in RETURN after writes are not supported yet")),
                 }
@@ -344,6 +350,12 @@ impl Parser<'_> {
     ) -> Result<(), CypherError> {
         match e {
             Expr::Var(n) | Expr::Property { entity: n, .. } => {
+                self.is_bound(n, bindings)?;
+            }
+            Expr::Function(kala_query::RowFn::ElementId, arg) => {
+                let Expr::Var(n) = arg.as_ref() else {
+                    return Err(self.err("elementId() takes a node or relationship variable"));
+                };
                 self.is_bound(n, bindings)?;
             }
             Expr::List(xs) => {

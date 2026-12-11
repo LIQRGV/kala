@@ -84,9 +84,12 @@ comparison is still evaluated, and the text is an ID, never a handle:
 relationship pattern that holds an edge can be sought by its `edge#…` ID; a
 bare node pattern never binds an edge, so it does not match one. Relationship
 IDs filter by value but have no seek, and `id()` is not supported.
-`elementId()` works in the reading part only: `CREATE … RETURN elementId(n)`
-and `SET n.x = elementId(m)` are refused. A write returns `n`, and the client
-reads its `element_id`.
+`elementId()` also works in write `RETURN`, `SET`, `CREATE`, and `MERGE`
+expressions for any bound node or relationship variable (`NULL` returns `NULL`;
+other runtime values raise a type error). Auto-commit `RETURN` remaps to the
+final committed ID if concurrent writes renumber it; inside `BEGIN`, `PULL` on a
+provisional ID (or storing a provisional ID into a property via `SET`/`CREATE`)
+pins it so concurrent renumbering returns a retryable conflict.
 A path never repeats an edge; all relationship patterns in one MATCH also
 exclude edges used by its other patterns. Nodes may repeat; a bidirectional
 relationship is still one edge. Separate MATCH clauses may reuse an edge.
@@ -135,9 +138,12 @@ handle index when a pattern's property map gives it a string literal, a
 `$parameter`, a value an earlier clause bound (`UNWIND $hs AS h MATCH (n
 {kala_handle: h})`) or a map row's field (`UNWIND $rows AS row MATCH (a
 {kala_handle: row.src}), (b {kala_handle: row.dst})`): one lookup per row,
-whatever the world's size. A `WHERE n.kala_handle = …` comparison is an
-ordinary filter over the nodes the pattern scans, for every kind of value;
-put the handle in the property map. `handle` is ordinary data. Unknown labels/types match nothing; unknown properties yield NULL,
+whatever the world's size. In a non-`OPTIONAL` `MATCH`, a top-level `AND`
+equality `WHERE n.kala_handle = …` (or swapped) against a string literal,
+`$parameter`, bound variable, map-row field, or bound node property also seeks
+`n` through the handle index (`Row seek ?n by handle`); disjunctions (`OR`,
+`XOR`), negations, `<>`, and `OPTIONAL MATCH` stay ordinary filters. `handle` is
+ordinary data. Unknown labels/types match nothing; unknown properties yield NULL,
 including names not yet defined at the requested canon. Name resolution uses
 the latest name table, as elsewhere in Kala.
 
@@ -474,9 +480,28 @@ and ignored. Uniqueness, existence, key and relationship constraints,
 `CREATE INDEX` and `DROP …` are refused.
 
 A write without RETURN produces zero records. RETURN accepts bound variables,
-property access, literals and parameters. Auto-commit renders graph values
+property access, `elementId(var)`, literals and parameters. Auto-commit renders graph values
 at each row's write tick with final IDs and committed properties. Within BEGIN,
 write RETURN can read staged properties. Sending a provisional identity
 protects it against renumbering at COMMIT. A later MATCH still reads the
 transaction snapshot. Ordering, aggregation and a new reading pipeline
 after a write are outside this subset.
+
+### Handle-seek measurements
+
+```sh
+cargo run --release --locked -p kala-cypher --example handle_seek
+```
+
+On a 50,020-node world (25,000 `Person`, 25,000 `Place`, 20 `Link` nodes,
+measured at latest and older canon), promoting top-level `AND` equalities on
+`kala_handle` to `Row seek ?n by handle` produced:
+
+| Case | Canon | Baseline median (µs) / steps | After median (µs) / steps |
+| --- | --- | ---: | ---: |
+| `literal` (`WHERE n.kala_handle = 'p12345'`) | latest / older | 24,705 / 501,594 · 25,645 / 501,584 | 5 / 33 · 5 / 33 |
+| `param_swapped` (`WHERE $h = n.kala_handle`) | latest / older | 25,044 / 501,594 · 24,008 / 501,584 | 5 / 32 · 5 / 32 |
+| `typed_and` (`:Person` + `AND n.score >= 0`) | latest / older | 33,701 / 576,000 · 33,107 / 576,000 | 8 / 55 · 9 / 55 |
+| `unwind_rows` (100 rows) | latest / older | Failed `RowLimit` (3.56 s / 60.16M · 3.67 s / 60.16M raised) | 221 / 3,887 · 204 / 3,887 |
+| `correlated_join` (20 rows) | latest / older | Failed `RowLimit` (285 ms / 6.02M · 299 ms / 6.02M raised) | 84 / 924 · 78 / 924 |
+| `or_control` (unseekable `OR`) | latest / older | 14,872 / 501,868 · 14,099 / 501,868 | 13,076 / 501,868 · 12,964 / 501,868 |

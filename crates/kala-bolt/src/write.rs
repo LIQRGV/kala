@@ -469,6 +469,7 @@ pub(crate) struct Summary {
     entries_omitted: usize,
     ids_omitted: usize,
     notifications_omitted: usize,
+    compact: bool,
 }
 fn notification(code: &str, title: &str, description: String, warning: bool) -> Value {
     Value::Map(
@@ -493,6 +494,10 @@ impl Summary {
             remaining: max.saturating_sub(1024) / 2,
             ..Self::default()
         }
+    }
+    pub fn with_compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
     }
     fn notify(&mut self, value: Value) {
         let cost = packstream::encode_with_limits(&value, self.remaining, 32)
@@ -526,6 +531,10 @@ impl Summary {
             *lo = (*lo).min(op.tick.0);
             *hi = (*hi).max(op.tick.0);
             *count += 1;
+            if self.compact {
+                self.ops_omitted += 1;
+                continue;
+            }
             let cost = 192usize.saturating_add(op.entries.len().saturating_mul(9));
             if cost > self.remaining {
                 self.ops_omitted += 1;
@@ -549,12 +558,16 @@ impl Summary {
         self.tx = result.tx.0;
         self.changed += result.changed;
         self.declared += result.declared;
-        for entry in &result.entries {
-            if self.remaining >= 16 {
-                self.remaining -= 16;
-                self.entries.push(*entry);
-            } else {
-                self.entries_omitted += 1;
+        if self.compact {
+            self.entries_omitted += result.entries.len();
+        } else {
+            for entry in &result.entries {
+                if self.remaining >= 16 {
+                    self.remaining -= 16;
+                    self.entries.push(*entry);
+                } else {
+                    self.entries_omitted += 1;
+                }
             }
         }
         self.updates |= result.committed;
@@ -753,14 +766,21 @@ impl Summary {
         }
         // A durable commit always has a bounded SUCCESS. Details are optional;
         // the bookmark, tx, totals and counters must never be lost to encoding.
-        for field in ["notifications", "ops", "ids", "entries"] {
-            while packstream::encode_with_limits(
-                &Value::Structure(0x70, vec![Value::Map(map.clone())]),
-                max.saturating_sub(32),
-                depth,
-            )
-            .is_err()
+        fn fits(map: &mut Map, max: usize, depth: usize) -> bool {
+            let msg = Value::Structure(0x70, vec![Value::Map(std::mem::take(map))]);
+            let ok = packstream::encode_with_limits(&msg, max.saturating_sub(32), depth).is_ok();
+            if let Value::Structure(_, mut fields) = msg
+                && let Some(Value::Map(restored)) = fields.pop()
             {
+                *map = restored;
+            }
+            ok
+        }
+        if fits(&mut map, max, depth) {
+            return map;
+        }
+        for field in ["notifications", "ops", "ids", "entries"] {
+            loop {
                 let target = if field == "notifications" {
                     &mut map
                 } else {
@@ -785,6 +805,9 @@ impl Summary {
                     .or_insert(Value::Integer(0));
                 if let Value::Integer(count) = count {
                     *count += omitted as i64;
+                }
+                if fits(&mut map, max, depth) {
+                    return map;
                 }
             }
         }

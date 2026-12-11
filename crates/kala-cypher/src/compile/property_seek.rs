@@ -34,6 +34,57 @@ impl Compiler<'_> {
             _ => false,
         }
     }
+    /// Seek unbound path nodes named by a top-level `n.kala_handle = <expr>`
+    /// conjunct before scanning or property-seeking. The predicate stays in the
+    /// residual `Select` so contradictory or non-seekable conjuncts keep exact semantics.
+    pub(super) fn where_handle_seeks(
+        &mut self,
+        path: &Path,
+        vars: &[Var],
+        tick: &TickSource,
+        predicate: Option<&Expr<String>>,
+    ) -> Result<(), CypherError> {
+        let Some(predicate) = predicate else {
+            return Ok(());
+        };
+        for (node, var) in path.nodes.iter().zip(vars) {
+            if self.bound.contains(var) {
+                continue;
+            }
+            let Some(name) = &node.name else {
+                continue;
+            };
+            let mut candidates = Vec::new();
+            where_comparisons(predicate, name, &mut candidates);
+            let Some((_, rhs, _)) = candidates.into_iter().find(|(key, rhs, comparison)| {
+                *key == "kala_handle"
+                    && *comparison == CmpOp::Eq
+                    && matches!(
+                        rhs,
+                        Expr::Value(Value::Str(_))
+                            | Expr::Param(_)
+                            | Expr::Var(_)
+                            | Expr::RowField { .. }
+                            | Expr::Property { .. }
+                    )
+                    && self.lookup_input(rhs)
+            }) else {
+                continue;
+            };
+            let expr = self.property_input("kala_handle", rhs)?;
+            let handle = match expr {
+                Expr::Var(v) => v,
+                other => self.bind_fresh(other),
+            };
+            self.row(RowAction::NodeByHandle {
+                var: var.clone(),
+                handle,
+                tick: tick.clone(),
+            });
+            self.bound.insert(var.clone());
+        }
+        Ok(())
+    }
     /// Return the position bound by the lookup. The executor also checks the
     /// labels and full property equality before yielding a candidate.
     pub(super) fn property_seek(
