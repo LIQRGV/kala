@@ -487,16 +487,21 @@ fn a_base_keeps_serving_handles_on_other_threads() {
     let bases = BaseRegistry::new();
     let mut writer = World::open_with_bases(&path, &bases).unwrap();
     let expected = state(&writer);
+    // Every reader opens before the first commit. A reader that opened
+    // after another had rotated to a new generation would load that one.
+    let opened = std::sync::Barrier::new(5);
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..4)
             .map(|_| {
                 scope.spawn(|| {
                     let reader = World::open_read_only_with_bases(&path, &bases).unwrap();
+                    opened.wait();
                     reader.checkpoint_incremental(25).unwrap();
                     reader
                 })
             })
             .collect();
+        opened.wait();
         for n in 0..20 {
             writer
                 .assert(greg, "tag", tag(&format!("w{n}")), Some(Tick(100 + n)))
