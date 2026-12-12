@@ -210,7 +210,7 @@ impl Txn<'_> {
                 points.insert((entity, change.tick, change.value.clone()), change);
             }
         }
-        for staged in &self.s.entries {
+        for staged in &self.s.staging.entries {
             meter.check()?;
             let (fact, mark) = staged.key_and_mark();
             if fact.attr != attr {
@@ -261,7 +261,7 @@ impl Txn<'_> {
         name: &str,
         options: MigrationOptions,
     ) -> Result<MigrationReport, Error> {
-        let recorded = self.s.track.then(|| options.clone());
+        let recorded = self.s.tracking.track.then(|| options.clone());
         self.recorded(
             |_| Call::Migrate {
                 name: name.to_owned(),
@@ -304,6 +304,7 @@ impl Txn<'_> {
             report.skipped = conversion.invalid.len();
             // The marker authorizes only the exact copy sequence replay regenerates.
             txn.s
+                .staging
                 .order
                 .push(OrderedEntry::Schema(SchemaEdit::Migration {
                     source,
@@ -312,11 +313,11 @@ impl Txn<'_> {
                 }));
             txn.retire_source(&m)?;
             txn.declare_replacement(&m)?;
-            let first_edge = txn.s.ids.edges.len();
+            let first_edge = txn.s.staging.ids.edges.len();
             let edge_map = txn.copy_change_points(&m, history, conversion, &mut report)?;
             txn.copy_edge_properties(source, &edge_map, &mut report)?;
-            report.edges = txn.s.ids.edges.len() - first_edge;
-            txn.s.schema_changes.push(SchemaChange::Migration {
+            report.edges = txn.s.staging.ids.edges.len() - first_edge;
+            txn.s.schema.schema_changes.push(SchemaChange::Migration {
                 name: name.into(),
                 from: old.value_type,
                 to: def.value_type,
@@ -339,7 +340,7 @@ impl Txn<'_> {
         check_direction(m.def)?;
         if m.old.kind == Kind::State && m.def.kind == Kind::Event {
             let logged_retract = self.world.journal.has_retract_of(m.source);
-            let staged_retract = self.s.entries.iter().any(|e| {
+            let staged_retract = self.s.staging.entries.iter().any(|e| {
                 let (f, mark) = e.key_and_mark();
                 f.attr == m.source && mark == Mark::Retract
             });
@@ -524,7 +525,7 @@ impl Txn<'_> {
             let old_edge = if let Value::Ref(other) = c.value {
                 self.world
                     .catalog
-                    .edge_of(&self.s.ids, entity, m.source, other)
+                    .edge_of(&self.s.staging.ids, entity, m.source, other)
             } else {
                 None
             };
@@ -596,7 +597,7 @@ impl Txn<'_> {
         // Edge properties of deprecated attributes (e.g. `x@old` from an
         // earlier migration) are history too and must follow their edges.
         let fact = self.world.prepare_fact(
-            &self.s.ids,
+            &self.s.staging.ids,
             FactRequest {
                 entity,
                 attr: name,
@@ -609,23 +610,25 @@ impl Txn<'_> {
         )?;
         check_entry_size(name, &fact)?;
         let edge = if let Some(target) = fact.target {
-            if let Some(edge) =
-                self.world
-                    .catalog
-                    .prepare_edge(&self.s.ids, fact.entity, fact.attr, target)?
-            {
+            if let Some(edge) = self.world.catalog.prepare_edge(
+                &self.s.staging.ids,
+                fact.entity,
+                fact.attr,
+                target,
+            )? {
                 self.s
+                    .staging
                     .order
-                    .push(OrderedEntry::Edge(self.s.ids.edges.len()));
-                self.s.ids.push_edge(edge);
+                    .push(OrderedEntry::Edge(self.s.staging.ids.edges.len()));
+                self.s.staging.ids.push_edge(edge);
             }
             self.world
                 .catalog
-                .edge_of(&self.s.ids, fact.entity, fact.attr, target)
+                .edge_of(&self.s.staging.ids, fact.entity, fact.attr, target)
         } else {
             None
         };
-        if has_key(&self.s.staged, &fact) {
+        if has_key(&self.s.staging.staged, &fact) {
             return Err(Error::TxnKeyConflict {
                 entity,
                 attr: name.into(),
@@ -671,7 +674,7 @@ impl World {
         // recorded for a commit that never happens.
         let mut txn = self.begin_without_catch_up();
         txn.s.replaying = true;
-        txn.s.track = false;
+        txn.s.tracking.track = false;
         txn.migrate_attribute(&name, options)?;
         let encoded = txn.encode_ordered()?;
         let expected_marker = EntryBody::Schema(SchemaEdit::Migration {

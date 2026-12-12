@@ -736,9 +736,17 @@ impl Writer<'_, '_> {
                 }
             }
         }
-        Ok(self
-            .stager
-            .fact(self.tx, id, key, value, op, None, Precision::Exact)?)
+        Ok(self.stager.fact(
+            self.tx,
+            kala_core::write::FactWrite {
+                entity: id,
+                attr: key,
+                value,
+                op,
+                at: None,
+                precision: Precision::Exact,
+            },
+        )?)
     }
     /// A string written to a ref attribute names an entity by its handle, as
     /// a Datalog form's `:handle` does (entities created earlier in the

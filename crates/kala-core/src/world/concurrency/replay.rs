@@ -106,12 +106,12 @@ impl Txn<'_> {
     /// tick the transaction began with (`ops`: its recorded operations)
     /// while the world it is committed over has another latest tick.
     pub(in crate::world) fn tick_moved(&self, ops: &[Recorded]) -> Option<TickMoved> {
-        let from = self.s.base_tick;
+        let from = self.s.staging.base_tick;
         let to = self.world.latest_tick();
         // A transaction that records operations knows whether a write that
         // fell back to the base tick was actually made (not only resolved).
-        let used = self.s.used_base_tick.get()
-            && (!self.s.track
+        let used = self.s.tracking.used_base_tick.get()
+            && (!self.s.tracking.track
                 || ops.iter().any(|r| {
                     matches!(
                         r.call,
@@ -134,15 +134,15 @@ impl Txn<'_> {
         call: impl FnOnce(&T) -> Call,
         f: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        if !self.s.track || self.s.nested {
+        if !self.s.tracking.track || self.s.tracking.nested {
             return f(self);
         }
-        let edges_before = self.s.ids.edges.len();
-        self.s.nested = true;
+        let edges_before = self.s.staging.ids.edges.len();
+        self.s.tracking.nested = true;
         let result = f(self);
-        self.s.nested = false;
+        self.s.tracking.nested = false;
         if let Ok(value) = &result {
-            let edges = self.s.ids.edges[edges_before..]
+            let edges = self.s.staging.ids.edges[edges_before..]
                 .iter()
                 .map(|e| {
                     let attr = self.world.catalog.attributes[e.attr.0 as usize]
@@ -151,7 +151,7 @@ impl Txn<'_> {
                     (e.id, e.source, attr, e.target)
                 })
                 .collect();
-            self.s.ops.push(Recorded {
+            self.s.tracking.ops.push(Recorded {
                 call: call(value),
                 edges,
             });
@@ -181,8 +181,8 @@ impl Txn<'_> {
         applied: usize,
         warn: bool,
     ) -> Result<CommitResult, Error> {
-        let reads = std::mem::take(&mut *self.s.reads.borrow_mut());
-        let optimistic = self.s.concurrency == Concurrency::Optimistic;
+        let reads = std::mem::take(&mut *self.s.tracking.reads.borrow_mut());
+        let optimistic = self.s.tracking.concurrency == Concurrency::Optimistic;
         // Reads made on an older snapshot ([`Txn::set_read_version`]) are
         // checked from there on.
         let behind = self.reads_behind();
@@ -198,23 +198,24 @@ impl Txn<'_> {
             let first = TxId(self.s.tx.0 - behind as u64);
             reads.check(self.world, first, applied)?;
         }
-        let ops = std::mem::take(&mut self.s.ops);
-        let exposed = self.s.ids_exposed;
-        let base_tick = self.s.base_tick;
+        let ops = std::mem::take(&mut self.s.tracking.ops);
+        let exposed = self.s.tracking.ids_exposed;
+        let base_tick = self.s.staging.base_tick;
         let tick_moved = self.tick_moved(&ops);
         // The edges every handle knows now: one found among them for a
         // triple this transaction interned is a newer commit's.
         let committed_edges = self.world.catalog.edges.len() as u64;
 
         let deadline = self.s.deadline;
-        let (additions_only, unknown_settings) = (self.s.additions_only, self.s.unknown_settings);
+        let (additions_only, unknown_settings) =
+            (self.s.schema.additions_only, self.s.schema.unknown_settings);
         let mut fresh = self.world.begin_without_catch_up();
         fresh.s.deadline = deadline;
         fresh.s.held = Some(held);
-        fresh.s.track = false;
-        fresh.s.base_tick = base_tick;
-        fresh.s.additions_only = additions_only;
-        fresh.s.unknown_settings = unknown_settings;
+        fresh.s.tracking.track = false;
+        fresh.s.staging.base_tick = base_tick;
+        fresh.s.schema.additions_only = additions_only;
+        fresh.s.schema.unknown_settings = unknown_settings;
         // Provisional ID -> final ID, for every ID this transaction
         // allocated (edges as entity IDs).
         let mut map: HashMap<EntityId, EntityId> = HashMap::new();
@@ -227,8 +228,8 @@ impl Txn<'_> {
                 Value::Ref(id) => Value::Ref(translate(*id)),
                 other => other.clone(),
             };
-            let entries_before = fresh.s.entries.len();
-            let schema_before = fresh.s.schema_changes.len();
+            let entries_before = fresh.s.staging.entries.len();
+            let schema_before = fresh.s.schema.schema_changes.len();
             let mut outcome = FinalizedOp {
                 changed: 0,
                 declared: 0,
@@ -422,8 +423,8 @@ impl Txn<'_> {
                     ids.edges.push((*provisional, fin));
                 }
             }
-            outcome.changed = fresh.s.entries.len() - entries_before;
-            outcome.declared = fresh.s.schema_changes.len() - schema_before;
+            outcome.changed = fresh.s.staging.entries.len() - entries_before;
+            outcome.declared = fresh.s.schema.schema_changes.len() - schema_before;
             outcomes.push(outcome);
         }
         let mut result = fresh.commit_with(warn)?;

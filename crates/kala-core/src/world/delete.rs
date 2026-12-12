@@ -45,12 +45,16 @@ impl Txn<'_> {
         if self.s.poisoned {
             return Err(Error::TransactionAborted);
         }
-        if !self.world.catalog.is_defined_staged(&self.s.ids, entity) {
+        if !self
+            .world
+            .catalog
+            .is_defined_staged(&self.s.staging.ids, entity)
+        {
             return Err(Error::UnknownEntity(entity));
         }
         self.note_read_entity(entity);
         let work = Work(Some(meter));
-        let layers = [&self.world.indexes.e_index, &self.s.staged];
+        let layers = [&self.world.indexes.e_index, &self.s.staging.staged];
         self.world
             .check_retirement(entity, tick, Some(&self.s), &layers, work)?;
         let mut facts = BTreeMap::new();
@@ -84,6 +88,7 @@ impl Txn<'_> {
             let part = &prefix[key::E_ATTR_PREFIX_LEN..];
             let encoded = if let Some(id) = key::ValueRef::from_key_bytes(part) {
                 self.s
+                    .staging
                     .ids
                     .values
                     .resolve(id)
@@ -106,7 +111,7 @@ impl Txn<'_> {
         self.world.visit_incident(
             entity,
             &layers,
-            self.s.incoming.get(&entity),
+            self.s.staging.incoming.get(&entity),
             work,
             &mut visit,
         )?;
@@ -205,7 +210,7 @@ impl World {
         };
         let indexes = [
             &self.indexes.e_index,
-            staged.map_or(&self.indexes.e_index, |s| &s.staged),
+            staged.map_or(&self.indexes.e_index, |s| &s.staging.staged),
         ];
         let layers = &indexes[..if staged.is_some() { 2 } else { 1 }];
         if fact.attr == marker {
@@ -223,7 +228,7 @@ impl World {
             for subject in std::iter::once(fact.entity).chain(fact.target) {
                 let conflict = self.catalog.find_node_endpoint(
                     subject,
-                    staged.map(|s| &s.ids),
+                    staged.map(|s| &s.staging.ids),
                     work,
                     |entity| {
                         // A node with no committed retirement can only
@@ -273,14 +278,14 @@ impl World {
             return Ok(());
         }
         let empty = StagedIds::default();
-        let ids = staged.map_or(&empty, |s| &s.ids);
+        let ids = staged.map_or(&empty, |s| &s.staging.ids);
         let mut pending = vec![entity];
         let mut seen = HashSet::from([entity]);
         while let Some(subject) = pending.pop() {
             self.visit_incident(
                 subject,
                 layers,
-                staged.and_then(|s| s.incoming.get(&subject)),
+                staged.and_then(|s| s.staging.incoming.get(&subject)),
                 work,
                 |source, attr, prefix| {
                     check_later_fact(entity, tick, layers, prefix, work)?;

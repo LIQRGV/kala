@@ -319,7 +319,17 @@ pub fn stage_with_primitive_limit(
                 } => {
                     let e = subject(tx, s).map_err(error)?;
                     let v = attribute_value(tx, v, &attr.name, *op == Op::Assert).map_err(error)?;
-                    stager.fact(tx, e, &attr.name, v, *op, *at, *precision)?;
+                    stager.fact(
+                        tx,
+                        kala_core::write::FactWrite {
+                            entity: e,
+                            attr: &attr.name,
+                            value: v,
+                            op: *op,
+                            at: *at,
+                            precision: *precision,
+                        },
+                    )?;
                 }
                 WriteOp::Set {
                     subject: s,

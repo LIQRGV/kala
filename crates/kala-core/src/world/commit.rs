@@ -110,7 +110,7 @@ impl Txn<'_> {
         }
         self.check_deadline()?;
         self.world.accepts_writes()?;
-        if self.s.order.is_empty() {
+        if self.s.staging.order.is_empty() {
             self.validate_older_reads()?;
             return Ok(CommitResult {
                 committed: false,
@@ -158,7 +158,7 @@ impl Txn<'_> {
                         // with nothing appended since, stages what was
                         // staged).
                         if applied > 0 || self.reads_behind() > 0 {
-                            if let Some(before) = self.s.schema_before.take() {
+                            if let Some(before) = self.s.schema.schema_before.take() {
                                 before.restore(&mut self.world.catalog);
                             }
                             return self.finalize(held, applied, warn);
@@ -169,13 +169,13 @@ impl Txn<'_> {
                 }
             }
         };
-        let latest_tick_moved = self.tick_moved(&self.s.ops);
+        let latest_tick_moved = self.tick_moved(&self.s.tracking.ops);
         let encoded = self.encode_ordered()?;
         let scope = self.warning_scope(warn);
         let overlap_schema_changed = self.overlap_schema_changed();
         // The staged schema edits were applied provisionally; the world is
         // the committed one again until the log has the transaction.
-        if let Some(before) = self.s.schema_before.take() {
+        if let Some(before) = self.s.schema.schema_before.take() {
             before.restore(&mut self.world.catalog);
         }
         let before = CapturedWarnings::capture(scope, self.world, overlap_schema_changed);
@@ -194,12 +194,12 @@ impl Txn<'_> {
         Ok(CommitResult {
             committed: true,
             tx: self.s.tx,
-            changed: self.s.entries.len(),
-            declared: self.s.schema_changes.len(),
+            changed: self.s.staging.entries.len(),
+            declared: self.s.schema.schema_changes.len(),
             entries,
-            edges: self.s.ids.edges.iter().map(|d| d.id).collect(),
+            edges: self.s.staging.ids.edges.iter().map(|d| d.id).collect(),
             warnings,
-            schema: std::mem::take(&mut self.s.schema_changes),
+            schema: std::mem::take(&mut self.s.schema.schema_changes),
             ids: IdMap::default(),
             latest_tick_moved,
             finalized: None,
@@ -221,7 +221,7 @@ impl Txn<'_> {
             return Ok(0);
         };
         if tail.tip.is_some()
-            && let Some(before) = self.s.schema_before.take()
+            && let Some(before) = self.s.schema.schema_before.take()
         {
             before.restore(&mut self.world.catalog);
         }
@@ -235,7 +235,7 @@ impl Txn<'_> {
     fn apply(&mut self, encoded: &EncodedTxn) -> Vec<EntryId> {
         let mut entries = Vec::new();
         let mut migrating = false;
-        for (ordered, logged) in self.s.order.iter().zip(&encoded.entries) {
+        for (ordered, logged) in self.s.staging.order.iter().zip(&encoded.entries) {
             self.s
                 .apply_one(self.world, ordered, logged.id, &mut migrating);
             if matches!(ordered, OrderedEntry::Fact(_)) {

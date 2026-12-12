@@ -191,21 +191,40 @@ pub struct Txn<'w> {
     pub(super) s: TxnState,
 }
 
-/// What a transaction holds besides its world: the staged entries, the
-/// recorded operations and reads, its settings. A [`Txn`] borrows a world
-/// and owns one of these; an [`OwnedTxn`](super::OwnedTxn) keeps one next to
-/// the world it owns between borrows, so both forms run the same code on
-/// the same state.
+/// What a transaction holds besides its world: staged writes, provisional
+/// schema state, optimistic read/operation tracking, and lifecycle flags.
 #[derive(Debug)]
 pub(super) struct TxnState {
-    /// The starting latest tick, retained for concurrent commit warnings.
-    pub(super) base_tick: Tick,
-    staged_latest_tick: Option<Tick>,
-    pub(super) deadline: Option<std::time::Instant>,
-    default_tick: Option<Tick>,
     /// The tx this transaction commits as. Fixed at begin: the `Txn` holds
     /// the world mutably, so no other commit can take it first.
     pub(super) tx: TxId,
+    /// Staged writes, allocated IDs, and tick state.
+    pub(super) staging: StagedBuffer,
+    /// Provisional schema edits and rollback snapshot.
+    pub(super) schema: SchemaTxnState,
+    /// Optimistic concurrency read-set, recorded calls, and snapshot bounds.
+    pub(super) tracking: OptimisticTracker,
+    /// The writer lock, if the transaction took it when it began (the
+    /// auto-committed writes, see [`World::begin_locked`]): then the world
+    /// was caught up under it and nothing can have been appended since.
+    /// Released when the transaction commits or is dropped.
+    pub(super) held: Option<WriterLock>,
+    pub(super) deadline: Option<std::time::Instant>,
+    /// Set by the first failed write; the transaction then applies nothing.
+    pub(super) poisoned: bool,
+    /// A replay regenerating what a committed transaction staged (a
+    /// migration's copy): nothing of it is written, so the world's write
+    /// gate (read-only, unacknowledged recovery, failed log) isn't asked.
+    pub(super) replaying: bool,
+}
+
+/// Staged write entries, allocated entities/edges, and tick resolution state.
+#[derive(Debug)]
+pub(super) struct StagedBuffer {
+    /// The starting latest tick, retained for concurrent commit warnings.
+    pub(super) base_tick: Tick,
+    pub(super) staged_latest_tick: Option<Tick>,
+    pub(super) default_tick: Option<Tick>,
     /// Staged entries (facts, `DELETED` markers, revised facts), keyed exactly as they
     /// will be in the `E` index (with `tx`), so judging seeks the committed
     /// and staged entries the same way.
@@ -219,16 +238,23 @@ pub(super) struct TxnState {
     pub(super) incoming: BTreeMap<EntityId, std::collections::BTreeSet<(EntityId, AttrId)>>,
     /// Entities created and edges interned by this transaction.
     pub(super) ids: StagedIds,
-    /// Set by the first failed write; the transaction then applies nothing.
-    pub(super) poisoned: bool,
+    pub(super) order: Vec<OrderedEntry>,
+}
+
+/// Provisional schema state and policy flags for one transaction.
+#[derive(Debug)]
+pub(super) struct SchemaTxnState {
     pub(super) schema_before: Option<SchemaSnapshot>,
     pub(super) schema_changes: Vec<SchemaChange>,
-    pub(super) order: Vec<OrderedEntry>,
-    /// The writer lock, if the transaction took it when it began (the
-    /// auto-committed writes, see [`World::begin_locked`]): then the world
-    /// was caught up under it and nothing can have been appended since.
-    /// Released when the transaction commits or is dropped.
-    pub(super) held: Option<WriterLock>,
+    /// [`Txn::set_schema_additions_only`].
+    pub(super) additions_only: bool,
+    /// [`Txn::set_unknown_settings_allowed`].
+    pub(super) unknown_settings: bool,
+}
+
+/// Read-set and operation recording state for optimistic concurrency.
+#[derive(Debug)]
+pub(super) struct OptimisticTracker {
     /// Whether another handle can commit while this transaction runs (a
     /// file-backed world, the lock not taken at begin): only then are
     /// operations and reads recorded.
@@ -251,18 +277,10 @@ pub(super) struct TxnState {
     /// this tx, older than the snapshot, so the commit's read-set check
     /// covers every transaction after it.
     pub(super) read_version: Option<TxId>,
-    /// [`Txn::set_schema_additions_only`].
-    pub(super) additions_only: bool,
-    /// [`Txn::set_unknown_settings_allowed`].
-    pub(super) unknown_settings: bool,
     /// A read was made under [`Concurrency::Weak`], which records none.
     pub(super) unrecorded_reads: Cell<bool>,
     /// Inside [`Txn::without_read_recording`]: reads record nothing.
     pub(super) reads_muted: Cell<bool>,
-    /// A replay regenerating what a committed transaction staged (a
-    /// migration's copy): nothing of it is written, so the world's write
-    /// gate (read-only, unacknowledged recovery, failed log) isn't asked.
-    pub(super) replaying: bool,
 }
 
 impl Txn<'_> {
@@ -350,7 +368,11 @@ impl Txn<'_> {
             .catalog
             .resolve_neighbor_attr(attr, Direction::Out);
         let (attr_id, direction) = self.or_absent(attr, resolved)?;
-        if !self.world.catalog.is_defined_staged(&self.s.ids, entity) {
+        if !self
+            .world
+            .catalog
+            .is_defined_staged(&self.s.staging.ids, entity)
+        {
             return Err(Error::UnknownEntity(entity));
         }
         let def = &self.world.catalog.attributes[attr_id.0 as usize];
@@ -358,7 +380,7 @@ impl Txn<'_> {
         // and attribute invalidates it.
         self.note_key(entity, attr_id, &def.name, direction.reads_out());
         let work = Work(Some(meter));
-        let layers = [&self.world.indexes.e_index, &self.s.staged];
+        let layers = [&self.world.indexes.e_index, &self.s.staging.staged];
         let marker = self
             .world
             .catalog
@@ -373,7 +395,7 @@ impl Txn<'_> {
             marker.is_some_and(|attr| {
                 self.world
                     .catalog
-                    .find_node_endpoint(id, Some(&self.s.ids), work, |node| {
+                    .find_node_endpoint(id, Some(&self.s.staging.ids), work, |node| {
                         self.note_key(node, attr, crate::RETIRED_ATTRIBUTE, true);
                         // A node with no committed retirement can only
                         // have one staged by this transaction.
@@ -440,6 +462,7 @@ impl Txn<'_> {
             let encoding = if def.value_type == ValueType::Str && !def.indexed {
                 key::ValueRef::from_key_bytes(part).and_then(|r| {
                     self.s
+                        .staging
                         .ids
                         .values
                         .resolve(r)
@@ -488,7 +511,7 @@ impl Txn<'_> {
                     }
                 },
             );
-            for (source, attr) in self.s.incoming.get(&entity).into_iter().flatten() {
+            for (source, attr) in self.s.staging.incoming.get(&entity).into_iter().flatten() {
                 if !work.add(1) {
                     break;
                 }
@@ -519,7 +542,7 @@ impl Txn<'_> {
         meter: &WorkMeter<'_>,
     ) -> Result<Option<TickOccupant>, Error> {
         let fact = self.world.prepare_fact(
-            &self.s.ids,
+            &self.s.staging.ids,
             FactRequest {
                 entity,
                 attr,
@@ -538,12 +561,13 @@ impl Txn<'_> {
         }
         if self
             .s
+            .staging
             .staged
             .scan_from(&prefix)
             .next()
             .is_some_and(|(k, _)| k.starts_with(&prefix))
         {
-            for (position, entry) in self.s.entries.iter().enumerate().rev() {
+            for (position, entry) in self.s.staging.entries.iter().enumerate().rev() {
                 if !work.add(1) {
                     meter.check()?;
                 }
@@ -625,7 +649,7 @@ impl Txn<'_> {
 
     /// Resolve an optional tick using the explicit default or the highest tick staged since BEGIN.
     pub fn write_tick(&self, tick: Option<Tick>) -> Tick {
-        tick.or(self.s.default_tick).unwrap_or_else(|| {
+        tick.or(self.s.staging.default_tick).unwrap_or_else(|| {
             self.note_base_tick();
             self.s.current_tick()
         })
@@ -636,7 +660,7 @@ impl Txn<'_> {
     /// operation), which must not raise the commit's
     /// [`TickMoved`](crate::TickMoved) warning.
     pub fn report_tick(&self, tick: Option<Tick>) -> Tick {
-        tick.or(self.s.default_tick)
+        tick.or(self.s.staging.default_tick)
             .unwrap_or_else(|| self.s.current_tick())
     }
     /// Set the initial latest tick for a caller that pinned a snapshot before
@@ -644,11 +668,11 @@ impl Txn<'_> {
     /// from this point. The original tick remains available for the commit's
     /// [`CommitResult::latest_tick_moved`] warning.
     pub fn set_start_tick(&mut self, tick: Tick) {
-        self.s.base_tick = tick;
+        self.s.staging.base_tick = tick;
     }
     /// Number of primitive entries staged so far, for language report offsets.
     pub fn staged_entry_count(&self) -> usize {
-        self.s.entries.len()
+        self.s.staging.entries.len()
     }
     /// Poison the transaction after an adapter error; partial forms cannot commit.
     pub fn abort(&mut self) {
@@ -672,7 +696,7 @@ impl Txn<'_> {
     /// own (`AT TICK` for the transaction). It wins over the world's latest
     /// tick; a write's own tick wins over it.
     pub fn set_default_tick(&mut self, t: Tick) {
-        self.s.default_tick = Some(t);
+        self.s.staging.default_tick = Some(t);
     }
 
     /// Stages a new entity of the given node type, with an optional handle,
@@ -699,13 +723,16 @@ impl Txn<'_> {
             },
             |txn| {
                 txn.guard(|txn| {
-                    let def = txn
-                        .world
-                        .catalog
-                        .prepare_entity(&txn.s.ids, node_type, handle)?;
+                    let def =
+                        txn.world
+                            .catalog
+                            .prepare_entity(&txn.s.staging.ids, node_type, handle)?;
                     let id = def.id;
-                    txn.s.order.push(OrderedEntry::Entity(txn.s.ids.defs.len()));
-                    txn.s.ids.push(def);
+                    txn.s
+                        .staging
+                        .order
+                        .push(OrderedEntry::Entity(txn.s.staging.ids.defs.len()));
+                    txn.s.staging.ids.push(def);
                     Ok(id)
                 })
             },
@@ -757,7 +784,7 @@ impl Txn<'_> {
             |txn| {
                 txn.guard(|txn| {
                     let fact = txn.world.prepare_fact(
-                        &txn.s.ids,
+                        &txn.s.staging.ids,
                         FactRequest {
                             entity,
                             attr,
@@ -774,7 +801,7 @@ impl Txn<'_> {
                     let len = prefix.len();
                     key::push_seek_tick(&mut prefix, tick);
                     let prior = index::seek_entry(
-                        &[&txn.world.indexes.e_index, &txn.s.staged],
+                        &[&txn.world.indexes.e_index, &txn.s.staging.staged],
                         &prefix,
                         &prefix[..len],
                         TxId(u64::MAX),
@@ -788,18 +815,26 @@ impl Txn<'_> {
                             ));
                         }
                         inferred = txn
-                            .write_at(
+                            .write_at(FactRequest {
                                 entity,
                                 attr,
                                 value,
-                                Tick(i64::MIN),
-                                Op::Assert,
-                                Precision::UnknownStart,
-                            )?
+                                tick: Tick(i64::MIN),
+                                op: Op::Assert,
+                                precision: Precision::UnknownStart,
+                                deprecated: DeprecatedWrites::Refuse,
+                            })?
                             .changed;
                     }
-                    let mut result =
-                        txn.write_at(entity, attr, value, tick, Op::Retract, precision)?;
+                    let mut result = txn.write_at(FactRequest {
+                        entity,
+                        attr,
+                        value,
+                        tick,
+                        op: Op::Retract,
+                        precision,
+                        deprecated: DeprecatedWrites::Refuse,
+                    })?;
                     result.changed += inferred;
                     Ok(result)
                 })
@@ -892,7 +927,7 @@ impl Txn<'_> {
         let index = usize::try_from(id.seq().checked_sub(1)?)
             .ok()?
             .checked_sub(self.world.catalog.edges.len())?;
-        let edge = self.s.ids.edges.get(index)?;
+        let edge = self.s.staging.ids.edges.get(index)?;
         Some((
             edge.source,
             self.world.catalog.attr_name(edge.attr)?.to_owned(),
@@ -907,7 +942,7 @@ impl Txn<'_> {
         let attr = *self.world.catalog.attr_by_name.get(attr)?;
         self.world
             .catalog
-            .edge_of(&self.s.ids, source, attr, target)
+            .edge_of(&self.s.staging.ids, source, attr, target)
     }
 
     /// Resolves the tick, validates, judges against committed + staged
@@ -931,39 +966,32 @@ impl Txn<'_> {
                 op,
                 precision,
             },
-            |txn| txn.write_at(entity, attr, v, tick, op, precision),
-        )
-    }
-
-    /// [`Txn::write`] at a resolved tick.
-    fn write_at(
-        &mut self,
-        entity: EntityId,
-        attr: &str,
-        v: &Value,
-        tick: Tick,
-        op: Op,
-        precision: Precision,
-    ) -> Result<WriteResult, Error> {
-        self.guard(|txn| {
-            let fact = txn.world.prepare_fact(
-                &txn.s.ids,
-                FactRequest {
+            |txn| {
+                txn.write_at(FactRequest {
                     entity,
                     attr,
                     value: v,
                     tick,
                     op,
-                    // A payload only: judged below exactly as an exact fact.
                     precision,
                     deprecated: DeprecatedWrites::Refuse,
-                },
-            )?;
+                })
+            },
+        )
+    }
+
+    /// [`Txn::write`] at a resolved tick.
+    fn write_at(&mut self, request: FactRequest<'_>) -> Result<WriteResult, Error> {
+        let FactRequest {
+            entity, attr, tick, ..
+        } = request;
+        self.guard(|txn| {
+            let fact = txn.world.prepare_fact(&txn.s.staging.ids, request)?;
             txn.validate_lifetime(&fact)?;
             check_entry_size(attr, &fact)?;
             if judge(
                 &txn.world.indexes.e_index,
-                &txn.s.staged,
+                &txn.s.staging.staged,
                 &fact,
                 entity,
                 attr,
@@ -1006,10 +1034,10 @@ impl Txn<'_> {
     /// before, even if this correction would be a no-op) or at a replaced
     /// fact's new key.
     pub fn correct(&mut self, entry: EntryId, c: Correction) -> Result<WriteResult, Error> {
-        let recorded = self.s.track.then(|| c.clone());
+        let recorded = self.s.tracking.track.then(|| c.clone());
         // The committed chain as this transaction sees it (staging changes
         // nothing committed, so before or after the call is the same).
-        let chain = (self.s.track && !self.s.nested)
+        let chain = (self.s.tracking.track && !self.s.tracking.nested)
             .then(|| self.world.correction_target(entry).ok())
             .flatten()
             .map(|target| (target.base, target.chain.rev));
@@ -1053,7 +1081,7 @@ impl Txn<'_> {
             // which may swap it with the value.
             let current = &target.fact;
             let new = txn.world.prepare_fact(
-                &txn.s.ids,
+                &txn.s.staging.ids,
                 FactRequest {
                     entity: current.entity,
                     attr: &attr,
@@ -1086,7 +1114,7 @@ impl Txn<'_> {
         // Judged against the committed chain: if this transaction already
         // corrected it, that state is stale, so refuse before anything
         // else (a "no-op" against stale state could be a real change).
-        if has_key(&self.s.staged, current) {
+        if has_key(&self.s.staging.staged, current) {
             return Err(Error::TxnKeyConflict {
                 entity: current.entity,
                 attr: attr.to_owned(),
@@ -1148,7 +1176,7 @@ impl Txn<'_> {
         // A moved key: the same-tick rule at the new key, judged at the
         // latest canon plus the staged entries. The hold-based no-op
         // rules don't apply: this changes what canon says, not the story.
-        let layers = [&self.world.indexes.e_index, &self.s.staged];
+        let layers = [&self.world.indexes.e_index, &self.s.staging.staged];
         let mut prefix = key::e_value_prefix(new.entity, new.attr, new.key_value());
         let there = op_at_tick(&layers, &mut prefix, new.tick, TxId(u64::MAX));
         match there {
@@ -1167,7 +1195,7 @@ impl Txn<'_> {
                 Ok(written(1, tick))
             }
             None => {
-                if has_key(&self.s.staged, &new) {
+                if has_key(&self.s.staging.staged, &new) {
                     return Err(Error::TxnKeyConflict {
                         entity: new.entity,
                         attr,
@@ -1192,15 +1220,18 @@ impl Txn<'_> {
     /// facts intern nothing.
     fn intern_edge(&mut self, fact: &FactDef) -> Result<(), Error> {
         if let (Some(target), Op::Assert) = (fact.target, fact.op)
-            && let Some(edge) =
-                self.world
-                    .catalog
-                    .prepare_edge(&self.s.ids, fact.entity, fact.attr, target)?
+            && let Some(edge) = self.world.catalog.prepare_edge(
+                &self.s.staging.ids,
+                fact.entity,
+                fact.attr,
+                target,
+            )?
         {
             self.s
+                .staging
                 .order
-                .push(OrderedEntry::Edge(self.s.ids.edges.len()));
-            self.s.ids.push_edge(edge);
+                .push(OrderedEntry::Edge(self.s.staging.ids.edges.len()));
+            self.s.staging.ids.push_edge(edge);
         }
         Ok(())
     }
@@ -1210,8 +1241,9 @@ impl Txn<'_> {
     /// write order.
     pub(super) fn stage(&mut self, entry: Staged) {
         let (fact, mark) = entry.key_and_mark();
-        self.s.staged_latest_tick = Some(
+        self.s.staging.staged_latest_tick = Some(
             self.s
+                .staging
                 .staged_latest_tick
                 .map_or(fact.tick, |t| t.max(fact.tick)),
         );
@@ -1219,7 +1251,7 @@ impl Txn<'_> {
         if let Some(r) = fact.value_ref()
             && self.world.indexes.values.get(&fact.value).is_none()
         {
-            self.s.ids.values.insert(&fact.value, r);
+            self.s.staging.ids.values.insert(&fact.value, r);
         }
         let k = key::e_fact_key(
             fact.entity,
@@ -1228,16 +1260,20 @@ impl Txn<'_> {
             fact.tick,
             self.s.tx,
         );
-        self.s.staged.insert(k, mark);
+        self.s.staging.staged.insert(k, mark);
         if let Some(target) = fact.target {
             self.s
+                .staging
                 .incoming
                 .entry(target)
                 .or_default()
                 .insert((fact.entity, fact.attr));
         }
-        self.s.order.push(OrderedEntry::Fact(self.s.entries.len()));
-        self.s.entries.push(entry);
+        self.s
+            .staging
+            .order
+            .push(OrderedEntry::Fact(self.s.staging.entries.len()));
+        self.s.staging.entries.push(entry);
     }
 }
 
@@ -1256,8 +1292,9 @@ impl TxnState {
     }
 
     pub(super) fn current_tick(&self) -> Tick {
-        self.staged_latest_tick
-            .map_or(self.base_tick, |t| t.max(self.base_tick))
+        self.staging
+            .staged_latest_tick
+            .map_or(self.staging.base_tick, |t| t.max(self.staging.base_tick))
     }
 
     /// Advance committed or transaction-private indexes with one validated entry.
@@ -1278,7 +1315,7 @@ impl TxnState {
                     .expect("invariant: staged schema edit was validated in operation order");
             }
             OrderedEntry::Entity(i) => {
-                let d = &self.ids.defs[*i];
+                let d = &self.staging.ids.defs[*i];
                 world.catalog.apply_entity(
                     EntityDef {
                         id: d.id,
@@ -1288,7 +1325,7 @@ impl TxnState {
                 );
             }
             OrderedEntry::Edge(i) => {
-                let d = &self.ids.edges[*i];
+                let d = &self.staging.ids.edges[*i];
                 world.catalog.apply_edge(
                     EdgeDef {
                         id: d.id,
@@ -1300,7 +1337,7 @@ impl TxnState {
                 );
             }
             OrderedEntry::Fact(i) => {
-                world.apply_staged(&self.entries[*i], id, self.tx);
+                world.apply_staged(&self.staging.entries[*i], id, self.tx);
             }
         }
     }
@@ -1614,33 +1651,39 @@ impl World {
         let track = self.journal.log.is_some();
         let snapshot = Snapshot::of(&self.catalog);
         TxnState {
-            base_tick,
-            staged_latest_tick: None,
-            deadline: None,
-            default_tick: None,
             tx,
-            staged: OrderedMap::new(),
-            entries: Vec::new(),
-            incoming: BTreeMap::new(),
-            ids: StagedIds::default(),
-            poisoned: false,
-            schema_before: None,
-            schema_changes: Vec::new(),
-            order: Vec::new(),
+            staging: StagedBuffer {
+                base_tick,
+                staged_latest_tick: None,
+                default_tick: None,
+                staged: OrderedMap::new(),
+                entries: Vec::new(),
+                incoming: BTreeMap::new(),
+                ids: StagedIds::default(),
+                order: Vec::new(),
+            },
+            schema: SchemaTxnState {
+                schema_before: None,
+                schema_changes: Vec::new(),
+                additions_only: false,
+                unknown_settings: false,
+            },
+            tracking: OptimisticTracker {
+                track,
+                nested: false,
+                ops: Vec::new(),
+                reads: RefCell::new(ReadSet::default()),
+                concurrency: Concurrency::Optimistic,
+                ids_exposed: false,
+                snapshot,
+                used_base_tick: Cell::new(false),
+                read_version: None,
+                unrecorded_reads: Cell::new(false),
+                reads_muted: Cell::new(false),
+            },
             held: None,
-            track,
-            nested: false,
-            ops: Vec::new(),
-            reads: RefCell::new(ReadSet::default()),
-            concurrency: Concurrency::Optimistic,
-            ids_exposed: false,
-            snapshot,
-            used_base_tick: Cell::new(false),
-            read_version: None,
-            additions_only: false,
-            unknown_settings: false,
-            unrecorded_reads: Cell::new(false),
-            reads_muted: Cell::new(false),
+            deadline: None,
+            poisoned: false,
             replaying: false,
         }
     }
@@ -1660,7 +1703,7 @@ impl World {
         let held = self.lock_and_catch_up()?;
         let mut txn = self.begin_without_catch_up();
         // Under the lock nothing can be appended before the commit.
-        txn.s.track = held.is_none() && txn.s.track;
+        txn.s.tracking.track = held.is_none() && txn.s.tracking.track;
         txn.s.held = held;
         Ok(txn)
     }

@@ -681,19 +681,19 @@ impl Txn<'_> {
     /// A transaction that has read nothing yet changes mode freely.
     pub fn set_concurrency(&mut self, mode: Concurrency) {
         // Only reads that went unrecorded can't be vouched for.
-        if self.s.concurrency == Concurrency::Weak
+        if self.s.tracking.concurrency == Concurrency::Weak
             && mode == Concurrency::Optimistic
-            && self.s.unrecorded_reads.get()
+            && self.s.tracking.unrecorded_reads.get()
         {
-            let at = self.s.ops.len();
-            self.s.reads.borrow_mut().read_all(at);
+            let at = self.s.tracking.ops.len();
+            self.s.tracking.reads.borrow_mut().read_all(at);
         }
-        self.s.concurrency = mode;
+        self.s.tracking.concurrency = mode;
     }
 
     /// This transaction's concurrency mode.
     pub fn concurrency(&self) -> Concurrency {
-        self.s.concurrency
+        self.s.tracking.concurrency
     }
 
     /// Says whether IDs this transaction allocated (created entities,
@@ -704,12 +704,12 @@ impl Txn<'_> {
     /// [`Error::Conflict`] ([`ConflictKey::ExposedId`]) instead, in either
     /// concurrency mode. Off by default.
     pub fn set_ids_exposed(&mut self, exposed: bool) {
-        self.s.ids_exposed = exposed;
+        self.s.tracking.ids_exposed = exposed;
     }
 
     /// Whether [`Txn::set_ids_exposed`] is set.
     pub fn ids_exposed(&self) -> bool {
-        self.s.ids_exposed
+        self.s.tracking.ids_exposed
     }
 
     /// The latest committed tx of the world this transaction began on: its
@@ -749,7 +749,8 @@ impl Txn<'_> {
     /// between conflicts with every read of the attribute.
     pub fn set_read_version(&mut self, tx: TxId) {
         if tx < self.snapshot_tx() {
-            self.s.read_version = Some(self.s.read_version.map_or(tx, |v| v.min(tx)));
+            self.s.tracking.read_version =
+                Some(self.s.tracking.read_version.map_or(tx, |v| v.min(tx)));
         }
     }
 
@@ -757,10 +758,11 @@ impl Txn<'_> {
     /// transaction's reads were made on ([`Txn::set_read_version`]) and its
     /// snapshot, if its commit checks reads at all; else 0.
     pub(super) fn reads_behind(&self) -> usize {
-        if !self.s.track || self.s.concurrency != Concurrency::Optimistic {
+        if !self.s.tracking.track || self.s.tracking.concurrency != Concurrency::Optimistic {
             return 0;
         }
         self.s
+            .tracking
             .read_version
             .map_or(0, |v| (self.snapshot_tx().0.saturating_sub(v.0)) as usize)
     }
@@ -771,10 +773,11 @@ impl Txn<'_> {
     pub(super) fn validate_older_reads(&self) -> Result<(), Error> {
         let behind = self.reads_behind();
         if behind > 0 {
-            self.s
-                .reads
-                .borrow()
-                .check(self.world, TxId(self.s.tx.0 - behind as u64), behind)?;
+            self.s.tracking.reads.borrow().check(
+                self.world,
+                TxId(self.s.tx.0 - behind as u64),
+                behind,
+            )?;
         }
         Ok(())
     }
@@ -785,7 +788,7 @@ impl Txn<'_> {
     /// [`Conflict::operation`]. Counted only by a transaction on a
     /// file-backed world that didn't take the lock when it began; else 0.
     pub fn operation_count(&self) -> usize {
-        self.s.ops.len()
+        self.s.tracking.ops.len()
     }
 
     /// Records that the transaction read `attr` of `entity` (its values or
@@ -837,7 +840,7 @@ impl Txn<'_> {
         let Some(mut reads) = self.reads() else {
             return Ok(());
         };
-        let at = self.s.ops.len();
+        let at = self.s.tracking.ops.len();
         if self.provisional_attr(attr_id) {
             self.note_new_attr(&mut reads, attr_id, NewAttrKey::Whole);
         } else {
@@ -856,7 +859,7 @@ impl Txn<'_> {
                 .map(|_| ())
                 .ok_or_else(|| Error::UnknownNodeType(node_type.to_owned()));
         };
-        let at = self.s.ops.len();
+        let at = self.s.tracking.ops.len();
         let Some(id) = id else {
             // "No such type" is a read of its absence (no entities of it):
             // a newer declaration of the name invalidates it.
@@ -866,7 +869,7 @@ impl Txn<'_> {
                 .or_insert(at);
             return Err(Error::UnknownNodeType(node_type.to_owned()));
         };
-        if usize::from(id.0) >= self.s.snapshot.node_types {
+        if usize::from(id.0) >= self.s.tracking.snapshot.node_types {
             reads
                 .undeclared_types
                 .entry(node_type.to_owned())
@@ -885,7 +888,7 @@ impl Txn<'_> {
         let Some(mut reads) = self.reads() else {
             return Ok(());
         };
-        let at = self.s.ops.len();
+        let at = self.s.tracking.ops.len();
         if self.provisional_attr(attr_id) {
             self.note_new_attr(&mut reads, attr_id, NewAttrKey::Whole);
         } else {
@@ -901,7 +904,7 @@ impl Txn<'_> {
         let Some(mut reads) = self.reads() else {
             return;
         };
-        let at = self.s.ops.len();
+        let at = self.s.tracking.ops.len();
         if self.is_provisional(entity) {
             if entity.is_edge() {
                 reads
@@ -921,7 +924,7 @@ impl Txn<'_> {
     /// future node types. Fact-only commits do not invalidate this read.
     pub fn note_entity_definitions(&self) {
         if let Some(mut reads) = self.reads() {
-            reads.any_define.get_or_insert(self.s.ops.len());
+            reads.any_define.get_or_insert(self.s.tracking.ops.len());
         }
     }
 
@@ -929,7 +932,7 @@ impl Txn<'_> {
     /// any transaction committed since this one began invalidates this read.
     pub fn note_read_all(&self) {
         if let Some(mut reads) = self.reads() {
-            reads.read_all(self.s.ops.len());
+            reads.read_all(self.s.tracking.ops.len());
         }
     }
 
@@ -953,7 +956,10 @@ impl Txn<'_> {
                 self.0.set(self.1);
             }
         }
-        let _restore = Restore(&self.s.reads_muted, self.s.reads_muted.replace(true));
+        let _restore = Restore(
+            &self.s.tracking.reads_muted,
+            self.s.tracking.reads_muted.replace(true),
+        );
         f(self)
     }
 
@@ -962,21 +968,21 @@ impl Txn<'_> {
     /// under [`Concurrency::Weak`] is remembered as one that went
     /// unrecorded (see [`Txn::set_concurrency`]).
     fn reads(&self) -> Option<RefMut<'_, ReadSet>> {
-        if !self.s.track || self.s.reads_muted.get() {
+        if !self.s.tracking.track || self.s.tracking.reads_muted.get() {
             return None;
         }
-        if self.s.concurrency == Concurrency::Weak {
-            self.s.unrecorded_reads.set(true);
+        if self.s.tracking.concurrency == Concurrency::Weak {
+            self.s.tracking.unrecorded_reads.set(true);
             return None;
         }
-        Some(self.s.reads.borrow_mut())
+        Some(self.s.tracking.reads.borrow_mut())
     }
 
     /// Whether the committed schema this transaction began on has `name`,
     /// as an attribute's name or its inverse name. The transaction's own
     /// schema edits (a rename away, a new declaration) don't count.
     fn declared_at_snapshot(&self, name: &str) -> bool {
-        match &self.s.schema_before {
+        match &self.s.schema.schema_before {
             Some(before) => before.declares(name),
             None => {
                 self.world.catalog.attr_by_name.contains_key(name)
@@ -1000,7 +1006,7 @@ impl Txn<'_> {
             .new_attrs
             .entry(def.name.clone())
             .or_insert_with(|| NewAttrRead {
-                at: self.s.ops.len(),
+                at: self.s.tracking.ops.len(),
                 def: Some(def.clone()),
                 whole: false,
                 forward: HashSet::new(),
@@ -1010,15 +1016,15 @@ impl Txn<'_> {
     }
 
     fn provisional_attr(&self, attr: AttrId) -> bool {
-        attr.0 as usize >= self.s.snapshot.attrs
+        attr.0 as usize >= self.s.tracking.snapshot.attrs
     }
 
     /// Whether this transaction allocated `id` (an entity it created or an
     /// edge it interned).
     pub fn is_provisional(&self, id: EntityId) -> bool {
         match id.as_edge() {
-            Some(edge) => edge.seq() > self.s.snapshot.edges as u64,
-            None => self.s.ids.created(id),
+            Some(edge) => edge.seq() > self.s.tracking.snapshot.edges as u64,
+            None => self.s.staging.ids.created(id),
         }
     }
 
@@ -1031,7 +1037,11 @@ impl Txn<'_> {
         name: &str,
         forward: bool,
     ) -> Result<(), Error> {
-        if !self.world.catalog.is_defined_staged(&self.s.ids, entity) {
+        if !self
+            .world
+            .catalog
+            .is_defined_staged(&self.s.staging.ids, entity)
+        {
             return Err(Error::UnknownEntity(entity));
         }
         self.note_key(entity, attr, name, forward);
@@ -1043,7 +1053,7 @@ impl Txn<'_> {
         let Some(mut reads) = self.reads() else {
             return;
         };
-        let at = self.s.ops.len();
+        let at = self.s.tracking.ops.len();
         if self.is_provisional(entity) {
             // Nobody else wrote an entity only this transaction knows,
             // unless it is an edge a newer commit interned too: then the
@@ -1096,7 +1106,7 @@ impl Txn<'_> {
     /// Records that `handle` was found free.
     pub(super) fn note_free_handle(&self, handle: &str) {
         if let Some(mut reads) = self.reads() {
-            reads.read_handle(handle, self.s.ops.len());
+            reads.read_handle(handle, self.s.tracking.ops.len());
         }
     }
 
@@ -1113,7 +1123,7 @@ impl Txn<'_> {
         if self.declared_at_snapshot(name) {
             return;
         }
-        let at = self.s.ops.len();
+        let at = self.s.tracking.ops.len();
         let read = reads
             .new_attrs
             .entry(name.to_owned())
@@ -1132,13 +1142,13 @@ impl Txn<'_> {
     /// attribute `attr`), which the caller named as `named`.
     pub(super) fn note_chain(&self, base: EntryId, named: EntryId, attr: AttrId) {
         if let Some(mut reads) = self.reads() {
-            reads.read_entry(base, named, attr, self.s.ops.len());
+            reads.read_entry(base, named, attr, self.s.tracking.ops.len());
         }
     }
 
     /// Notes that a write with no tick of its own or the transaction's
     /// landed on the latest tick the transaction began with.
     pub(super) fn note_base_tick(&self) {
-        self.s.used_base_tick.set(true);
+        self.s.tracking.used_base_tick.set(true);
     }
 }

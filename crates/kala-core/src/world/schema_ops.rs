@@ -556,7 +556,7 @@ fn migrate_hint(name: &str) -> Error {
 
 impl Drop for Txn<'_> {
     fn drop(&mut self) {
-        if let Some(before) = self.s.schema_before.take() {
+        if let Some(before) = self.s.schema.schema_before.take() {
             before.restore(&mut self.world.catalog);
         }
     }
@@ -574,35 +574,40 @@ impl Txn<'_> {
             && structural_change(old, def)
             && self
                 .s
+                .staging
                 .entries
                 .iter()
                 .any(|e| e.key_and_mark().0.attr == *id)
         {
             return Err(migrate_hint(&old.name));
         }
-        if self.s.additions_only {
+        if self.s.schema.additions_only {
             // What the edit revises, if the committed schema already has it.
             let revised = match &edit {
                 SchemaEdit::Attribute { id, .. } | SchemaEdit::Migration { source: id, .. } => self
                     .s
+                    .tracking
                     .snapshot
                     .has_attr(*id)
                     .then(|| self.world.catalog.attributes[id.0 as usize].name.clone()),
-                SchemaEdit::NodeType { id, name, .. } => {
-                    self.s.snapshot.has_node_type(*id).then(|| name.clone())
-                }
+                SchemaEdit::NodeType { id, name, .. } => self
+                    .s
+                    .tracking
+                    .snapshot
+                    .has_node_type(*id)
+                    .then(|| name.clone()),
                 SchemaEdit::Setting { key, .. } => Some(key.clone()),
             };
             if let Some(name) = revised {
                 return Err(Error::SchemaChangeNotPermitted(name));
             }
         }
-        if self.s.schema_before.is_none() {
-            self.s.schema_before = Some(SchemaSnapshot::capture(&self.world.catalog));
+        if self.s.schema.schema_before.is_none() {
+            self.s.schema.schema_before = Some(SchemaSnapshot::capture(&self.world.catalog));
         }
         self.world.apply_schema_edit(&edit, self.s.tx, migration)?;
-        self.s.order.push(OrderedEntry::Schema(edit));
-        self.s.schema_changes.push(report);
+        self.s.staging.order.push(OrderedEntry::Schema(edit));
+        self.s.schema.schema_changes.push(report);
         Ok(())
     }
     /// Shared write inference. An unknown retract in infer mode changes nothing
@@ -683,7 +688,7 @@ impl Txn<'_> {
     /// Schema actions staged so far, in operation order, excluding no-ops.
     /// Includes declarations inferred by writes and each migration action.
     pub fn schema_changes(&self) -> &[SchemaChange] {
-        &self.s.schema_changes
+        &self.s.schema.schema_changes
     }
     /// The current staged definition, including earlier operations in this transaction.
     pub fn attribute(&self, name: &str) -> Option<&AttrDef> {
@@ -730,6 +735,7 @@ impl Txn<'_> {
     pub fn entity_by_handle(&self, name: &str) -> Option<EntityId> {
         let found = self
             .s
+            .staging
             .ids
             .entity_by_handle(name)
             .or_else(|| self.world.entity_by_handle(name));
@@ -742,6 +748,7 @@ impl Txn<'_> {
     /// transaction (the reverse of [`Txn::entity_by_handle`]).
     pub fn handle_of(&self, id: EntityId) -> Option<&str> {
         self.s
+            .staging
             .ids
             .handle_of(id)
             .or_else(|| self.world.handle_of(id))
@@ -760,7 +767,9 @@ impl Txn<'_> {
     /// A front end checks it to report an undefined ID in the author's own
     /// spelling, which [`Error::UnknownEntity`] cannot (it has no catalog).
     pub fn is_defined(&self, id: EntityId) -> bool {
-        self.world.catalog.is_defined_staged(&self.s.ids, id)
+        self.world
+            .catalog
+            .is_defined_staged(&self.s.staging.ids, id)
     }
     /// Infers a definition from a first value unless the world is strict.
     pub fn infer_attribute(&mut self, name: &str, value: &Value) -> Result<(), Error> {
@@ -865,7 +874,7 @@ impl Txn<'_> {
     }
     /// Declares or revises an attribute. Origin and deprecation are managed by the store.
     pub fn declare_attribute(&mut self, def: AttrDef) -> Result<(), Error> {
-        let recorded = self.s.track.then(|| def.clone());
+        let recorded = self.s.tracking.track.then(|| def.clone());
         self.recorded(
             |_| Call::DeclareAttribute(recorded.expect("recorded only when tracking")),
             |txn| txn.declare_attribute_op(def),
@@ -1168,7 +1177,7 @@ impl Txn<'_> {
     /// change it (the Bolt server: `write` without `admin`). Off by
     /// default. Set it before the transaction's first schema edit.
     pub fn set_schema_additions_only(&mut self, only: bool) {
-        self.s.additions_only = only;
+        self.s.schema.additions_only = only;
     }
     /// Lets [`Txn::world_setting`] set a key outside
     /// [`WORLD_SETTING_KEYS`](crate::WORLD_SETTING_KEYS), exactly as
@@ -1177,7 +1186,7 @@ impl Txn<'_> {
     /// [`Schema::accepting_unknown_settings`]); ordinary writes leave it
     /// off and are refused.
     pub fn set_unknown_settings_allowed(&mut self, allowed: bool) {
-        self.s.unknown_settings = allowed;
+        self.s.schema.unknown_settings = allowed;
     }
     /// Changes a generic world setting, effective for the next operation.
     pub fn world_setting(&mut self, key: &str, value: &str) -> Result<(), Error> {
@@ -1195,7 +1204,7 @@ impl Txn<'_> {
             // (`Catalog::apply_setting`) accepts whatever a log holds, so a
             // world written before this check still opens, and a restore
             // of its dump says so (`Txn::set_unknown_settings_allowed`).
-            if !txn.s.unknown_settings {
+            if !txn.s.schema.unknown_settings {
                 crate::schema::check_setting_key(key)?;
             }
             if txn.world.world_setting(key) == Some(value) {
@@ -1301,14 +1310,14 @@ impl TxnState {
         match entry {
             OrderedEntry::Schema(edit) => NewEntry::Schema(edit),
             OrderedEntry::Entity(i) => {
-                let d = &self.ids.defs[*i];
+                let d = &self.staging.ids.defs[*i];
                 NewEntry::Entity {
                     id: d.id,
                     handle: d.handle.as_deref(),
                 }
             }
             OrderedEntry::Edge(i) => {
-                let d = &self.ids.edges[*i];
+                let d = &self.staging.ids.edges[*i];
                 NewEntry::Edge {
                     id: d.id,
                     source: d.source,
@@ -1316,7 +1325,7 @@ impl TxnState {
                     target: d.target,
                 }
             }
-            OrderedEntry::Fact(i) => match &self.entries[*i] {
+            OrderedEntry::Fact(i) => match &self.staging.entries[*i] {
                 Staged::Fact(f) => NewEntry::Fact {
                     entity: f.entity,
                     attr: f.attr,
@@ -1350,7 +1359,12 @@ impl TxnState {
 
 impl Txn<'_> {
     pub(super) fn encode_ordered(&self) -> Result<EncodedTxn, Error> {
-        let items = self.s.order.iter().map(|entry| self.s.log_item(entry));
+        let items = self
+            .s
+            .staging
+            .order
+            .iter()
+            .map(|entry| self.s.log_item(entry));
         log::encode_txn(
             self.world.journal.next_entry(),
             self.s.tx,

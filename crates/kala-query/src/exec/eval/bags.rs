@@ -172,18 +172,29 @@ impl Exec<'_, '_> {
     }
 }
 
+pub(super) struct BagProjection<'a> {
+    pub vars: &'a [usize],
+    pub distinct: bool,
+    pub keys: &'a [(usize, bool)],
+    pub skip: &'a Option<crate::Term>,
+    pub limit: &'a Option<crate::Term>,
+    pub ordinal: usize,
+}
+
 impl Exec<'_, '_> {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn bag_project(
         &mut self,
         rows: BTreeSet<Row>,
-        vars: &[usize],
-        distinct: bool,
-        keys: &[(usize, bool)],
-        skip: &Option<crate::Term>,
-        limit: &Option<crate::Term>,
-        ordinal: usize,
+        spec: BagProjection<'_>,
     ) -> Result<BTreeSet<Row>, QueryError> {
+        let BagProjection {
+            vars,
+            distinct,
+            keys,
+            skip,
+            limit,
+            ordinal,
+        } = spec;
         let count = |t: &Option<crate::Term>, default| match t {
             Some(crate::Term::Const(kala_core::Value::I64(n))) => *n as usize,
             _ => default,

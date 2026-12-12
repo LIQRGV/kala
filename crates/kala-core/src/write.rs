@@ -1,5 +1,6 @@
 //! Language-neutral write results. Formatting and serialization belong to adapters.
 pub mod stage;
+pub use stage::FactWrite;
 
 use crate::{
     CommitResult, EdgeId, EntityId, EntryId, IdMap, Precision, SchemaChange, Tick, TickMoved, TxId,

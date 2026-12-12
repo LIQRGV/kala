@@ -36,10 +36,11 @@ impl Txn<'_> {
     /// Whether this transaction's staged schema edits can change overlap
     /// warnings on sides no staged fact touches.
     pub(super) fn overlap_schema_changed(&self) -> bool {
-        self.s.schema_before.as_ref().is_some_and(|before| {
+        self.s.schema.schema_before.as_ref().is_some_and(|before| {
             before.changes_overlaps(&self.world.catalog)
                 || self
                     .s
+                    .staging
                     .order
                     .iter()
                     .any(|e| matches!(e, OrderedEntry::Schema(SchemaEdit::Migration { .. })))
@@ -65,7 +66,7 @@ impl Txn<'_> {
         WarningScope::Sides(
             self.world
                 .catalog
-                .touched_side_values(self.s.entries.iter().map(|e| e.key_and_mark().0)),
+                .touched_side_values(self.s.staging.entries.iter().map(|e| e.key_and_mark().0)),
         )
     }
 }
