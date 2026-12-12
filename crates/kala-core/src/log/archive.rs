@@ -58,6 +58,26 @@ impl Cursor {
 // Decode at most one transaction at a time. Use the journal scanner's exact
 // commit, chain, entry ID, and recovery rules. The size hint only delimits an
 // input slice; it cannot allocate memory or bypass the scanner's checks.
+type LastTx<'a> = Option<(u64, &'a [u8])>;
+
+fn walk_last(
+    bytes: &[u8],
+    cursor: Cursor,
+    allow_torn: bool,
+) -> Result<(Cursor, LastTx<'_>), Error> {
+    let mut last: Option<(usize, usize)> = None;
+    let base_offset = cursor.offset;
+    let end = walk(bytes, cursor, allow_torn, |_, txn| {
+        let start = last.map_or(0, |(s, l)| s + l);
+        last = Some((start, txn.len()));
+        Ok(())
+    })?;
+    Ok((
+        end,
+        last.map(|(s, l)| (base_offset + s as u64, &bytes[s..s + l])),
+    ))
+}
+
 fn walk(
     mut bytes: &[u8],
     mut cursor: Cursor,
@@ -313,6 +333,92 @@ pub struct ReplicaImage {
     pub added: u64,
 }
 
+/// Stateful incremental standby stream anchored to one verified prefix of a
+/// primary journal. Steady-state polls read and hash only newly appended
+/// transactions rather than re-reading and re-hashing from genesis.
+pub struct StandbyStream {
+    cursor: Cursor,
+    last_tx_start: u64,
+    last_tx_bytes: Vec<u8>,
+    hasher: Context,
+}
+
+/// Verified delta transactions staged to extend an active [`StandbyStream`].
+pub struct StandbyDelta {
+    /// Exact journal bytes to append after the current local end.
+    pub bytes: Vec<u8>,
+    /// Next 68-byte watermark to persist after the append is durable.
+    pub watermark: Vec<u8>,
+    /// Last verified source transaction included in this delta.
+    pub through: TxId,
+    /// Number of commits in `bytes`.
+    pub added: u64,
+    next_cursor: Cursor,
+    next_last_tx_start: u64,
+    next_last_tx_bytes: Vec<u8>,
+    next_hasher: Context,
+}
+
+impl StandbyStream {
+    /// Perform full initial verification (`replica_image` rules) and initialize
+    /// an incremental stream at its verified tip.
+    pub fn bootstrap(
+        source: &Path,
+        previous: Option<&Path>,
+        watermark: Option<&[u8]>,
+        output: impl Write,
+    ) -> Result<(Self, ReplicaImage), Error> {
+        let (stream, image) = prepare_replica_image(source, previous, watermark, output)?;
+        Ok((stream, image))
+    }
+
+    /// Byte offset of the verified prefix end (expected local journal length).
+    pub fn offset(&self) -> u64 {
+        self.cursor.offset
+    }
+
+    /// Read and hash only newly committed transactions since the last verified
+    /// transaction. Returns `Ok(None)` when the primary has no new committed tx.
+    pub fn prepare_delta(&self, source: &Path) -> Result<Option<StandbyDelta>, Error> {
+        let tail = LogFile::open(source)?.settled_tail(self.last_tx_start)?;
+        if !tail.starts_with(&self.last_tx_bytes) {
+            return Err(invalid("source diverged from the standby watermark"));
+        }
+        let suffix = &tail[self.last_tx_bytes.len()..];
+        let (end, last) = walk_last(suffix, self.cursor, true)?;
+        if end == self.cursor {
+            return Ok(None);
+        }
+        let delta_len = (end.offset - self.cursor.offset) as usize;
+        let bytes = suffix[..delta_len].to_vec();
+        let mut next_hasher = self.hasher.clone();
+        next_hasher.update(&bytes);
+        let mut watermark = end.encode().to_vec();
+        watermark.extend_from_slice(next_hasher.clone().finish().as_ref());
+        let (next_last_tx_start, last_slice) =
+            last.expect("end > cursor implies >= 1 committed tx");
+        Ok(Some(StandbyDelta {
+            bytes,
+            watermark,
+            through: TxId(end.next_tx - 1),
+            added: end.next_tx - self.cursor.next_tx,
+            next_cursor: end,
+            next_last_tx_start,
+            next_last_tx_bytes: last_slice.to_vec(),
+            next_hasher,
+        }))
+    }
+
+    /// Advance the stream state after `delta` has been validated, durably
+    /// appended locally, and its watermark persisted.
+    pub fn commit_delta(&mut self, delta: StandbyDelta) {
+        self.cursor = delta.next_cursor;
+        self.last_tx_start = delta.next_last_tx_start;
+        self.last_tx_bytes = delta.next_last_tx_bytes;
+        self.hasher = delta.next_hasher;
+    }
+}
+
 /// Prepare a complete next standby image, verifying that its source extends
 /// both the durably recorded high water and every byte already served. A torn
 /// final source append is excluded. On failure discard the private output.
@@ -320,8 +426,18 @@ pub fn replica_image(
     source: &Path,
     previous: Option<&Path>,
     watermark: Option<&[u8]>,
-    mut output: impl Write,
+    output: impl Write,
 ) -> Result<ReplicaImage, Error> {
+    let (_, image) = prepare_replica_image(source, previous, watermark, output)?;
+    Ok(image)
+}
+
+fn prepare_replica_image(
+    source: &Path,
+    previous: Option<&Path>,
+    watermark: Option<&[u8]>,
+    mut output: impl Write,
+) -> Result<(StandbyStream, ReplicaImage), Error> {
     let source = snapshot(source)?;
     scan::check_header(&source)?;
     if let Some(mark) = watermark {
@@ -337,29 +453,50 @@ pub fn replica_image(
             return Err(invalid("source diverged from the standby watermark"));
         }
     }
-    let start = match previous {
+    let base_bytes;
+    let (start, prev_last) = match previous {
         Some(path) => {
-            let base = snapshot(path)?;
-            if !source.starts_with(&base) {
+            base_bytes = snapshot(path)?;
+            if !source.starts_with(&base_bytes) {
                 return Err(invalid("source diverged from the local standby journal"));
             }
-            base_cursor(&base)?
+            let rest = scan::check_header(&base_bytes)?;
+            let (cursor, last) = walk_last(rest, Cursor::header(), false)?;
+            if cursor.next_tx == 0 {
+                return Err(invalid("archive base is missing genesis"));
+            }
+            (cursor, last)
         }
-        None => Cursor::header(),
+        None => (Cursor::header(), None),
     };
-    let end = walk(&source[start.offset as usize..], start, true, |_, _| Ok(()))?;
+    let (end, tail_last) = walk_last(&source[start.offset as usize..], start, true)?;
     if end.next_tx == 0 {
         return Err(invalid("standby source is missing genesis"));
     }
     let added = end.next_tx - start.next_tx;
+    let verified = &source[..end.offset as usize];
     if added > 0 {
-        output.write_all(&source[..end.offset as usize])?;
+        output.write_all(verified)?;
     }
+    let mut hasher = Context::new(&SHA256);
+    hasher.update(verified);
     let mut watermark = end.encode().to_vec();
-    watermark.extend_from_slice(digest(&SHA256, &source[..end.offset as usize]).as_ref());
-    Ok(ReplicaImage {
-        watermark,
-        through: TxId(end.next_tx - 1),
-        added,
-    })
+    watermark.extend_from_slice(hasher.clone().finish().as_ref());
+    let (last_tx_start, last_tx_bytes) = tail_last
+        .or(prev_last)
+        .expect("end.next_tx > 0 guarantees at least genesis");
+    let stream = StandbyStream {
+        cursor: end,
+        last_tx_start,
+        last_tx_bytes: last_tx_bytes.to_vec(),
+        hasher,
+    };
+    Ok((
+        stream,
+        ReplicaImage {
+            watermark,
+            through: TxId(end.next_tx - 1),
+            added,
+        },
+    ))
 }

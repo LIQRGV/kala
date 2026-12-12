@@ -130,8 +130,8 @@ impl Journal {
             latest_tx: self.latest_tx,
             // The copy reads the same base tables: keep them shareable.
             shared_base: self.shared_base.clone(),
-            chains: self.chains.clone(),
-            entries: self.entries.clone(),
+            chains: self.chains.fork(),
+            entries: self.entries.fork(),
             survey_ids: self.survey_ids.clone(),
             ..Self::in_memory()
         }

@@ -1,7 +1,8 @@
 //! Hash tables that only gain or replace keys, split into an immutable base
 //! and the rows one handle added. A table decoded from a checkpoint becomes
 //! the base; cloning shares it, so several handles on one checkpoint keep a
-//! single copy and each pays only for what it wrote since.
+//! single copy and each pays only for what it wrote since. Forking freezes
+//! the current own rows behind an `Arc` so detached snapshots copy nothing up front.
 //!
 //! The serialized form is the standard library table's: rows sorted by key.
 //! A table rebuilt from the journal and one layered over a base therefore
@@ -17,8 +18,10 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub(crate) struct GrownMap<K, V, S = RandomState> {
     base: Option<Arc<HashMap<K, V, S>>>,
-    own: HashMap<K, V, S>,
-    /// Keys of `own` that replace a base row: counted once in `len`.
+    frozen: Option<Arc<HashMap<K, V, S>>>,
+    own: Arc<HashMap<K, V, S>>,
+    base_len: usize,
+    /// Keys of `own` that replace a base or frozen row: counted once in `len`.
     replaced: usize,
 }
 
@@ -26,7 +29,9 @@ impl<K, V, S: Default> Default for GrownMap<K, V, S> {
     fn default() -> Self {
         Self {
             base: None,
-            own: HashMap::default(),
+            frozen: None,
+            own: Arc::new(HashMap::default()),
+            base_len: 0,
             replaced: 0,
         }
     }
@@ -38,8 +43,10 @@ impl<K: Eq + Hash, V, S: BuildHasher> GrownMap<K, V, S> {
     where
         S: Default,
     {
+        let base_len = base.len();
         Self {
             base: Some(Arc::new(base)),
+            base_len,
             ..Self::default()
         }
     }
@@ -52,8 +59,16 @@ impl<K: Eq + Hash, V, S: BuildHasher> GrownMap<K, V, S> {
         self.base.as_ref()?.get(key)
     }
 
+    fn frozen_get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.frozen.as_ref()?.get(key)
+    }
+
     pub(crate) fn len(&self) -> usize {
-        self.base.as_ref().map_or(0, |b| b.len()) + self.own.len() - self.replaced
+        self.base_len + self.own.len() - self.replaced
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -65,7 +80,10 @@ impl<K: Eq + Hash, V, S: BuildHasher> GrownMap<K, V, S> {
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        self.own.get(key).or_else(|| self.base_get(key))
+        self.own
+            .get(key)
+            .or_else(|| self.frozen_get(key))
+            .or_else(|| self.base_get(key))
     }
 
     pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
@@ -77,30 +95,83 @@ impl<K: Eq + Hash, V, S: BuildHasher> GrownMap<K, V, S> {
     }
 
     /// Stores `value` at `key`, replacing what is there. A row equal to the
-    /// base's costs nothing.
+    /// underlying shared layers' costs nothing.
     pub(crate) fn insert(&mut self, key: K, value: V)
     where
-        V: PartialEq,
+        K: Clone,
+        V: PartialEq + Clone,
+        S: Clone,
     {
         if !self.own.contains_key(&key)
-            && let Some(shared) = self.base_get(&key)
+            && let Some(shared) = self.frozen_get(&key).or_else(|| self.base_get(&key))
         {
             if *shared == value {
                 return;
             }
             self.replaced += 1;
         }
-        self.own.insert(key, value);
+        Arc::make_mut(&mut self.own).insert(key, value);
+    }
+
+    /// Freezes the current table behind immutable `Arc` layers so a detached
+    /// snapshot starts with an empty own map.
+    pub(crate) fn fork(&self) -> Self
+    where
+        K: Clone,
+        V: Clone,
+        S: Default + Clone,
+    {
+        if self.frozen.is_none() {
+            if self.base.is_none() {
+                return Self {
+                    base: Some(Arc::clone(&self.own)),
+                    frozen: None,
+                    own: Arc::new(HashMap::with_hasher(S::default())),
+                    base_len: self.own.len(),
+                    replaced: 0,
+                };
+            }
+            return Self {
+                base: self.base.clone(),
+                frozen: (!self.own.is_empty()).then(|| Arc::clone(&self.own)),
+                own: Arc::new(HashMap::with_hasher(S::default())),
+                base_len: self.len(),
+                replaced: 0,
+            };
+        }
+        if self.own.is_empty() {
+            return self.clone();
+        }
+        let mut combined = self
+            .frozen
+            .as_ref()
+            .map(|f| (**f).clone())
+            .unwrap_or_default();
+        for (k, v) in self.own.iter() {
+            combined.insert(k.clone(), v.clone());
+        }
+        Self {
+            base: self.base.clone(),
+            frozen: Some(Arc::new(combined)),
+            own: Arc::new(HashMap::with_hasher(S::default())),
+            base_len: self.len(),
+            replaced: 0,
+        }
     }
 
     /// Every row once, in no particular order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        let shared = self
-            .base
+        let frozen = self
+            .frozen
             .iter()
-            .flat_map(|b| b.iter())
-            .filter(|(k, _)| self.replaced == 0 || !self.own.contains_key(*k));
-        self.own.iter().chain(shared)
+            .flat_map(|f| f.iter())
+            .filter(|(k, _)| !self.own.contains_key(*k));
+        let shared = self.base.iter().flat_map(|b| b.iter()).filter(|(k, _)| {
+            (self.replaced == 0 && self.frozen.is_none())
+                || (!self.own.contains_key(*k)
+                    && !self.frozen.as_ref().is_some_and(|f| f.contains_key(*k)))
+        });
+        self.own.iter().chain(frozen).chain(shared)
     }
 
     pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
@@ -125,9 +196,9 @@ impl<K: Eq + Hash, V, S: BuildHasher> GrownMap<K, V, S> {
 
 impl<K, V, S> Extend<(K, V)> for GrownMap<K, V, S>
 where
-    K: Eq + Hash,
-    V: PartialEq,
-    S: BuildHasher,
+    K: Eq + Hash + Clone,
+    V: PartialEq + Clone,
+    S: BuildHasher + Clone,
 {
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, rows: I) {
         for (key, value) in rows {
@@ -190,8 +261,20 @@ impl<T: Eq + Hash, S: BuildHasher> GrownSet<T, S> {
         self.0.contains_key(item)
     }
 
-    pub(crate) fn insert(&mut self, item: T) {
+    pub(crate) fn insert(&mut self, item: T)
+    where
+        T: Clone,
+        S: Clone,
+    {
         self.0.insert(item, ());
+    }
+
+    pub(crate) fn fork(&self) -> Self
+    where
+        T: Clone,
+        S: Default + Clone,
+    {
+        Self(self.0.fork())
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
@@ -261,7 +344,7 @@ mod tests {
             let mut map = reopened(&map);
             let sibling = map.clone();
             let frozen = model.clone();
-            for (k, v) in after {
+            for (k, v) in after.iter().copied() {
                 map.insert(k, v);
                 model.insert(k, v);
                 prop_assert_eq!(map.get(&k), Some(&v));
@@ -282,6 +365,19 @@ mod tests {
             prop_assert!(sibling.shares_base_with(&map));
             let untouched: BTreeMap<_, _> = sibling.iter().map(|(k, v)| (*k, *v)).collect();
             prop_assert_eq!(untouched, frozen);
+
+            // Forking freezes own changes and isolates subsequent mutations.
+            let mut forked = map.fork();
+            let mut forked_model = model.clone();
+            for (k, v) in after {
+                forked.insert(k.wrapping_add(1), v.wrapping_add(1));
+                forked_model.insert(k.wrapping_add(1), v.wrapping_add(1));
+            }
+            prop_assert_eq!(forked.len(), forked_model.len());
+            let got_forked: BTreeMap<_, _> = forked.iter().map(|(k, v)| (*k, *v)).collect();
+            prop_assert_eq!(got_forked, forked_model);
+            let unchanged_parent: BTreeMap<_, _> = map.iter().map(|(k, v)| (*k, *v)).collect();
+            prop_assert_eq!(unchanged_parent, model);
         }
 
         #[test]

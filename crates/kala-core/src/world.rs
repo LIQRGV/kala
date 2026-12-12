@@ -462,6 +462,16 @@ struct AttrCounts {
 }
 
 impl AttrCounts {
+    /// Shares committed counts behind frozen `Arc` bases while keeping
+    /// staged edits isolated to each fork.
+    fn fork(&self) -> Self {
+        Self {
+            entities: self.entities.fork(),
+            values: self.values.fork(),
+            pairs: self.pairs.fork(),
+        }
+    }
+
     /// Counts one stored fact entry of `entity` with `E`-key value part
     /// `value`.
     fn add(&mut self, entity: EntityId, value: &[u8]) {

@@ -21,7 +21,14 @@ parser.add_argument("large", type=Path)
 parser.add_argument("--scratch", required=True)
 parser.add_argument("--raw", type=Path, required=True)
 parser.add_argument("--trials", type=int, default=7)
+parser.add_argument(
+    "--worker-mode",
+    choices=("reader", "writer-delta"),
+    default="reader",
+    help="reader opens a read-only handle per cycle; writer-delta publishes from the live writer",
+)
 args = parser.parse_args()
+worker_flag = "writer-delta-phases" if args.worker_mode == "writer-delta" else "worker-phases"
 
 WRITER = ["TurnWait", "LockPoll", "Append", "Sync"]
 rows = []
@@ -35,8 +42,9 @@ with tempfile.TemporaryDirectory(dir=args.scratch) as scratch:
             with path.open("r+b") as f:
                 f.truncate(size)
             Path(str(path) + ".checkpoint.1").unlink(missing_ok=True)
+            flag = worker_flag if mode == "worker" else "alone-phases"
             text = subprocess.check_output(
-                [args.exe, "--writer-review", mode + "-phases", path], text=True
+                [args.exe, "--writer-review", flag, path], text=True
             )
             for row in csv.DictReader(text.splitlines()):
                 rows.append({"trial": trial, "mode": mode, **row})

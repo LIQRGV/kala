@@ -47,4 +47,15 @@ kala serve standby --read-only --default-db story --standby-from /mnt/primary-wo
 
 Check `kala config --help` for the settings interface. The server verifies and installs the first local journal before accepting connections. Every half second it checks for changes and, when needed, verifies the committed history and atomically publishes a fresh read-only image. Active readers can finish on the preceding snapshot. The private watermark and the local journal must stay together on restart. The Bolt write path and ordinary local Kala writers refuse writes to the replicated world. Manage accounts on the standby separately.
 
-`event=standby_caught_up` records the sampled transaction and number applied. While the server is running, a missing mount, a failed read or diverging history emits `event=standby_refresh_failed` with the last applied transaction and unknown lag. The last good copy stays available. The next poll retries. Compare the transaction in `kala info` on the two hosts to measure lag. An asynchronous standby can lag behind primary commits. Replication copies and replays a complete local image on change, so size the standby for two copies of the journal and enough memory for whole-world recovery. Operator-controlled archive recovery into a fresh world is available independently of the standby.
+`event=standby_caught_up` records the sampled transaction and number applied. While the server is running, a missing mount, a failed read or diverging history emits `event=standby_refresh_failed` with the last applied transaction and unknown lag. The last good copy stays available. The next poll retries. Compare the transaction in `kala info` on the two hosts to measure lag. An asynchronous standby can lag behind primary commits. After the initial cold verification (or whenever the primary inode changes), steady-state polls read and hash only newly committed bytes past the watermark, validate them in memory against a cached standby world, and durably append them in place under the local journal's lock while keeping mode `0o400` and before advancing the watermark. If an in-place append fails after writing partial bytes, it truncates back to the verified offset; on restart or primary replacement, full-prefix verification resumes automatically. Operator-controlled archive recovery into a fresh world is available independently of the standby.
+
+```sh
+cargo run --release --locked -p kala-bolt --features test-hooks --example standby_refresh
+```
+
+Measured on Linux x86-64 (WSL2, ext4, Rust 1.100.0) over 21 single-commit updates on a 12,587,369-byte primary journal (`initial_tx=2236`, 1 warm-up commit outside timers):
+
+| Local standby refresh | Median latency (µs) | p95 latency (µs) | `/proc/self/io` `wchar` per refresh (B) |
+| --- | ---: | ---: | ---: |
+| Before (full copy + replay) | 151,926 | 163,208 | 12,588,632 |
+| After (incremental append + validate) | 8,504 | 10,296 | 229 |

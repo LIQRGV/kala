@@ -677,3 +677,19 @@ Schema names beginning with `kala_` are reserved, including at genesis. `_KALA_`
 names can only originate at genesis (for the system schema). Both prefixes are
 case-sensitive. `edge` is reserved only for node types; attributes and inverse
 names may use `handle` and `edge`. Datalog reads world handles with `:kala_handle`.
+
+## Copy-on-write tail overlays for `OwnedTxn::read_view`
+
+`World::detached_snapshot` (behind `OwnedTxn::read_view`) forks catalog ID/handle/edge tables (`PrefixVec`, `GrownMap`), indexes (`SnapshotMap`, `ValueTable`, `CountMap`), and journal tails (`PrefixVec`) behind frozen `Arc` layers instead of deep-cloning the uncheckpointed tail. Staged edits stay private to the temporary view while reads combine the frozen layers and staged changes; dropping the view returns the strong count to 1 so subsequent commits mutate in place again.
+
+```sh
+cargo run --release --locked -p kala-core --example read_view_bench
+```
+
+In-memory release benchmark with 2,000 seed entities (names, unindexed bios, scores, friend refs) followed by 1,000, 10,000, or 20,000 single-entity commits on Linux x86-64 (WSL2, Rust 1.100.0): median and p95 of 11 timed `read_view()` + rollback iterations (after one warm-up) and average per-commit latency over 500 control commits.
+
+| Uncheckpointed commits | `read_view_set` median (p95), before → after | `read_view_create` median (p95), before → after | `commit_control` per commit, before → after |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 985 (1,357) → 7 (11) µs | 988 (1,936) → 9 (11) µs | 108,991 → 116,657 ns |
+| 10,000 | 3,528 (4,664) → 7 (11) µs | 3,534 (4,479) → 9 (13) µs | 117,987 → 122,466 ns |
+| 20,000 | 7,851 (8,587) → 8 (23) µs | 8,037 (8,307) → 8 (21) µs | 112,636 → 118,001 ns |

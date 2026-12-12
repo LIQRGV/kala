@@ -686,7 +686,6 @@ impl Session<'_> {
                 self.log_refused(&db, "conflict");
                 write::commit_error(&world, e, &forms, read)
             })?;
-            self.registry.committed(&db, &world);
             write::log_commit(
                 self.id,
                 self.identity.as_ref().map(|id| id.principal.as_str()),
@@ -707,6 +706,7 @@ impl Session<'_> {
                 })
                 .collect();
             summary.add(&world, &result, &completed, read);
+            self.registry.committed(&db, world);
             for index in transaction.cypher_forms {
                 summary.operations(index + 1, &completed[index].ops);
             }
