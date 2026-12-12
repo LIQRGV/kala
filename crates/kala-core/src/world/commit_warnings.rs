@@ -1,7 +1,15 @@
 //! Determine which cardinality overlaps a commit introduced or resolved.
 
 mod warning_cache;
-use super::*;
+use super::catalog::Catalog;
+use super::schema_ops::OrderedEntry;
+use super::txn::Txn;
+use super::{FactDef, World};
+use crate::id::{AttrId, EntityId};
+use crate::overlap::{Interval, Overlap, Side, Warnings};
+use crate::schema::{Cardinality, Kind, SchemaEdit};
+use crate::value::Value;
+use std::collections::BTreeMap;
 #[cfg(feature = "test-hooks")]
 pub use warning_cache::WarningCachePath;
 pub(super) use warning_cache::{WarningCache, WarningCaches};

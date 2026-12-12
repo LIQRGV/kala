@@ -1,7 +1,12 @@
 //! Publish a staged transaction and report the overlaps changed by its commit.
 
 use super::commit_warnings::CapturedWarnings;
-use super::*;
+use super::concurrency::IdMap;
+use super::schema_ops::OrderedEntry;
+use super::txn::{CommitResult, Txn};
+use crate::error::Error;
+use crate::log::{EncodedTxn, EntryId, WriterLock};
+use crate::overlap::Warnings;
 
 impl Txn<'_> {
     /// Makes every staged entity, write and correction visible as one new
@@ -21,24 +26,24 @@ impl Txn<'_> {
     /// **Other handles on the same file.** The commit takes the log file's
     /// exclusive lock for its own length only, waiting up to the world's
     /// busy timeout for another holder ([`Error::WorldLocked`] after it; see
-    /// [`World::set_busy_timeout`]), and releases it on every path out, a
+    /// [`World::set_busy_timeout`](crate::World::set_busy_timeout)), and releases it on every path out, a
     /// panic included. Under the lock it first looks at the file:
     ///
     /// - transactions other handles appended since this handle last looked
-    ///   are applied to the world (as [`World::catch_up`] does). If there
+    ///   are applied to the world (as [`World::catch_up`](crate::World::catch_up) does). If there
     ///   are any, this transaction was staged on a world that is no longer
     ///   the latest, and it is committed **over** them (below);
     /// - a torn last transaction (a writer died mid-append) is cut off, as
-    ///   [`World::open`] cuts it: saved to a quarantine file first and
-    ///   reported by [`World::recovery`]. The commit then goes ahead;
+    ///   [`World::open`](crate::World::open) cuts it: saved to a quarantine file first and
+    ///   reported by [`World::recovery`](crate::World::recovery). The commit then goes ahead;
     /// - a damaged last transaction (all there, checksum wrong) is not cut:
     ///   the commit fails with [`Error::RecoveryRequired`], the file
     ///   untouched, and so does every later one until
-    ///   [`World::acknowledge_recovery`] is called; the next commit then
+    ///   [`World::acknowledge_recovery`](crate::World::acknowledge_recovery) is called; the next commit then
     ///   cuts it (quarantine file, report) and goes ahead;
     /// - a file that is no longer this handle's log is
     ///   [`Error::LogDiverged`], and a tail that isn't a valid continuation
-    ///   is [`Error::Corrupt`] (see [`World::catch_up`]); nothing is
+    ///   is [`Error::Corrupt`] (see [`World::catch_up`](crate::World::catch_up)); nothing is
     ///   written.
     ///
     /// **Committing over newer transactions.** Everything a transaction
@@ -46,13 +51,13 @@ impl Txn<'_> {
     /// entry IDs, its tx. If other transactions were appended since it
     /// began, the commit, still under the lock:
     ///
-    /// 1. under [`Concurrency::Optimistic`] (the default), checks what the
+    /// 1. under [`Concurrency::Optimistic`](crate::Concurrency::Optimistic) (the default), checks what the
     ///    transaction **read** ([`Txn::values_at`], find-or-create, a
     ///    correction's entry, the `note_*` methods) against the entries
     ///    those transactions appended. If one of them wrote through a key
     ///    it read, the commit fails with [`Error::Conflict`] and writes
     ///    nothing; run the transaction again. Blind writes never conflict.
-    ///    [`Concurrency::Weak`] skips this step;
+    ///    [`Concurrency::Weak`](crate::Concurrency::Weak) skips this step;
     /// 2. makes the transaction's operations again, in order, on the
     ///    caught-up world: what one writer making them now would store.
     ///    Entities and edges get their final IDs
@@ -74,8 +79,8 @@ impl Txn<'_> {
     /// began) is a read: it returns without taking the lock, as if it had
     /// committed when it began.
     ///
-    /// The auto-committed writes ([`World::assert`], [`World::retract`],
-    /// [`World::correct`], [`World::create_entity`]) take the lock before
+    /// The auto-committed writes ([`World::assert`](crate::World::assert), [`World::retract`](crate::World::retract),
+    /// [`World::correct`](crate::World::correct), [`World::create_entity`](crate::World::create_entity)) take the lock before
     /// they stage their one write, so they are judged on the latest state
     /// and never conflict.
     pub fn commit(self) -> Result<CommitResult, Error> {

@@ -1,7 +1,25 @@
 //! Opening a world: replaying a log into the in-memory tables, with the
 //! same validation a live write gets.
 
-use super::*;
+use super::checkpoint;
+use super::ids::{EdgeDef, StagedIds, Triple};
+use super::index::{holds, op_at_tick};
+use super::journal::{Chain, LogReader};
+use super::meter::Work;
+use super::owned::OwnedTxn;
+use super::txn::FactRequest;
+use super::write_gate::{DamagedTail, WriteGate};
+use super::{CutCause, DeprecatedWrites, FactDef, Mark, Op, RecoveryReport, TxId, World};
+use crate::error::Error;
+use crate::id::{AttrId, EdgeId, EntityId};
+use crate::key;
+use crate::log::{self, EntryBody, EntryId, LogEntry, LogWriter, SurveyedTxn};
+use crate::schema::{AttrDef, RefDirection, Schema, SchemaEdit};
+use crate::tick::{Precision, Tick};
+use crate::value::{Value, ValueType};
+use crate::value_table::{ContentHash, fnv1a64};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
 /// How often a writable open starts over because its path was given another
@@ -279,7 +297,7 @@ impl World {
     /// after creating it, before writing, released when this returns), so a
     /// [`World::open`] of the same file meanwhile waits for the genesis to
     /// be whole. Afterwards the world takes the lock only while one of its
-    /// transactions commits (see [`Txn::commit`]): other handles on the
+    /// transactions commits (see [`Txn::commit`](crate::Txn::commit)): other handles on the
     /// file, in this process or others, can commit in between, and
     /// [`World::catch_up`] applies what they wrote. Advisory means it keeps
     /// out other Kala worlds, not other programs.
@@ -559,7 +577,7 @@ impl World {
     /// [`World::recovery`] reports what `World::open` would cut
     /// (`bytes_cut`, `cause`) with `quarantine: None`.
     ///
-    /// Every write (create, assert, retract, correct, a [`Txn`] op or
+    /// Every write (create, assert, retract, correct, a [`Txn`](crate::Txn) op or
     /// commit, a no-op included) fails with [`Error::ReadOnly`] and appends
     /// nothing; [`World::acknowledge_recovery`] has no effect on that.
     ///

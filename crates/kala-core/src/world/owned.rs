@@ -1,7 +1,13 @@
 //! [`OwnedTxn`]: a write transaction that owns its world handle, so it can
 //! be kept in a struct and borrowed again for each call.
 
-use super::*;
+use super::concurrency::Concurrency;
+use super::ids::NodeType;
+use super::txn::{CommitResult, Txn, TxnState};
+use super::write_gate::WriteGate;
+use super::{TxId, World};
+use crate::error::Error;
+use crate::log::{self, EntryBody, EntryId, LogEntry, WriterLock};
 
 /// Private world at completion and the result for its transaction.
 pub type OwnedCommit = (World, Result<CommitResult, Error>);

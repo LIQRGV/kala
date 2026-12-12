@@ -1,8 +1,18 @@
 //! Copy-forward migrations use a logged marker and exact, replay-verified copies.
 use super::concurrency::Call;
+use super::index::has_key;
+use super::meter::WorkMeter;
 use super::schema_ops::OrderedEntry;
-use super::*;
-use crate::error::{ErrorEntity, UnconvertibleValue};
+use super::txn::{FactRequest, Staged, Txn, check_entry_size};
+use super::{Change, DeprecatedWrites, Mark, World, check_direction};
+use crate::error::{Error, ErrorEntity, UnconvertibleValue};
+use crate::id::{AttrId, EdgeId, EntityId};
+use crate::log::EntryBody;
+use crate::schema::{
+    AttrDef, Kind, MigrationOptions, MigrationReport, RefDirection, SchemaChange, SchemaEdit,
+};
+use crate::value::{Value, ValueType};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn convert(value: &Value, def: &AttrDef) -> Option<Value> {
     let v = match (value, def.value_type) {

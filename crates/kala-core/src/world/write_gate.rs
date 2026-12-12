@@ -1,7 +1,8 @@
 //! The write gate: whether a world accepts writes at all, and what opening
 //! its log did to recover it.
 
-use super::*;
+use super::RecoveryReport;
+use crate::error::Error;
 
 /// Why a world refuses writes regardless of what is written: it was opened
 /// read-only, or its open found a damaged tail nobody acknowledged yet.

@@ -27,9 +27,18 @@
 mod replay;
 pub(super) use replay::{Call, Recorded};
 
-use super::*;
-use crate::error::{Conflict, ConflictKey};
+use super::catalog::Catalog;
+use super::journal::StoredEntry;
+use super::txn::Txn;
+use super::{Direction, TxId, World};
+use crate::error::{Conflict, ConflictKey, Error};
+use crate::id::{AttrId, EdgeId, EntityId, NodeTypeId};
+use crate::log::{EntryBody, EntryId};
+use crate::schema::{AttrDef, SchemaEdit};
+use crate::tick::{Precision, Tick};
+use crate::value::Value;
 use std::cell::RefMut;
+use std::collections::{HashMap, HashSet};
 
 /// How many keys a transaction's read set keeps exactly. One key more and
 /// the set is kept per attribute instead (a read of `(entity, attribute)`,
@@ -71,7 +80,7 @@ pub enum Concurrency {
     Weak,
 }
 
-/// The provisional IDs a commit renumbered ([`CommitResult::ids`]): pairs
+/// The provisional IDs a commit renumbered ([`CommitResult::ids`](crate::CommitResult::ids)): pairs
 /// `(provisional, final)`, in the order the transaction allocated them.
 /// Only IDs that changed are listed; a transaction that committed with
 /// nothing appended since it began has an empty map.
@@ -119,7 +128,7 @@ impl IdMap {
 
 /// The warning of a commit whose tick-less writes stayed on the latest tick
 /// the transaction began with although a newer commit moved it
-/// ([`CommitResult::latest_tick_moved`]). Displays as
+/// ([`CommitResult::latest_tick_moved`](crate::CommitResult::latest_tick_moved)). Displays as
 /// `latest tick moved 601 → 610 while this transaction ran`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TickMoved {
@@ -141,7 +150,7 @@ impl std::fmt::Display for TickMoved {
 }
 
 /// What a commit over newer transactions made of each operation
-/// ([`CommitResult::finalized`]).
+/// ([`CommitResult::finalized`](crate::CommitResult::finalized)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finalized {
     /// How many transactions were committed since this one began (or

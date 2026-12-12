@@ -1,7 +1,22 @@
 //! Transactional schema definitions. The mutable borrow hides provisional names;
 //! dropping or failing a transaction restores only its schema metadata.
+use super::catalog::Catalog;
 use super::concurrency::Call;
-use super::*;
+use super::ids::NodeType;
+use super::meter::MeteredView;
+use super::txn::{Staged, Txn, TxnState};
+use super::view::View;
+use super::{Op, TxId, World, WriteResult, check_direction};
+use crate::error::Error;
+use crate::id::{AttrId, EntityId, IdError, MAX_NODE_TYPE, NodeTypeId};
+use crate::log::{self, EncodedTxn, NewEntry};
+use crate::schema::{
+    AttrDef, AttributeOptions, Cardinality, Kind, RefDirection, SchemaChange, SchemaEdit,
+};
+use crate::store::PrefixVec;
+use crate::tick::{Precision, Tick};
+use crate::value::{Value, ValueType};
+use std::collections::BTreeMap;
 
 #[derive(Debug)]
 pub(super) struct SchemaSnapshot {
@@ -1183,7 +1198,7 @@ impl Txn<'_> {
     /// [`WORLD_SETTING_KEYS`](crate::WORLD_SETTING_KEYS), exactly as
     /// replaying a log accepts one. Only for **restoring** a world that
     /// holds such a key from its dump (see
-    /// [`Schema::accepting_unknown_settings`]); ordinary writes leave it
+    /// [`Schema::accepting_unknown_settings`](crate::Schema::accepting_unknown_settings)); ordinary writes leave it
     /// off and are refused.
     pub fn set_unknown_settings_allowed(&mut self, allowed: bool) {
         self.s.schema.unknown_settings = allowed;

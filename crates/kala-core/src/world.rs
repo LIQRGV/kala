@@ -83,46 +83,39 @@ mod write_gate;
 #[doc(hidden)]
 pub use checkpoint::BaseRegistry;
 
-use crate::error::{Error, WorkInterruptReason};
-use crate::id::{AttrId, EdgeId, EntityId, IdError, MAX_NODE_TYPE, NodeTypeId};
+use crate::error::Error;
+use crate::id::{AttrId, EdgeId, EntityId, NodeTypeId};
 use crate::interval::IntervalSet;
 use crate::key::{self, ValueRef};
-use crate::log::{
-    self, EncodedTxn, EntryBody, EntryId, LogEntry, LogWriter, NewEntry, SurveyedTxn, Tail,
-    WriterLock,
-};
-use crate::overlap::{
-    Interval, Overlap, Side, Warnings, find_overlaps, find_overlaps_touching, value_intervals,
-};
-use crate::schema::{AttrDef, Cardinality, Kind, RefDirection, Schema};
-use crate::schema::{
-    AttributeOptions, MigrationOptions, MigrationReport, SchemaChange, SchemaEdit,
-};
-use crate::store::{CountMap, GrownMap, GrownSet, OrderedKv, OrderedMap, PrefixVec};
+use crate::log::{self, EncodedTxn, EntryBody, EntryId, NewEntry};
+use crate::overlap::{Overlap, Warnings};
+use crate::schema::{AttrDef, RefDirection, Schema};
+use crate::schema::{SchemaChange, SchemaEdit};
+use crate::store::{GrownMap, GrownSet};
 use crate::tick::{Precision, Tick};
-use crate::value::{Value, ValueType, fold_for_search};
-use crate::value_table::{ContentHash, ValueTable, fnv1a64};
+use crate::value::{Value, ValueType};
+use crate::value_table::fnv1a64;
+use catalog::Catalog;
 pub use checkpoint::{DeltaImage, DeltaSkip};
 #[cfg(feature = "test-hooks")]
 pub use commit_warnings::WarningCachePath;
 pub use concurrency::{Concurrency, Finalized, FinalizedOp, IdMap, MAX_READ_KEYS, TickMoved};
 pub use index::IndexDump;
+use index::Indexes;
 pub(crate) use index::{Index, decode_e_row, decode_v_row, decode_vfold_row};
+use journal::Journal;
+use meter::Work;
 pub use meter::{MeteredView, WorkMeter};
 pub use neighbor_snapshots::QueryNeighborSnapshots;
 #[cfg(feature = "test-hooks")]
 pub use neighbor_snapshots::SnapshotPath;
 pub(crate) use open::ReplayFault;
+use open::ReplayTxn;
 pub use owned::{OwnedCommit, OwnedTxn};
-use schema_ops::{OrderedEntry, SchemaSnapshot};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 pub use txn::{CommitResult, HeldValues, TickOccupant, Txn};
 pub use view::View;
-use {catalog::*, ids::*, index::*, journal::*, meter::*, open::*, txn::*, write_gate::*};
+use write_gate::WriteGate;
 
 /// A position on the author timeline: the number of the transaction that
 /// wrote a fact. Each committed transaction advances it by one.
@@ -965,7 +958,7 @@ impl World {
     }
 
     /// Every entity (or edge) with a value of the string attribute `attr`
-    /// holding at tick `t` whose [`fold_for_search`] equals `text`'s
+    /// holding at tick `t` whose [`fold_for_search`](crate::value::fold_for_search) equals `text`'s
     /// (latest canon). Same as [`View::lookup_ci`] on
     /// `at_canon(latest_tx())`.
     pub fn lookup_ci(&self, attr: &str, text: &str, t: Tick) -> Result<Vec<EntityId>, Error> {
@@ -1163,8 +1156,15 @@ mod tests {
     //! White-box checks of the latest-revision indexes: the integration
     //! tests can only compare read paths, so these prove which index each
     //! path actually reads and that the indexes hold what they should.
-    use super::*;
-    use crate::schema::Cardinality;
+    use super::index::{Index, LatestIndex, current_entries};
+    use super::{
+        AttrDef, Correction, Direction, EntityId, IdHasher, NodeTypeId, Op, Precision, Schema,
+        Tick, TxId, Value, ValueType, World,
+    };
+    use crate::key;
+    use crate::schema::{Cardinality, Kind};
+    use crate::store::OrderedKv;
+    use std::collections::HashSet;
 
     /// A small table picks a bucket from ten bits of the hash and tags the
     /// entry with the top seven. Neither may ignore the node type or the

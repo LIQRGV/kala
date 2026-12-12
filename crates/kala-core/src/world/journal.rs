@@ -2,7 +2,17 @@
 //! log entries it keeps, the latest tx, the correction chains and the log
 //! file they are appended to.
 
-use super::*;
+use super::checkpoint;
+use super::{CutCause, EntryInfo, FactDef, Op, RecoveryReport, TxId};
+use crate::error::Error;
+use crate::id::{AttrId, EntityId};
+use crate::log::{
+    self, EncodedTxn, EntryBody, EntryId, LogEntry, LogWriter, SurveyedTxn, Tail, WriterLock,
+};
+use crate::store::{GrownMap, PrefixVec};
+use crate::tick::{Precision, Tick};
+use crate::value::Value;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -542,7 +552,9 @@ pub(super) fn as_fact(body: &EntryBody) -> Option<FactFields<'_>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Journal;
+    use super::TxId;
+    use crate::log::{EntryBody, EntryId, LogEntry};
 
     #[test]
     fn doctor_keeps_original_ids_after_skipped_entries() {

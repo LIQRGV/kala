@@ -6,7 +6,11 @@
 //! Verifying a checkpoint file stays with the code that loads it: a base is
 //! looked up after that file's digests have been checked, and offered after
 //! its payload decoded.
-use super::*;
+use crate::log::EntryId;
+use crate::store::{GrownMap, PrefixVec};
+use crate::world::index::Indexes;
+use crate::world::journal::{Chain, StoredEntry};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
 /// What makes two full checkpoints the same bytes over the same journal:
@@ -125,7 +129,11 @@ pub(crate) fn process_bases() -> &'static BaseRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BaseKey, BaseProvider, BaseRegistry, DecodedBase, Unshared};
+    use crate::store::{GrownMap, PrefixVec};
+    use crate::value_table::fnv1a64;
+    use crate::world::index::Indexes;
+    use std::sync::Arc;
 
     fn base() -> Arc<DecodedBase> {
         Arc::new(DecodedBase {

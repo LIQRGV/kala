@@ -4,7 +4,15 @@
 //! are here; its identity rules (entities, handles, edges) are in `ids` and
 //! its schema edits in `schema_ops`.
 
-use super::*;
+use super::ids::{NodeType, StagedIds, Triple};
+use super::schema_ops;
+use super::{Direction, TxId, check_direction};
+use crate::error::Error;
+use crate::id::{AttrId, EdgeId, EntityId, IdError, MAX_NODE_TYPE, NodeTypeId};
+use crate::schema::{AttrDef, Schema};
+use crate::store::{GrownMap, PrefixVec};
+use crate::value::ValueType;
+use std::collections::HashMap;
 
 /// A world's schema and ID tables: node types, attributes (with their
 /// history per canon), settings, entity handles and interned edges. Rebuilt

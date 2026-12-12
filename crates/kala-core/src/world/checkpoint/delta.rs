@@ -1,6 +1,19 @@
 //! Cumulative changes to the immutable tables of a verified full generation.
-use super::*;
-use std::collections::BTreeSet;
+use super::{Anchor, DeltaSkip, Header, read_entries, verified_payload_from, write_entries};
+use crate::id::{AttrId, EntityId};
+use crate::key::{self, ValueRef};
+use crate::log::{self, EntryBody, EntryId};
+use crate::store::OrderedMap;
+use crate::tick::{Precision, Tick};
+use crate::world::catalog::Catalog;
+use crate::world::index::Indexes;
+use crate::world::journal::{Chain, StoredEntry};
+use crate::world::{Mark, Op, TxId, World};
+use borsh::{BorshDeserialize, BorshSerialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, Write};
+use std::sync::Arc;
 
 pub(super) const MAGIC: [u8; 8] = *b"KALADL01";
 

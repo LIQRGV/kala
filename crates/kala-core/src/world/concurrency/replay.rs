@@ -1,6 +1,15 @@
 //! Replay recorded calls on the caught-up world and resolve provisional IDs.
 
-use super::*;
+use super::{Concurrency, Finalized, FinalizedOp, IdMap, TickMoved};
+use crate::error::{Conflict, ConflictKey, Error};
+use crate::id::{EdgeId, EntityId};
+use crate::log::{EntryId, WriterLock};
+use crate::schema::{AttrDef, AttributeOptions, Cardinality, MigrationOptions};
+use crate::tick::{Precision, Tick};
+use crate::value::{Value, ValueType};
+use crate::world::txn::CommitResult;
+use crate::world::{Correction, Op, TxId, Txn};
+use std::collections::HashMap;
 
 /// One operation of a transaction, as the caller made it: what
 /// [`Txn::finalize`] makes again. Attributes and node types are names;

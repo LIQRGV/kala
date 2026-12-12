@@ -1,5 +1,16 @@
 //! Node lifetime validation and the incident facts retracted by Cypher DELETE.
-use super::*;
+use super::ids::StagedIds;
+use super::index::{self, Index, holds, tick_after};
+use super::meter::{Work, WorkMeter};
+use super::txn::{Txn, TxnState};
+use super::{FactDef, IdSet, Op, TxId, World, WriteResult};
+use crate::error::{Error, WorkInterruptReason};
+use crate::id::{AttrId, EntityId};
+use crate::key;
+use crate::schema::Kind;
+use crate::tick::Tick;
+use crate::value::{Value, ValueType};
+use std::collections::{BTreeMap, HashSet};
 
 impl Txn<'_> {
     pub(super) fn validate_lifetime(&self, fact: &FactDef) -> Result<(), Error> {
