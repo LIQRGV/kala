@@ -85,43 +85,49 @@ fn store_rule(code: &'static str, message: String, read: bool) -> Failure {
 pub(crate) fn timeout() -> Failure {
     Failure::new(TIMEOUT, "transaction timed out; nothing was written")
 }
-/// Whether a handle that reported `error` must be reopened before it can
-/// write again. Everything else (a store rule, a conflict, a held lock, a
-/// deadline, a transaction that failed or was dropped) leaves the `World`
-/// valid: see `OwnedTxn::commit` and `Txn` in kala-core. The registry's
-/// cached writer is dropped only for these, because reopening replays the
-/// whole log while the database's writer mutex is held.
-pub(crate) fn leaves_handle_unusable(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::LogDiverged
-            | Error::Corrupt(_)
-            | Error::Io { .. }
-            | Error::BadMagic
-            | Error::UnsupportedVersion(_)
-            | Error::RecoveryRequired { .. }
-            | Error::RecoveryUnacknowledged
-    )
-}
 pub(crate) fn store_error(error: Error, read: bool) -> Failure {
-    let (code, message) = match &error {
-        Error::WorkInterrupted { reason: kala_core::WorkInterruptReason::Stopped } => return timeout(),
-        Error::Conflict(_) => (CONFLICT, error.to_string()),
-        Error::WorldLocked => (LOCK, "another writer held the world's lock for the whole busy timeout; nothing was written".into()),
-        Error::LogDiverged => (CONFLICT, "the world changed; its handle will be reopened; run the transaction again".into()),
-        Error::RecoveryRequired { .. } | Error::RecoveryUnacknowledged => (STORE, "an operator must run a kala write command with --acknowledge-recovery; nothing was written".into()),
-        Error::Io { .. } | Error::Corrupt(_) | Error::BadMagic | Error::UnsupportedVersion(_) => (STORE, "the world could not be written".into()),
-        // Policy, not a store rule (see `admit`): it describes the request.
-        Error::SchemaChangeNotPermitted(name) => (
-            FORBIDDEN,
-            format!(
-                "changing {}, which already exists, requires admin privilege on the database (declaring new names needs only write); nothing was written",
-                crate::error::escape(name)
-            ),
+    use kala_core::ErrorCategory;
+    if matches!(
+        error,
+        Error::WorkInterrupted {
+            reason: kala_core::WorkInterruptReason::Stopped
+        }
+    ) {
+        return timeout();
+    }
+    let (code, message) = match error.category() {
+        ErrorCategory::Conflict => (CONFLICT, error.to_string()),
+        ErrorCategory::LockTimeout => (
+            LOCK,
+            "another writer held the world's lock for the whole busy timeout; nothing was written"
+                .into(),
         ),
-        Error::WrongValueType { .. } | Error::Value(_) => (TYPE, error.to_string()),
-        Error::RetirementConflict { .. } | Error::SameTickConflict { .. } | Error::TxnKeyConflict { .. } | Error::DuplicateHandle(_) | Error::HandleTypeMismatch { .. } => (CONSTRAINT, error.to_string()),
-        _ => (SEMANTIC, error.to_string()),
+        ErrorCategory::Storage => match &error {
+            Error::LogDiverged => (
+                CONFLICT,
+                "the world changed; its handle will be reopened; run the transaction again".into(),
+            ),
+            Error::RecoveryRequired { .. } | Error::RecoveryUnacknowledged => (
+                STORE,
+                "an operator must run a kala write command with --acknowledge-recovery; nothing was written"
+                    .into(),
+            ),
+            _ => (STORE, "the world could not be written".into()),
+        },
+        ErrorCategory::Schema => match &error {
+            // Policy, not a store rule (see `admit`): it describes the request.
+            Error::SchemaChangeNotPermitted(name) => (
+                FORBIDDEN,
+                format!(
+                    "changing {}, which already exists, requires admin privilege on the database (declaring new names needs only write); nothing was written",
+                    crate::error::escape(name)
+                ),
+            ),
+            _ => (SEMANTIC, error.to_string()),
+        },
+        ErrorCategory::Type => (TYPE, error.to_string()),
+        ErrorCategory::Constraint => (CONSTRAINT, error.to_string()),
+        ErrorCategory::Interrupted | ErrorCategory::Semantic => (SEMANTIC, error.to_string()),
     };
     let mut failure = if matches!(code, TYPE | CONSTRAINT | SEMANTIC) {
         store_rule(code, message, read)
@@ -135,7 +141,7 @@ pub(crate) fn store_error(error: Error, read: bool) -> Failure {
             },
         )
     };
-    failure.handle_lost = leaves_handle_unusable(&error);
+    failure.handle_lost = error.is_fatal_to_handle();
     failure
 }
 pub(crate) fn write_error(error: write::WriteError, read: bool) -> Failure {
@@ -827,7 +833,6 @@ pub(crate) fn commit_error(w: &World, error: Error, forms: &[StagedWrite], read:
     if !read {
         return store_error(error, false);
     }
-    use kala_core::ConflictKey;
     let op = forms
         .iter()
         .find_map(|form| form.operation_of(conflict.operation))
@@ -841,52 +846,13 @@ pub(crate) fn commit_error(w: &World, error: Error, forms: &[StagedWrite], read:
         Some((index, verb)) => format!("op {index} (:{verb})"),
         None => "this transaction".to_string(),
     };
-    let what = match &conflict.key {
-        ConflictKey::Entity { entity: id } => {
-            format!("read {}, which another transaction changed", entity(*id))
-        }
-        ConflictKey::EntityAttribute { entity: e, attr: a } => format!(
-            "read {} {}, which another transaction changed",
-            entity(*e),
-            attr(a)
-        ),
-        ConflictKey::Reverse { target, attr: a } => format!(
-            "read what points at {} through {}, which another transaction changed",
-            entity(*target),
-            attr(a)
-        ),
-        ConflictKey::Value { attr: a } => format!(
-            "looked up a value of {}, which another transaction wrote",
-            attr(a)
-        ),
-        ConflictKey::Attribute { attr: a } => {
-            format!("read {}, which another transaction changed", attr(a))
-        }
-        ConflictKey::TypeScan { node_type } => format!(
-            "read every {} entity, and another transaction created one",
-            crate::error::escape(node_type)
-        ),
-        ConflictKey::AnyDefine => {
-            "read the world's entities, and another transaction created one".to_string()
-        }
-        ConflictKey::Handle { handle } => format!(
-            "found the handle :{} free, and another transaction created it",
-            crate::error::escape(handle)
-        ),
-        ConflictKey::Entry { entry } => format!(
-            "read entry#{}, which another transaction corrected",
-            entry.0
-        ),
-        ConflictKey::Undeclared { name } => format!(
-            "found {} undeclared, and another transaction declared it",
-            attr(name)
-        ),
-        ConflictKey::All => "read the whole world, which another transaction changed".to_string(),
-        ConflictKey::ExposedId { id } => format!(
-            "handed out {}, which a commit over another transaction would renumber",
-            w.format_id(*id)
-        ),
-    };
+    let what = conflict.key.describe_action(
+        entity,
+        attr,
+        crate::error::escape,
+        crate::error::escape,
+        |id| w.format_id(id),
+    );
     Failure::new(
         CONFLICT,
         format!("conflict: {who} {what}; nothing was written; run it again"),

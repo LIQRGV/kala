@@ -24,7 +24,8 @@ pub use doctor::Tamper;
 pub use doctor::{DoctorOptions, Finding, IndexName, Report, Severity, doctor, doctor_log};
 pub use echo::{Echo, must_escape};
 pub use error::{
-    Conflict, ConflictKey, Error, ErrorEntity, UnconvertibleValue, WorkInterruptReason,
+    Conflict, ConflictKey, Error, ErrorCategory, ErrorEntity, UnconvertibleValue,
+    WorkInterruptReason,
 };
 pub use id::{AttrId, EdgeId, EntityId, IdError, NodeTypeId};
 pub use interval::IntervalSet;

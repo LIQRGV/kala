@@ -2,7 +2,7 @@
 use super::{Done, query::read_text_file, read::core_err as read_core_err};
 use crate::error::{CONFLICT_ADVICE, CliError, Conflicted};
 use crate::{cli::TransactArgs, escape};
-use kala_core::{Concurrency, Conflict, ConflictKey, EntityId, Tick, Value, World};
+use kala_core::{Concurrency, Conflict, EntityId, Tick, Value, World};
 use kala_datalog::ast::WriteTxn;
 use kala_lang::write::{WriteError, WritePolicy, WriteReport};
 use std::collections::HashMap;
@@ -108,52 +108,11 @@ fn conflict_err(w: &World, op: Option<(usize, &'static str)>, conflict: &Conflic
         Some((index, verb)) => format!("op {index} (:{verb})"),
         None => "this transaction".to_string(),
     };
-    let what = match &conflict.key {
-        ConflictKey::Entity { entity: id } => {
-            format!("read {}, which another transaction changed", entity(*id))
-        }
-        ConflictKey::EntityAttribute { entity: e, attr: a } => format!(
-            "read {} {}, which another transaction changed",
-            entity(*e),
-            attr(a)
-        ),
-        ConflictKey::Reverse { target, attr: a } => format!(
-            "read what points at {} through {}, which another transaction changed",
-            entity(*target),
-            attr(a)
-        ),
-        ConflictKey::Value { attr: a } => format!(
-            "looked up a value of {}, which another transaction wrote",
-            attr(a)
-        ),
-        ConflictKey::Attribute { attr: a } => {
-            format!("read {}, which another transaction changed", attr(a))
-        }
-        ConflictKey::TypeScan { node_type } => format!(
-            "read every {} entity, and another transaction created one",
-            escape::value(node_type)
-        ),
-        ConflictKey::AnyDefine => {
-            "read the world's entities, and another transaction created one".to_string()
-        }
-        ConflictKey::Handle { handle } => format!(
-            "found the handle :{} free, and another transaction created it",
-            escape::label(handle)
-        ),
-        ConflictKey::Entry { entry } => format!(
-            "read entry#{}, which another transaction corrected",
-            entry.0
-        ),
-        ConflictKey::Undeclared { name } => format!(
-            "found {} undeclared, and another transaction declared it",
-            attr(name)
-        ),
-        ConflictKey::All => "read the whole world, which another transaction changed".to_string(),
-        ConflictKey::ExposedId { id } => format!(
-            "handed out {}, which a commit over another transaction would renumber",
-            w.format_id(*id)
-        ),
-    };
+    let what = conflict
+        .key
+        .describe_action(entity, attr, escape::label, escape::value, |id| {
+            w.format_id(id)
+        });
     CliError::Conflict(Box::new(Conflicted {
         message: format!("conflict: {who} {what}; {CONFLICT_ADVICE}"),
         key: conflict.key.kind(),
@@ -620,7 +579,7 @@ fn core_err(e: kala_core::Error) -> CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kala_core::Schema;
+    use kala_core::{ConflictKey, Schema};
     use kala_lang::write::{commit, parse_write, stage};
     use std::path::PathBuf;
 

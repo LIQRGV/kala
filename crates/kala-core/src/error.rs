@@ -40,6 +40,27 @@ pub struct UnconvertibleValue {
     pub value: Value,
 }
 
+/// High-level semantic category of an [`Error`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorCategory {
+    /// Schema definition, validation, deprecation, or migration rules.
+    Schema,
+    /// Value type or encoding constraint violation.
+    Type,
+    /// Data integrity, uniqueness, retirement, or key-level conflict constraint.
+    Constraint,
+    /// Optimistic concurrency conflict; safe to retry on a fresh transaction.
+    Conflict,
+    /// Writer lock busy timeout expired.
+    LockTimeout,
+    /// Bounded read or timed transaction interrupted.
+    Interrupted,
+    /// Underlying log I/O, corruption, format, or recovery state failure.
+    Storage,
+    /// Caller-level semantic error (unknown name/entity/entry, read-only, etc.).
+    Semantic,
+}
+
 /// Why a world operation failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -389,6 +410,69 @@ pub enum ConflictKey {
 }
 
 impl ConflictKey {
+    /// Formats the caller-facing conflict action phrase (`"read ..."`, `"found ..."`)
+    /// using the adapter's entity, attribute, handle, and type formatters.
+    pub fn describe_action(
+        &self,
+        format_entity: impl Fn(EntityId) -> String,
+        format_attr: impl Fn(&str) -> String,
+        format_handle: impl Fn(&str) -> String,
+        escape_type: impl Fn(&str) -> String,
+        format_raw_id: impl Fn(EntityId) -> String,
+    ) -> String {
+        match self {
+            ConflictKey::Entity { entity: id } => {
+                format!(
+                    "read {}, which another transaction changed",
+                    format_entity(*id)
+                )
+            }
+            ConflictKey::EntityAttribute { entity: e, attr: a } => format!(
+                "read {} {}, which another transaction changed",
+                format_entity(*e),
+                format_attr(a)
+            ),
+            ConflictKey::Reverse { target, attr: a } => format!(
+                "read what points at {} through {}, which another transaction changed",
+                format_entity(*target),
+                format_attr(a)
+            ),
+            ConflictKey::Value { attr: a } => format!(
+                "looked up a value of {}, which another transaction wrote",
+                format_attr(a)
+            ),
+            ConflictKey::Attribute { attr: a } => {
+                format!("read {}, which another transaction changed", format_attr(a))
+            }
+            ConflictKey::TypeScan { node_type } => format!(
+                "read every {} entity, and another transaction created one",
+                escape_type(node_type)
+            ),
+            ConflictKey::AnyDefine => {
+                "read the world's entities, and another transaction created one".to_string()
+            }
+            ConflictKey::Handle { handle } => format!(
+                "found the handle :{} free, and another transaction created it",
+                format_handle(handle)
+            ),
+            ConflictKey::Entry { entry } => format!(
+                "read entry#{}, which another transaction corrected",
+                entry.0
+            ),
+            ConflictKey::Undeclared { name } => format!(
+                "found {} undeclared, and another transaction declared it",
+                format_attr(name)
+            ),
+            ConflictKey::All => {
+                "read the whole world, which another transaction changed".to_string()
+            }
+            ConflictKey::ExposedId { id } => format!(
+                "handed out {}, which a commit over another transaction would renumber",
+                format_raw_id(*id)
+            ),
+        }
+    }
+
     /// A stable label for the kind of key, for adapters that map conflicts
     /// to their own codes.
     pub fn kind(&self) -> &'static str {
@@ -749,11 +833,258 @@ impl From<ValueError> for Error {
     }
 }
 
+impl Error {
+    /// Whether a cached writable handle that returned this error can no longer
+    /// be trusted and must be reopened before writing again.
+    pub fn is_fatal_to_handle(&self) -> bool {
+        match self {
+            Error::LogDiverged
+            | Error::Corrupt(_)
+            | Error::Io { .. }
+            | Error::BadMagic
+            | Error::UnsupportedVersion(_)
+            | Error::RecoveryRequired { .. }
+            | Error::RecoveryUnacknowledged => true,
+            Error::Schema(_)
+            | Error::AttributeNotDefined { .. }
+            | Error::DeprecatedAttribute(_)
+            | Error::SchemaChangeNotPermitted(_)
+            | Error::WorkInterrupted { .. }
+            | Error::UnknownNodeType(_)
+            | Error::DuplicateHandle(_)
+            | Error::HandleTypeMismatch { .. }
+            | Error::DuplicateName(_)
+            | Error::InvalidHandle(_)
+            | Error::InvalidName(_)
+            | Error::DottedName(_)
+            | Error::IdShapedHandle(_)
+            | Error::ReservedName(_)
+            | Error::Unconvertible { .. }
+            | Error::PairsBothWays { .. }
+            | Error::InvalidDirection(_)
+            | Error::UnknownAttribute(_)
+            | Error::NotIndexed(_)
+            | Error::NotARef(_)
+            | Error::ExpectedScalarAttribute(_)
+            | Error::UnknownEntity(_)
+            | Error::WrongValueType { .. }
+            | Error::Value(_)
+            | Error::EntryTooLarge { .. }
+            | Error::ConnectedEntity { .. }
+            | Error::RetirementConflict { .. }
+            | Error::DeleteLimit
+            | Error::RetractEvent(_)
+            | Error::SameTickConflict { .. }
+            | Error::UnknownEntry(_)
+            | Error::NotAFact(_)
+            | Error::AlreadyDeleted(_)
+            | Error::AlreadyCorrected { .. }
+            | Error::TxnKeyConflict { .. }
+            | Error::TooManyRevisions(_)
+            | Error::Id(_)
+            | Error::TransactionAborted
+            | Error::WorldLocked
+            | Error::ReadOnly
+            | Error::Conflict(_) => false,
+        }
+    }
+
+    /// Coarse classification of this error for downstream adapters.
+    pub fn category(&self) -> ErrorCategory {
+        match self {
+            Error::WorkInterrupted { .. } => ErrorCategory::Interrupted,
+            Error::Conflict(_) => ErrorCategory::Conflict,
+            Error::WorldLocked => ErrorCategory::LockTimeout,
+            Error::LogDiverged
+            | Error::Io { .. }
+            | Error::Corrupt(_)
+            | Error::BadMagic
+            | Error::UnsupportedVersion(_)
+            | Error::RecoveryRequired { .. }
+            | Error::RecoveryUnacknowledged => ErrorCategory::Storage,
+            Error::WrongValueType { .. } | Error::Value(_) => ErrorCategory::Type,
+            Error::RetirementConflict { .. }
+            | Error::SameTickConflict { .. }
+            | Error::TxnKeyConflict { .. }
+            | Error::DuplicateHandle(_)
+            | Error::HandleTypeMismatch { .. } => ErrorCategory::Constraint,
+            Error::Schema(_)
+            | Error::SchemaChangeNotPermitted(_)
+            | Error::DuplicateName(_)
+            | Error::InvalidName(_)
+            | Error::DottedName(_)
+            | Error::ReservedName(_)
+            | Error::InvalidDirection(_)
+            | Error::DeprecatedAttribute(_)
+            | Error::AttributeNotDefined { .. }
+            | Error::Unconvertible { .. }
+            | Error::PairsBothWays { .. } => ErrorCategory::Schema,
+            Error::UnknownNodeType(_)
+            | Error::InvalidHandle(_)
+            | Error::IdShapedHandle(_)
+            | Error::UnknownAttribute(_)
+            | Error::NotIndexed(_)
+            | Error::NotARef(_)
+            | Error::ExpectedScalarAttribute(_)
+            | Error::UnknownEntity(_)
+            | Error::EntryTooLarge { .. }
+            | Error::ConnectedEntity { .. }
+            | Error::DeleteLimit
+            | Error::RetractEvent(_)
+            | Error::UnknownEntry(_)
+            | Error::NotAFact(_)
+            | Error::AlreadyDeleted(_)
+            | Error::AlreadyCorrected { .. }
+            | Error::TooManyRevisions(_)
+            | Error::Id(_)
+            | Error::TransactionAborted
+            | Error::ReadOnly => ErrorCategory::Semantic,
+        }
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Error {
         Error::Io {
             kind: e.kind(),
             message: e.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::NodeTypeId;
+
+    #[test]
+    fn error_classification_covers_fatal_and_category_variants() {
+        assert!(Error::LogDiverged.is_fatal_to_handle());
+        assert!(Error::BadMagic.is_fatal_to_handle());
+        assert!(Error::UnsupportedVersion(9).is_fatal_to_handle());
+        assert!(Error::Corrupt("bad".into()).is_fatal_to_handle());
+        assert!(Error::RecoveryRequired { bytes: 8 }.is_fatal_to_handle());
+        assert!(Error::RecoveryUnacknowledged.is_fatal_to_handle());
+        assert!(
+            Error::Io {
+                kind: std::io::ErrorKind::BrokenPipe,
+                message: "eof".into()
+            }
+            .is_fatal_to_handle()
+        );
+
+        assert!(!Error::WorldLocked.is_fatal_to_handle());
+        assert!(!Error::DuplicateHandle("a".into()).is_fatal_to_handle());
+        assert!(!Error::Schema("bad".into()).is_fatal_to_handle());
+
+        assert_eq!(Error::WorldLocked.category(), ErrorCategory::LockTimeout);
+        assert_eq!(Error::LogDiverged.category(), ErrorCategory::Storage);
+        assert_eq!(
+            Error::DuplicateHandle("x".into()).category(),
+            ErrorCategory::Constraint
+        );
+        assert_eq!(
+            Error::WrongValueType {
+                attr: "a".into(),
+                expected: ValueType::I64,
+                got: ValueType::Str,
+            }
+            .category(),
+            ErrorCategory::Type
+        );
+        assert_eq!(Error::Schema("s".into()).category(), ErrorCategory::Schema);
+        assert_eq!(
+            Error::WorkInterrupted {
+                reason: WorkInterruptReason::Stopped
+            }
+            .category(),
+            ErrorCategory::Interrupted
+        );
+        assert_eq!(
+            Error::Conflict(Conflict {
+                key: ConflictKey::All,
+                operation: 0,
+                applied: 1,
+            })
+            .category(),
+            ErrorCategory::Conflict
+        );
+    }
+
+    #[test]
+    fn conflict_key_describe_action_formats_all_variants() {
+        let e1 = EntityId::new(NodeTypeId(0), 1).unwrap();
+        let e2 = EntityId::new(NodeTypeId(0), 2).unwrap();
+        let fmt = |k: ConflictKey| {
+            k.describe_action(
+                |id| format!("E#{}", id.seq()),
+                |a| format!(":{a}"),
+                |h| h.to_string(),
+                |t| t.to_string(),
+                |id| format!("RAW#{}", id.seq()),
+            )
+        };
+        assert_eq!(
+            fmt(ConflictKey::Entity { entity: e1 }),
+            "read E#1, which another transaction changed"
+        );
+        assert_eq!(
+            fmt(ConflictKey::EntityAttribute {
+                entity: e1,
+                attr: "title".into()
+            }),
+            "read E#1 :title, which another transaction changed"
+        );
+        assert_eq!(
+            fmt(ConflictKey::Reverse {
+                target: e2,
+                attr: "ally".into()
+            }),
+            "read what points at E#2 through :ally, which another transaction changed"
+        );
+        assert_eq!(
+            fmt(ConflictKey::Value { attr: "age".into() }),
+            "looked up a value of :age, which another transaction wrote"
+        );
+        assert_eq!(
+            fmt(ConflictKey::Attribute {
+                attr: "name".into()
+            }),
+            "read :name, which another transaction changed"
+        );
+        assert_eq!(
+            fmt(ConflictKey::TypeScan {
+                node_type: "HERO".into()
+            }),
+            "read every HERO entity, and another transaction created one"
+        );
+        assert_eq!(
+            fmt(ConflictKey::AnyDefine),
+            "read the world's entities, and another transaction created one"
+        );
+        assert_eq!(
+            fmt(ConflictKey::Handle {
+                handle: "greg".into()
+            }),
+            "found the handle :greg free, and another transaction created it"
+        );
+        assert_eq!(
+            fmt(ConflictKey::Entry { entry: EntryId(7) }),
+            "read entry#7, which another transaction corrected"
+        );
+        assert_eq!(
+            fmt(ConflictKey::Undeclared {
+                name: "mood".into()
+            }),
+            "found :mood undeclared, and another transaction declared it"
+        );
+        assert_eq!(
+            fmt(ConflictKey::All),
+            "read the whole world, which another transaction changed"
+        );
+        assert_eq!(
+            fmt(ConflictKey::ExposedId { id: e1 }),
+            "handed out RAW#1, which a commit over another transaction would renumber"
+        );
     }
 }
