@@ -46,6 +46,7 @@ struct WriteContext<'a> {
 impl<'a> WriteContext<'a> {
     fn remaining_busy_timeout(self) -> Duration {
         self.config
+            .tx_limits()
             .busy_timeout
             .min(self.deadline.saturating_duration_since(Instant::now()))
     }
@@ -116,17 +117,21 @@ impl<'a> Execution<'a> {
         let fields = statement.fields();
         let rw = statement.has_reading_part() || !fields.is_empty();
         let prior = transaction.as_ref().map_or(0, |tx| tx.forms.len());
+        let write_limits = ctx.config.write_limits();
+        let message_limits = ctx.config.message_limits();
         write::admit_needs(
-            statement.requires_read(),
-            false,
-            false,
+            write::WriteRequirements {
+                read: statement.requires_read(),
+                admin: false,
+                disallowed_concurrency_change: false,
+            },
             prior,
-            ctx.config.max_transaction_forms,
+            write_limits.max_transaction_forms,
             held,
         )?;
         let stop = query::Stop { flag, deadline };
-        let max = ctx.config.max_message_bytes;
-        let depth = ctx.config.max_depth;
+        let max = message_limits.max_message_bytes;
+        let depth = message_limits.max_depth;
         // RUN publishes its field names before PULL. Verify that response
         // fits before we append anything, even for a long quoted alias.
         let header = run_success(&fields, i64::MAX);
@@ -140,7 +145,7 @@ impl<'a> Execution<'a> {
                 .map_err(|e| write::statement_error(e, held.read))?;
             let params = query::parameters(world, compiled.parameter_kinds(), given, policy)?;
             let run = kala_query::RunOptions::new(limits)
-                .with_result_rows(ctx.config.max_write_rows)
+                .with_result_rows(write_limits.max_write_rows)
                 .with_cancel(flag)
                 .with_deadline(deadline);
             let input = query::until(deadline, |_| {
@@ -149,10 +154,14 @@ impl<'a> Execution<'a> {
             })?;
             Ok::<_, Failure>((params, input))
         };
-        let input_bytes = write_input_bytes(text_len, given, ctx.config.max_transaction_bytes)?;
+        let input_bytes = write_input_bytes(text_len, given, write_limits.max_transaction_bytes)?;
         let full = kala_query::Limits::default();
         if let Some(tx) = transaction {
-            write::charge(&mut tx.bytes, input_bytes, ctx.config.max_transaction_bytes)?;
+            write::charge(
+                &mut tx.bytes,
+                input_bytes,
+                write_limits.max_transaction_bytes,
+            )?;
             let (params, input) = prepare(tx.read_view()?, full)?;
             // Pin BEGIN even for the one empty input row of a blind CREATE.
             // A later MATCH reads that same snapshot.
@@ -164,7 +173,7 @@ impl<'a> Execution<'a> {
                     statement,
                     input,
                     &params,
-                    ctx.config.max_write_primitives,
+                    write_limits.max_write_primitives,
                 )
                 .map_err(|e| write::statement_error(e, held.read))?;
                 let output = query::render(
@@ -181,7 +190,7 @@ impl<'a> Execution<'a> {
             write::charge(
                 &mut tx.bytes,
                 retained_bytes,
-                ctx.config.max_transaction_bytes,
+                write_limits.max_transaction_bytes,
             )?;
             let kind = if rw {
                 "rw"
@@ -267,7 +276,7 @@ impl<'a> Execution<'a> {
                                 statement,
                                 input,
                                 &params,
-                                ctx.config.max_write_primitives,
+                                write_limits.max_write_primitives,
                             )
                             .map_err(|e| write::statement_error(e, held.read))?;
                             // Render RETURN from the staged transaction before the
@@ -277,7 +286,7 @@ impl<'a> Execution<'a> {
                             // only be a few digits wider (a commit renumbering over
                             // another process's writes), hence the margin.
                             let mut total = input_bytes;
-                            write::charge(&mut total, staged.retained_bytes, ctx.config.max_transaction_bytes)?;
+                            write::charge(&mut total, staged.retained_bytes, write_limits.max_transaction_bytes)?;
                             if !fields.is_empty() {
                                 query::render(
                                     query::RenderWorld::Staged(tx),
@@ -346,7 +355,9 @@ impl<'a> Execution<'a> {
         let options = ctx.options;
         let held = ctx.privileges;
         let read = held.read;
-        let input_bytes = write_input_bytes(text.len(), given, ctx.config.max_transaction_bytes)?;
+        let write_limits = ctx.config.write_limits();
+        let message_limits = ctx.config.message_limits();
+        let input_bytes = write_input_bytes(text.len(), given, write_limits.max_transaction_bytes)?;
         let templates = kala_lang::write::prepare_write_forms(text)
             .map_err(write::parse_error)?
             .collect::<Result<Vec<_>, _>>()
@@ -393,20 +404,24 @@ impl<'a> Execution<'a> {
                 .map_err(|e| write::parameter_binding_error(e, read))
         };
         let mut output = write::output();
-        let max_message = ctx.config.max_message_bytes;
-        let max_depth = ctx.config.max_depth;
+        let max_message = message_limits.max_message_bytes;
+        let max_depth = message_limits.max_depth;
         if let Some(tx) = transaction {
-            write::charge(&mut tx.bytes, input_bytes, ctx.config.max_transaction_bytes)?;
+            write::charge(
+                &mut tx.bytes,
+                input_bytes,
+                write_limits.max_transaction_bytes,
+            )?;
             for (index, template) in templates.iter().enumerate() {
                 write::admit(
                     template.prototype(),
                     tx.forms.len() + index,
-                    ctx.config.max_transaction_forms,
+                    write_limits.max_transaction_forms,
                     tx.mode_set,
                     held,
                 )?;
             }
-            let mut remaining = ctx.config.max_transaction_bytes - tx.bytes;
+            let mut remaining = write_limits.max_transaction_bytes - tx.bytes;
             // Source text already covers the ordinary literal effects. Charge
             // the extra retained state when a small request expands at staging.
             let mut covered = input_bytes;
@@ -417,12 +432,12 @@ impl<'a> Execution<'a> {
                 let (staged, retained) = owned.with(|t| {
                     t.set_deadline(expires);
                     let form = bind(t.base_world(), template, &mut remaining)?;
-                    write::stage(t, &form, read, ctx.config.max_write_primitives)
+                    write::stage(t, &form, read, write_limits.max_write_primitives)
                 })?;
                 write::consume(
                     &mut remaining,
                     retained.saturating_sub(covered),
-                    ctx.config.max_transaction_bytes,
+                    write_limits.max_transaction_bytes,
                 )?;
                 covered = covered.saturating_sub(retained);
                 data |= staged.ops.iter().any(|op| write::writes_data(op.kind));
@@ -440,7 +455,7 @@ impl<'a> Execution<'a> {
                 })?;
                 tx.forms.push(staged);
             }
-            tx.bytes = ctx.config.max_transaction_bytes - remaining;
+            tx.bytes = write_limits.max_transaction_bytes - remaining;
             let kind = if tx.summary_reads {
                 "rw"
             } else if data {
@@ -455,19 +470,19 @@ impl<'a> Execution<'a> {
                 write::admit(
                     template.prototype(),
                     0,
-                    ctx.config.max_transaction_forms,
+                    write_limits.max_transaction_forms,
                     false,
                     held,
                 )?;
             }
-            let mut summary = write::Summary::new(ctx.config.max_message_bytes)
-                .with_compact(options.compact_summary);
+            let mut summary =
+                write::Summary::new(max_message).with_compact(options.compact_summary);
             ctx.registry.write(
                 db,
                 ctx.remaining_busy_timeout(),
                 options.bookmark,
                 |world| {
-                    let mut remaining = ctx.config.max_transaction_bytes - input_bytes;
+                    let mut remaining = write_limits.max_transaction_bytes - input_bytes;
                     let mut committed = 0;
                     for (index, template) in templates.iter().enumerate() {
                         let prior = committed;
@@ -483,14 +498,14 @@ impl<'a> Execution<'a> {
                                         tx,
                                         &form,
                                         read,
-                                        ctx.config.max_write_primitives,
+                                        write_limits.max_write_primitives,
                                     )?;
                                     // Each auto-commit form releases its expanded staged state at commit.
                                     let mut available = remaining;
                                     write::consume(
                                         &mut available,
                                         retained.saturating_sub(input_bytes),
-                                        ctx.config.max_transaction_bytes,
+                                        write_limits.max_transaction_bytes,
                                     )?;
                                     // Check record size before durable append; final IDs have fixed encoding bounds.
                                     let mut preview = write::output();

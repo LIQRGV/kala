@@ -1,5 +1,7 @@
 //! Shared staging, safe error mapping, and committed write summaries.
 pub(crate) mod execute;
+mod summary;
+pub(crate) use summary::Summary;
 
 use crate::{
     error::{FORBIDDEN, Failure, INVALID, STORE, SYNTAX, TYPE},
@@ -7,7 +9,7 @@ use crate::{
     packstream::{self, Value},
     query::Output,
 };
-use kala_core::{CommitResult, EntityId, Error, SchemaChange, World};
+use kala_core::{CommitResult, EntityId, Error, World};
 use kala_lang::write::{self, StagedWrite, WriteOperation, WriteTxn};
 use std::collections::VecDeque;
 
@@ -248,6 +250,13 @@ pub(crate) struct Privileges {
 /// existing data or the world's rules mean for every other writer, so a
 /// remote identity needs `admin` for them. The owner may relax it; the CLI
 /// is not affected (its boundary is the file's permissions).
+/// Privilege and state requirements for accepting a write form or statement.
+pub(crate) struct WriteRequirements {
+    pub read: bool,
+    pub admin: bool,
+    pub disallowed_concurrency_change: bool,
+}
+
 pub(crate) fn admit(
     form: &WriteTxn,
     prior: usize,
@@ -256,9 +265,11 @@ pub(crate) fn admit(
     held: Privileges,
 ) -> Result<(), Failure> {
     admit_needs(
-        write::requires_read(form),
-        write::requires_admin(form),
-        form.concurrency.is_some() && (prior > 0 || mode_set),
+        WriteRequirements {
+            read: write::requires_read(form),
+            admin: write::requires_admin(form),
+            disallowed_concurrency_change: form.concurrency.is_some() && (prior > 0 || mode_set),
+        },
         prior,
         max_forms,
         held,
@@ -266,26 +277,24 @@ pub(crate) fn admit(
 }
 
 pub(crate) fn admit_needs(
-    read: bool,
-    admin: bool,
-    mode: bool,
+    needs: WriteRequirements,
     prior: usize,
     max_forms: usize,
     held: Privileges,
 ) -> Result<(), Failure> {
-    if admin && !held.admin {
+    if needs.admin && !held.admin {
         return Err(Failure::new(
             FORBIDDEN,
             "this write form requires admin privilege on the database",
         ));
     }
-    if read && !held.read {
+    if needs.read && !held.read {
         return Err(Failure::new(
             FORBIDDEN,
             "this write form requires read privilege",
         ));
     }
-    if mode {
+    if needs.disallowed_concurrency_change {
         return Err(Failure::new(
             INVALID,
             "concurrency is allowed only in the first write form of a transaction",
@@ -382,10 +391,10 @@ pub(crate) fn output() -> Output {
         reads: crate::reads::Reads::default(),
     }
 }
-fn int(n: usize) -> Value {
+pub(super) fn int(n: usize) -> Value {
     Value::Integer(i64::try_from(n).unwrap_or(i64::MAX))
 }
-fn ids(entries: &[kala_core::EntryId]) -> Value {
+pub(super) fn ids(entries: &[kala_core::EntryId]) -> Value {
     Value::List(entries.iter().map(|e| Value::Integer(e.0 as i64)).collect())
 }
 
@@ -449,377 +458,6 @@ pub(crate) fn rows(
     }
     Ok(exposed)
 }
-#[derive(Default)]
-pub(crate) struct Summary {
-    pub changed: usize,
-    declared: usize,
-    entries: Vec<kala_core::EntryId>,
-    mapping: Vec<Value>,
-    notifications: Vec<Value>,
-    nodes: usize,
-    edges: usize,
-    relationships_deleted: usize,
-    labels_added: usize,
-    labels_removed: usize,
-    ops: Vec<Value>,
-    ops_omitted: usize,
-    ticks: Option<(i64, i64, usize)>,
-    cypher: bool,
-    properties: usize,
-    pub tx: u64,
-    updates: bool,
-    data: bool,
-    schema: bool,
-    moved: Option<Value>,
-    remaining: usize,
-    entries_omitted: usize,
-    ids_omitted: usize,
-    notifications_omitted: usize,
-    compact: bool,
-}
-fn notification(code: &str, title: &str, description: String, warning: bool) -> Value {
-    Value::Map(
-        [
-            ("code".into(), Value::String(code.into())),
-            ("title".into(), Value::String(title.into())),
-            (
-                "description".into(),
-                Value::String(crate::error::escape(&description)),
-            ),
-            (
-                "severity".into(),
-                Value::String(if warning { "WARNING" } else { "INFORMATION" }.into()),
-            ),
-        ]
-        .into(),
-    )
-}
-impl Summary {
-    pub fn new(max: usize) -> Self {
-        Self {
-            remaining: max.saturating_sub(1024) / 2,
-            ..Self::default()
-        }
-    }
-    pub fn with_compact(mut self, compact: bool) -> Self {
-        self.compact = compact;
-        self
-    }
-    fn notify(&mut self, value: Value) {
-        let cost = packstream::encode_with_limits(&value, self.remaining, 32)
-            .ok()
-            .map(|bytes| bytes.len().saturating_add(128));
-        if let Some(cost) = cost.filter(|cost| *cost <= self.remaining) {
-            self.remaining -= cost;
-            self.notifications.push(value);
-        } else {
-            self.notifications_omitted += 1;
-        }
-    }
-    fn mapping(&mut self, from: EntityId, to: EntityId) {
-        if self.remaining >= 128 {
-            self.remaining -= 128;
-            self.mapping.push(Value::List(vec![
-                Value::Integer(from.raw() as i64),
-                Value::Integer(to.raw() as i64),
-            ]));
-        } else {
-            self.ids_omitted += 1;
-        }
-    }
-    /// Save bounded per-operation details where a Cypher result's rows
-    /// have been reserved for RETURN. Counts, positions and entry IDs carry
-    /// the same information as the reduced Datalog operation records.
-    pub fn operations(&mut self, form: usize, ops: &[WriteOperation]) {
-        self.cypher = true;
-        for op in ops {
-            let (lo, hi, count) = self.ticks.get_or_insert((op.tick.0, op.tick.0, 0));
-            *lo = (*lo).min(op.tick.0);
-            *hi = (*hi).max(op.tick.0);
-            *count += 1;
-            if self.compact {
-                self.ops_omitted += 1;
-                continue;
-            }
-            let cost = 192usize.saturating_add(op.entries.len().saturating_mul(9));
-            if cost > self.remaining {
-                self.ops_omitted += 1;
-                continue;
-            }
-            self.remaining -= cost;
-            self.ops.push(Value::Map(
-                [
-                    ("form".into(), int(form)),
-                    ("op".into(), int(op.position)),
-                    ("kind".into(), Value::String(op.kind.into())),
-                    ("tick".into(), Value::Integer(op.tick.0)),
-                    ("changed".into(), int(op.changed)),
-                    ("entries".into(), ids(&op.entries)),
-                ]
-                .into(),
-            ));
-        }
-    }
-    pub fn add(&mut self, world: &World, result: &CommitResult, forms: &[StagedWrite], read: bool) {
-        self.tx = result.tx.0;
-        self.changed += result.changed;
-        self.declared += result.declared;
-        if self.compact {
-            self.entries_omitted += result.entries.len();
-        } else {
-            for entry in &result.entries {
-                if self.remaining >= 16 {
-                    self.remaining -= 16;
-                    self.entries.push(*entry);
-                } else {
-                    self.entries_omitted += 1;
-                }
-            }
-        }
-        self.updates |= result.committed;
-        self.edges += result.edges.len();
-        for form in forms {
-            for op in &form.ops {
-                self.nodes += usize::from(op.kind == "create" && op.created != Some(false));
-                self.data |= writes_data(op.kind);
-                self.schema |= !writes_data(op.kind);
-            }
-        }
-        for id in &result.entries {
-            if let Some(info) = world.entry(*id) {
-                use kala_core::log::EntryBody;
-                if let EntryBody::Fact {
-                    op, attr, value, ..
-                }
-                | EntryBody::Revised {
-                    op, attr, value, ..
-                } = info.body
-                {
-                    let asserted = op == kala_core::Op::Assert;
-                    if matches!(value, kala_core::Value::Ref(_)) {
-                        self.relationships_deleted += usize::from(!asserted);
-                    } else {
-                        self.properties += usize::from(asserted);
-                        if world.attr_name(attr) == Some("label") {
-                            self.labels_added += usize::from(asserted);
-                            self.labels_removed += usize::from(!asserted);
-                        }
-                    }
-                }
-            }
-        }
-        for (a, b) in &result.ids.entities {
-            self.mapping(*a, *b);
-        }
-        for (a, b) in &result.ids.edges {
-            self.mapping((*a).into(), (*b).into());
-        }
-        for (overlaps, resolved) in [
-            (&result.warnings.introduced, false),
-            (&result.warnings.resolved, true),
-        ] {
-            for overlap in overlaps {
-                let description = if read {
-                    format!(
-                        "overlap {}: {} :{} {:?}, {} and {}, from {} until {:?}",
-                        if resolved { "resolved" } else { "introduced" },
-                        world.format_id(overlap.entity),
-                        crate::error::escape(&overlap.attr),
-                        overlap.side,
-                        short_value(&overlap.a),
-                        short_value(&overlap.b),
-                        overlap.during.from.0,
-                        overlap.during.until.map(|tick| tick.0)
-                    )
-                } else {
-                    "overlap details require read privilege".into()
-                };
-                self.notify(notification(
-                    if resolved {
-                        "Kala.Information.OverlapResolved"
-                    } else {
-                        "Kala.Warning.Overlap"
-                    },
-                    "Cardinality overlap",
-                    description,
-                    !resolved,
-                ));
-            }
-        }
-        let warnings = &result.warnings;
-        if warnings.introduced_omitted > 0 || warnings.resolved_omitted > 0 {
-            self.notify(notification(
-                "Kala.Information.OverlapsOmitted",
-                "Overlap notifications capped",
-                format!(
-                    "{} introduced and {} resolved overlaps omitted",
-                    warnings.introduced_omitted, warnings.resolved_omitted
-                ),
-                false,
-            ));
-        }
-        if let Some(moved) = result.latest_tick_moved {
-            self.moved = Some(Value::Map(
-                [
-                    ("from".into(), Value::Integer(moved.from.0)),
-                    ("to".into(), Value::Integer(moved.to.0)),
-                ]
-                .into(),
-            ));
-            self.notify(notification(
-                "Kala.Warning.LatestTickMoved",
-                "Latest tick moved",
-                moved.to_string(),
-                true,
-            ));
-        }
-        for change in &result.schema {
-            let description = match change {
-                SchemaChange::Attribute {
-                    name,
-                    value_type,
-                    inferred: true,
-                } => Some(format!(
-                    "declared :{name} as {} (inferred)",
-                    value_type.name()
-                )),
-                SchemaChange::NodeType {
-                    name,
-                    inferred: true,
-                } => Some(format!("declared node type {name} (inferred)")),
-                _ => None,
-            };
-            if let Some(description) = description {
-                self.notify(notification(
-                    "Kala.Information.InferredDeclaration",
-                    "Inferred declaration",
-                    description,
-                    false,
-                ));
-            }
-        }
-    }
-    pub fn metadata(self, db: &str, queried: bool, max: usize, depth: usize) -> Map {
-        let mut kala: Map = [
-            ("tx".into(), Value::Integer(self.tx as i64)),
-            ("changed".into(), int(self.changed)),
-            ("declared".into(), int(self.declared)),
-            ("entries".into(), ids(&self.entries)),
-        ]
-        .into();
-        if let Some((lo, hi, count)) = self.ticks {
-            kala.insert("tick_min".into(), Value::Integer(lo));
-            kala.insert("tick_max".into(), Value::Integer(hi));
-            kala.insert("tick_count".into(), int(count));
-        }
-        if self.cypher {
-            kala.insert("ops".into(), Value::List(self.ops));
-        }
-        for (name, count) in [
-            ("ops_omitted", self.ops_omitted),
-            ("entries_omitted", self.entries_omitted),
-            ("ids_omitted", self.ids_omitted),
-            ("notifications_omitted", self.notifications_omitted),
-        ] {
-            if count > 0 {
-                kala.insert(name.into(), int(count));
-            }
-        }
-        if !self.mapping.is_empty() {
-            kala.insert("ids".into(), Value::List(self.mapping));
-        }
-        if let Some(moved) = self.moved {
-            kala.insert("latest_tick_moved".into(), moved);
-        }
-        let stats = [
-            ("nodes-created".into(), int(self.nodes)),
-            ("relationships-created".into(), int(self.edges)),
-            (
-                "relationships-deleted".into(),
-                int(self.relationships_deleted),
-            ),
-            ("labels-added".into(), int(self.labels_added)),
-            ("labels-removed".into(), int(self.labels_removed)),
-            ("properties-set".into(), int(self.properties)),
-            ("contains-updates".into(), Value::Bool(self.updates)),
-        ]
-        .into();
-        let mut map: Map = [
-            (
-                "type".into(),
-                Value::String(
-                    if queried {
-                        "rw"
-                    } else if self.data || (self.cypher && !self.schema) {
-                        "w"
-                    } else {
-                        "s"
-                    }
-                    .into(),
-                ),
-            ),
-            ("db".into(), Value::String(db.into())),
-            (
-                "bookmark".into(),
-                Value::String(format!("kala:{db}:{}", self.tx)),
-            ),
-            ("stats".into(), Value::Map(stats)),
-            ("kala".into(), Value::Map(kala)),
-        ]
-        .into();
-        if !self.notifications.is_empty() {
-            map.insert("notifications".into(), Value::List(self.notifications));
-        }
-        // A durable commit always has a bounded SUCCESS. Details are optional;
-        // the bookmark, tx, totals and counters must never be lost to encoding.
-        fn fits(map: &mut Map, max: usize, depth: usize) -> bool {
-            let msg = Value::Structure(0x70, vec![Value::Map(std::mem::take(map))]);
-            let ok = packstream::encode_with_limits(&msg, max.saturating_sub(32), depth).is_ok();
-            if let Value::Structure(_, mut fields) = msg
-                && let Some(Value::Map(restored)) = fields.pop()
-            {
-                *map = restored;
-            }
-            ok
-        }
-        if fits(&mut map, max, depth) {
-            return map;
-        }
-        for field in ["notifications", "ops", "ids", "entries"] {
-            loop {
-                let target = if field == "notifications" {
-                    &mut map
-                } else {
-                    let Some(Value::Map(kala)) = map.get_mut("kala") else {
-                        break;
-                    };
-                    kala
-                };
-                let Some(Value::List(values)) = target.get_mut(field) else {
-                    break;
-                };
-                if values.is_empty() {
-                    break;
-                }
-                let omitted = values.len().div_ceil(2);
-                values.truncate(values.len() - omitted);
-                let Some(Value::Map(kala)) = map.get_mut("kala") else {
-                    break;
-                };
-                let count = kala
-                    .entry(format!("{field}_omitted"))
-                    .or_insert(Value::Integer(0));
-                if let Value::Integer(count) = count {
-                    *count += omitted as i64;
-                }
-                if fits(&mut map, max, depth) {
-                    return map;
-                }
-            }
-        }
-        map
-    }
-}
 
 /// The CLI conflict sentence, using only the caller's read keys, never held
 /// values. A key names what this transaction itself read (a handle it
@@ -863,7 +501,7 @@ pub(crate) fn commit_error(w: &World, error: Error, forms: &[StagedWrite], read:
 #[path = "write_tests.rs"]
 mod tests;
 
-fn short_value(value: &kala_core::Value) -> String {
+pub(super) fn short_value(value: &kala_core::Value) -> String {
     match value {
         kala_core::Value::Str(text) => format!("\"{}\"", crate::error::escape(text)),
         other => format!("{other:?}"),

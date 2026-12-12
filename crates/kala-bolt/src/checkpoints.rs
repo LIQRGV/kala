@@ -1,9 +1,9 @@
 //! Commit signals and a periodic check for out-of-process changes. Each world
 //! has at most one active snapshot builder; clean worlds cost no idle thread.
 use crate::{
+    config::CheckpointPolicy,
     log::logln,
     registry::{Database, Registry},
-    server::ServerConfig,
 };
 use kala_core::World;
 use std::{
@@ -158,21 +158,21 @@ pub(crate) struct Worker {
     thread: Option<JoinHandle<()>>,
 }
 impl Worker {
-    pub fn start(registry: Arc<Registry>, config: &ServerConfig) -> io::Result<Self> {
-        Self::with_sweep(registry, config, Duration::from_secs(1))
+    pub fn start(registry: Arc<Registry>, policy: CheckpointPolicy) -> io::Result<Self> {
+        Self::with_sweep(registry, policy, Duration::from_secs(1))
     }
 
     fn with_sweep(
         registry: Arc<Registry>,
-        config: &ServerConfig,
+        policy: CheckpointPolicy,
         sweep_period: Duration,
     ) -> io::Result<Self> {
         let (send, receive) = mpsc::channel();
         let signals = Signals(send);
         let mut schedule = Schedule {
-            size: config.checkpoint_log_size,
-            interval: config.checkpoint_interval,
-            percent: config.checkpoint_delta_percent,
+            size: policy.log_size,
+            interval: policy.interval,
+            percent: policy.delta_percent,
             dirty: HashMap::new(),
             retry: HashMap::new(),
             running: HashMap::new(),
@@ -180,7 +180,7 @@ impl Worker {
             queued: HashSet::new(),
             signals: signals.clone(),
         };
-        let flush = config.checkpoint_on_shutdown;
+        let flush = policy.on_shutdown;
         let thread = thread::Builder::new()
             .name("kala-checkpoint".into())
             .spawn(move || {
@@ -284,15 +284,19 @@ mod tests {
             .into_locked_transaction()
             .unwrap();
         let registry = Arc::new(Registry::open(dir.path(), None, SystemDb::Serve).unwrap());
-        let config = ServerConfig {
+        let config = crate::server::ServerConfig {
             checkpoint_log_size: 512,
             checkpoint_on_shutdown: false,
-            ..ServerConfig::default()
+            ..crate::server::ServerConfig::default()
         };
         // After the startup sweep only a commit signal can schedule new work
         // within this test's deadline.
-        let worker =
-            Worker::with_sweep(registry.clone(), &config, Duration::from_secs(3600)).unwrap();
+        let worker = Worker::with_sweep(
+            registry.clone(),
+            config.checkpoint_policy(),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
         let db = registry
             .checkpoint_databases()
             .into_iter()

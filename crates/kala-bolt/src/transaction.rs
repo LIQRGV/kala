@@ -62,10 +62,11 @@ impl Options {
                 }
             }
         }
+        let tx_limits = config.tx_limits();
         let timeout = match extra.get("tx_timeout") {
-            None | Some(Value::Integer(0)) => config.tx_timeout,
+            None | Some(Value::Integer(0)) => tx_limits.tx_timeout,
             Some(Value::Integer(ms)) if *ms > 0 => {
-                config.tx_timeout.min(Duration::from_millis(*ms as u64))
+                tx_limits.tx_timeout.min(Duration::from_millis(*ms as u64))
             }
             _ => return Err(Failure::invalid()),
         };
@@ -222,9 +223,10 @@ impl Transaction {
         if let Snapshot::Read(world) = &self.snapshot {
             let begun = Arc::clone(world);
             let pinned = begun.latest_tx();
-            let slot = registry.write_slot(config.max_write_transactions, account)?;
+            let tx_limits = config.tx_limits();
+            let slot = registry.write_slot(tx_limits.max_write_transactions, account)?;
             let remaining = self.deadline.saturating_duration_since(Instant::now());
-            let writer = registry.open_writer(&self.db, config.busy_timeout.min(remaining))?;
+            let writer = registry.open_writer(&self.db, tx_limits.busy_timeout.min(remaining))?;
             if writer.latest_tx() < pinned {
                 return Err(Failure::new(
                     write::CONFLICT,

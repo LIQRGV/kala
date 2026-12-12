@@ -72,10 +72,11 @@ impl ConcurrencyMode {
             return Ok(Snapshot::Read(begun));
         }
 
+        let tx_limits = config.tx_limits();
         let account = format!("{}@{}", identity.principal, identity.host);
-        let slot = registry.write_slot(config.max_write_transactions, &account)?;
+        let slot = registry.write_slot(tx_limits.max_write_transactions, &account)?;
         let remaining = || {
-            config
+            tx_limits
                 .busy_timeout
                 .min(deadline.saturating_duration_since(Instant::now()))
         };

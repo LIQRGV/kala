@@ -1,4 +1,5 @@
 //! Language dispatch and bounded result enrichment at the pinned tick and canon.
+use crate::config::MessageLimits;
 use crate::error::{EXECUTION, FORBIDDEN, Failure, MISSING, TYPE};
 use crate::log::logln;
 use crate::message::Map;
@@ -37,12 +38,11 @@ pub(crate) fn run(
     text: &str,
     given: &Map,
     stop: &AtomicBool,
-    max_message: usize,
-    max_depth: usize,
+    message_limits: MessageLimits,
     deadline: Instant,
 ) -> Result<Output, Failure> {
     until(deadline, |deadline| {
-        run_inner(world, text, given, stop, max_message, max_depth, deadline)
+        run_inner(world, text, given, stop, message_limits, deadline)
     })
 }
 fn run_inner(
@@ -50,8 +50,7 @@ fn run_inner(
     text: &str,
     given: &Map,
     stop: &AtomicBool,
-    max_message: usize,
-    max_depth: usize,
+    message_limits: MessageLimits,
     deadline: Instant,
 ) -> Result<Output, Failure> {
     let source = crate::language::detect(text)?;
@@ -80,8 +79,7 @@ fn run_inner(
             flag: stop,
             deadline,
         },
-        max_message,
-        max_depth,
+        message_limits,
         system,
     )
 }
@@ -103,14 +101,12 @@ pub(crate) fn server_statement(
         .prepare_server(&source.text, &|name| system && name == "password_hash")
         .map_err(Failure::from)
 }
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_server(
     statement: &kala_lang::ServerStatement,
     rows: Vec<Datum>,
     given: &Map,
     stop: Stop<'_>,
-    max_message: usize,
-    max_depth: usize,
+    message_limits: MessageLimits,
     system: bool,
 ) -> Result<Output, Failure> {
     if system
@@ -136,19 +132,16 @@ pub(crate) fn run_server(
         &statement.prepared,
         params,
         stop,
-        max_message,
-        max_depth,
+        message_limits,
         system,
     )
 }
-#[allow(clippy::too_many_arguments)]
 fn execute(
     world: &World,
     prepared: &kala_query::Prepared,
     params: QueryParams,
     stop: Stop<'_>,
-    max_message: usize,
-    max_depth: usize,
+    message_limits: MessageLimits,
     system: bool,
 ) -> Result<Output, Failure> {
     let limits = Limits::default();
@@ -171,8 +164,8 @@ fn execute(
         reads,
         RenderOptions {
             stop,
-            max_message,
-            max_depth,
+            max_message: message_limits.max_message_bytes,
+            max_depth: message_limits.max_depth,
             system,
             result_bytes: limits.max_bytes,
             preview: false,

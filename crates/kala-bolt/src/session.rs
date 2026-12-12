@@ -150,7 +150,7 @@ pub(crate) fn serve(
         // it starts when the response has been sent, never while a request
         // is being worked on.
         if let Some(tx) = &mut session.transaction {
-            tx.idle_deadline = Instant::now() + config.tx_idle_timeout;
+            tx.idle_deadline = Instant::now() + config.tx_limits().tx_idle_timeout;
         }
     }
 }
@@ -610,11 +610,12 @@ impl Session<'_> {
             self.write_allowed(&name, options.read_only)?;
         }
         self.registry.require(&name)?;
+        let tx_limits = self.config.tx_limits();
         let now = Instant::now();
         let begun = self.registry.at_least(
             &name,
             options.bookmark,
-            self.config.busy_timeout.min(options.timeout),
+            tx_limits.busy_timeout.min(options.timeout),
         )?;
         let deadline = now + options.timeout;
         let snapshot = options.concurrency.start_snapshot(
@@ -640,7 +641,7 @@ impl Session<'_> {
             server_statement: false,
             pending: crate::reads::Reads::default(),
             deadline,
-            idle_deadline: Instant::now() + self.config.tx_idle_timeout,
+            idle_deadline: Instant::now() + tx_limits.tx_idle_timeout,
         });
         if self
             .transaction
@@ -867,8 +868,7 @@ impl Session<'_> {
                             flag: stop,
                             deadline,
                         },
-                        self.config.max_message_bytes,
-                        self.config.max_depth,
+                        self.config.message_limits(),
                         system,
                     )
                 })?;
@@ -891,8 +891,7 @@ impl Session<'_> {
                         text,
                         params,
                         stop,
-                        self.config.max_message_bytes,
-                        self.config.max_depth,
+                        self.config.message_limits(),
                         deadline,
                     )?;
                     tx.record(&output.reads, true);
@@ -908,8 +907,7 @@ impl Session<'_> {
                         text,
                         params,
                         stop,
-                        self.config.max_message_bytes,
-                        self.config.max_depth,
+                        self.config.message_limits(),
                         deadline,
                     )?
                 };

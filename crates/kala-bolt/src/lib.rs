@@ -3,6 +3,7 @@
 pub mod auth;
 mod checkpoints;
 mod chunk;
+mod config;
 mod error;
 mod handshake;
 mod language;
