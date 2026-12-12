@@ -172,13 +172,13 @@ impl Txn<'_> {
         let latest_tick_moved = self.tick_moved(&self.s.ops);
         let encoded = self.encode_ordered()?;
         let scope = self.warning_scope(warn);
-        let schema_changed = self.s.schema_before.is_some();
+        let overlap_schema_changed = self.overlap_schema_changed();
         // The staged schema edits were applied provisionally; the world is
         // the committed one again until the log has the transaction.
         if let Some(before) = self.s.schema_before.take() {
             before.restore(&mut self.world.catalog);
         }
-        let before = CapturedWarnings::capture(scope, self.world, schema_changed);
+        let before = CapturedWarnings::capture(scope, self.world, overlap_schema_changed);
         self.check_deadline()?;
         self.world.journal.append(held.as_ref(), &encoded)?;
         // A group holds its outer lock and keeps this copy private until sync.
@@ -188,7 +188,7 @@ impl Txn<'_> {
         self.world.finish_committed_tx(self.s.tx);
         self.world
             .warning_cache
-            .committed(previous, self.s.tx, schema_changed);
+            .committed(previous, self.s.tx, overlap_schema_changed);
         self.world.journal.record(encoded.entries, self.s.tx);
         let warnings = before.warnings(self.world);
         Ok(CommitResult {

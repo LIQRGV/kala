@@ -130,43 +130,119 @@ fn a_quiet_commit_drops_the_side_it_wrote_too() {
     assert_eq!(taken(start), [0, 1, 0, 0, 0]);
 }
 
+fn visit_attr(f: &mut Fixture, attr: &str, who: usize, place: usize, tick: i64) {
+    let (person, place) = (f.people[who], Value::Ref(f.places[place]));
+    let before = f.w.overlaps(attr).unwrap();
+    let warnings =
+        f.w.assert(person, attr, place, Some(Tick(tick)))
+            .unwrap()
+            .warnings;
+    let after = f.w.overlaps(attr).unwrap();
+    for o in &warnings.introduced {
+        assert!(after.contains(o) && !before.contains(o), "introduced {o:?}");
+    }
+    for o in &warnings.resolved {
+        assert!(before.contains(o) && !after.contains(o), "resolved {o:?}");
+    }
+    for o in &after {
+        assert!(
+            before.contains(o) || warnings.introduced.contains(o),
+            "missed {o:?}"
+        );
+    }
+    for o in &before {
+        assert!(
+            after.contains(o) || warnings.resolved.contains(o),
+            "kept {o:?}"
+        );
+    }
+}
+
 #[test]
-fn a_schema_commit_drops_every_side() {
+fn non_overlap_schema_commits_preserve_cached_sides_while_overlap_edits_clear_them() {
     let mut f = fixture(World::in_memory(schema()).unwrap(), 2);
     visit(&mut f, 0, 0, 0);
     visit(&mut f, 1, 0, 0);
     let start = counts();
     let mut tx = f.w.begin();
     tx.declare_node_type("M").unwrap();
+    tx.declare_attribute(AttrDef::new(
+        "extra",
+        ValueType::I64,
+        Kind::State,
+        Cardinality::One,
+    ))
+    .unwrap();
+    tx.world_setting("tick_unit", "turn").unwrap();
+    tx.commit().unwrap();
+    let mut tx = f.w.begin();
+    tx.deprecate_attribute("extra").unwrap();
     tx.commit().unwrap();
     visit(&mut f, 0, 1, 4);
     visit(&mut f, 1, 1, 4);
+    assert_eq!(taken(start), [2, 0, 0, 0, 0]);
+
+    // An overlap-relevant schema edit (renaming the attribute) clears every cached side.
+    let start = counts();
+    let mut tx = f.w.begin();
+    tx.rename_attribute("at", "located_at").unwrap();
+    tx.commit().unwrap();
+    visit_attr(&mut f, "located_at", 0, 2, 8);
+    visit_attr(&mut f, "located_at", 1, 2, 8);
     assert_eq!(taken(start), [0, 2, 0, 0, 1]);
 }
 
 #[test]
-fn another_handles_commit_drops_every_side_on_catch_up() {
+fn another_handles_commit_drops_only_touched_sides_on_catch_up() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("world.kala");
     let mut f = fixture(World::create(&path, schema()).unwrap(), 2);
     visit(&mut f, 0, 0, 0);
     visit(&mut f, 1, 0, 0);
     let mut other = World::open(&path).unwrap();
-    other
+    let written = other
         .assert(f.people[0], "at", Value::Ref(f.places[1]), Some(Tick(2)))
         .unwrap();
     let start = counts();
-    // Catching up applies the other handle's facts without this handle's
-    // commit path, so nothing cached here describes the new canon.
+    // Catching up applies only `people[0]`, leaving untouched `people[1]` exact.
     f.w.catch_up().unwrap();
-    visit(&mut f, 0, 2, 5);
     visit(&mut f, 1, 2, 5);
-    let [hit, miss, ..] = taken(start);
-    assert_eq!((hit, miss), (0, 2));
+    assert_eq!(taken(start), [1, 0, 1, 0, 0]);
+    let start = counts();
+    visit(&mut f, 0, 2, 5);
+    assert_eq!(taken(start), [0, 1, 0, 0, 0]);
+
+    // A correction by another handle also invalidates only its target side.
+    other
+        .correct(written.entries[0], Correction::Delete)
+        .unwrap();
+    let start = counts();
+    f.w.catch_up().unwrap();
+    visit(&mut f, 1, 3, 8);
+    assert_eq!(taken(start), [1, 0, 1, 0, 0]);
     let start = counts();
     visit(&mut f, 0, 3, 8);
-    visit(&mut f, 1, 3, 8);
+    assert_eq!(taken(start), [0, 1, 0, 0, 0]);
+
+    // An unrelated schema commit on another handle preserves both cached sides.
+    let mut tx = other.begin();
+    tx.declare_node_type("M").unwrap();
+    tx.commit().unwrap();
+    let start = counts();
+    f.w.catch_up().unwrap();
+    visit(&mut f, 0, 4, 11);
+    visit(&mut f, 1, 4, 11);
     assert_eq!(taken(start), [2, 0, 0, 0, 0]);
+
+    // An overlap-relevant schema commit on another handle clears all cached sides.
+    let mut tx = other.begin();
+    tx.rename_attribute("at", "located_at").unwrap();
+    tx.commit().unwrap();
+    let start = counts();
+    f.w.catch_up().unwrap();
+    visit_attr(&mut f, "located_at", 0, 5, 14);
+    visit_attr(&mut f, "located_at", 1, 5, 14);
+    assert_eq!(taken(start), [0, 2, 0, 0, 1]);
 }
 
 #[test]
