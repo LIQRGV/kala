@@ -89,6 +89,15 @@ pub fn classify(
     front_end.classify(text, refuse)
 }
 
+/// How write transactions in a front-end are delimited and staged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteSyntax {
+    /// S-expression write forms separated by whitespace.
+    Datalog,
+    /// Semicolon-separated Cypher write statements.
+    Cypher,
+}
+
 /// A query language Kala parses: parse, refuse attributes in the AST, compile.
 pub trait FrontEnd: Sync {
     /// Classify a complete RUN without opening a world. Read-only front-ends
@@ -113,6 +122,8 @@ pub trait FrontEnd: Sync {
 
     /// The language's name (the `--lang` value; also used in logs).
     fn name(&self) -> &'static str;
+    /// How write scripts in this language are split and staged.
+    fn write_syntax(&self) -> WriteSyntax;
     /// Whether parameters may be NULL or lists (Cypher), or must be scalars
     /// of their inferred kind (Datalog).
     fn parameter_policy(&self) -> ParamPolicy;
@@ -152,6 +163,9 @@ impl FrontEnd for Datalog {
 
     fn name(&self) -> &'static str {
         "datalog"
+    }
+    fn write_syntax(&self) -> WriteSyntax {
+        WriteSyntax::Datalog
     }
     fn parameter_policy(&self) -> ParamPolicy {
         ParamPolicy::SCALARS
@@ -246,6 +260,9 @@ impl FrontEnd for Cypher {
     }
     fn name(&self) -> &'static str {
         "cypher"
+    }
+    fn write_syntax(&self) -> WriteSyntax {
+        WriteSyntax::Cypher
     }
     fn parameter_policy(&self) -> ParamPolicy {
         ParamPolicy::COLLECTIONS

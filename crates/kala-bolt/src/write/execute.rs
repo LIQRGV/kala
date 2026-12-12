@@ -9,8 +9,12 @@ use crate::{
     transaction::{Options, Transaction},
     write,
 };
+use kala_core::OwnedTxn;
 use kala_lang::write::StagedWrite;
-use std::{sync::atomic::AtomicBool, time::Instant};
+use std::{
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 /// Inputs from the session for one RUN whose write access has been checked.
 pub(crate) struct Execution<'a> {
@@ -26,7 +30,75 @@ pub(crate) struct Execution<'a> {
     pub host: &'a str,
 }
 
-impl Execution<'_> {
+#[derive(Clone, Copy)]
+struct WriteContext<'a> {
+    db: &'a str,
+    registry: &'a Registry,
+    config: &'a ServerConfig,
+    options: &'a Options,
+    privileges: write::Privileges,
+    deadline: Instant,
+    connection_id: u64,
+    principal: &'a str,
+    host: &'a str,
+}
+
+impl<'a> WriteContext<'a> {
+    fn remaining_busy_timeout(self) -> Duration {
+        self.config
+            .busy_timeout
+            .min(self.deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn open_tx_writer(self, tx: &mut Transaction) -> Result<&mut OwnedTxn, Failure> {
+        let account = format!("{}@{}", self.principal, self.host);
+        tx.writer(self.registry, self.config, &account, self.privileges.admin)
+    }
+
+    fn run_autocommit_txn<R>(
+        self,
+        world: &mut kala_core::World,
+        stage: impl FnOnce(&mut kala_core::Txn<'_>) -> Result<R, Failure>,
+        staged_of: impl Fn(&R) -> &[StagedWrite],
+    ) -> Result<(R, kala_core::CommitResult), Failure> {
+        let mut tx = world.begin();
+        tx.set_concurrency(self.options.concurrency.core_mode());
+        tx.set_deadline(self.deadline);
+        tx.set_schema_additions_only(!self.privileges.admin);
+        let state = stage(&mut tx)?;
+        if Instant::now() >= self.deadline {
+            return Err(write::timeout());
+        }
+        let result = tx
+            .commit()
+            .map_err(|e| write::commit_error(world, e, staged_of(&state), self.privileges.read))?;
+        write::log_commit(
+            self.connection_id,
+            Some(self.principal),
+            self.db,
+            &result,
+            1,
+        );
+        Ok((state, result))
+    }
+}
+
+impl<'a> Execution<'a> {
+    fn into_parts(self) -> (WriteContext<'a>, Option<&'a mut Transaction>) {
+        let ctx = WriteContext {
+            db: self.db,
+            registry: self.registry,
+            config: self.config,
+            options: self.options,
+            privileges: self.privileges,
+            deadline: self.deadline,
+            connection_id: self.connection_id,
+            principal: self.principal,
+            host: self.host,
+        };
+        (ctx, self.transaction)
+    }
+
     pub fn cypher(
         self,
         statement: &kala_lang::write::WriteStatement,
@@ -36,27 +108,25 @@ impl Execution<'_> {
         flag: &AtomicBool,
     ) -> Result<RunResult, Failure> {
         use kala_lang::write::{compile_statement, run_statement, stage_statement_with_limit};
-        let Self {
-            db,
-            options,
-            privileges: held,
-            deadline,
-            ..
-        } = self;
+        let (ctx, transaction) = self.into_parts();
+        let db = ctx.db;
+        let options = ctx.options;
+        let held = ctx.privileges;
+        let deadline = ctx.deadline;
         let fields = statement.fields();
         let rw = statement.has_reading_part() || !fields.is_empty();
-        let prior = self.transaction.as_ref().map_or(0, |tx| tx.forms.len());
+        let prior = transaction.as_ref().map_or(0, |tx| tx.forms.len());
         write::admit_needs(
             statement.requires_read(),
             false,
             false,
             prior,
-            self.config.max_transaction_forms,
+            ctx.config.max_transaction_forms,
             held,
         )?;
         let stop = query::Stop { flag, deadline };
-        let max = self.config.max_message_bytes;
-        let depth = self.config.max_depth;
+        let max = ctx.config.max_message_bytes;
+        let depth = ctx.config.max_depth;
         // RUN publishes its field names before PULL. Verify that response
         // fits before we append anything, even for a long quoted alias.
         let header = run_success(&fields, i64::MAX);
@@ -70,7 +140,7 @@ impl Execution<'_> {
                 .map_err(|e| write::statement_error(e, held.read))?;
             let params = query::parameters(world, compiled.parameter_kinds(), given, policy)?;
             let run = kala_query::RunOptions::new(limits)
-                .with_result_rows(self.config.max_write_rows)
+                .with_result_rows(ctx.config.max_write_rows)
                 .with_cancel(flag)
                 .with_deadline(deadline);
             let input = query::until(deadline, |_| {
@@ -79,27 +149,22 @@ impl Execution<'_> {
             })?;
             Ok::<_, Failure>((params, input))
         };
-        let input_bytes = write_input_bytes(text_len, given, self.config.max_transaction_bytes)?;
+        let input_bytes = write_input_bytes(text_len, given, ctx.config.max_transaction_bytes)?;
         let full = kala_query::Limits::default();
-        if let Some(tx) = self.transaction {
-            let account = format!("{}@{}", self.principal, self.host);
-            write::charge(
-                &mut tx.bytes,
-                input_bytes,
-                self.config.max_transaction_bytes,
-            )?;
+        if let Some(tx) = transaction {
+            write::charge(&mut tx.bytes, input_bytes, ctx.config.max_transaction_bytes)?;
             let (params, input) = prepare(tx.read_view()?, full)?;
             // Pin BEGIN even for the one empty input row of a blind CREATE.
             // A later MATCH reads that same snapshot.
             tx.record(input.reads(), rw);
-            let owned = tx.writer(self.registry, self.config, &account, held.admin)?;
+            let owned = ctx.open_tx_writer(tx)?;
             let (output, staged, retained_bytes) = owned.with(|t| {
                 let result = stage_statement_with_limit(
                     t,
                     statement,
                     input,
                     &params,
-                    self.config.max_write_primitives,
+                    ctx.config.max_write_primitives,
                 )
                 .map_err(|e| write::statement_error(e, held.read))?;
                 let output = query::render(
@@ -116,7 +181,7 @@ impl Execution<'_> {
             write::charge(
                 &mut tx.bytes,
                 retained_bytes,
-                self.config.max_transaction_bytes,
+                ctx.config.max_transaction_bytes,
             )?;
             let kind = if rw {
                 "rw"
@@ -151,7 +216,7 @@ impl Execution<'_> {
             //   the writer, under the mutex, within `UNDER_WRITER_STEPS`.
             let reads = statement.requires_read();
             let snapshot = if reads && options.concurrency.can_read_before_writer() {
-                self.registry.cached_at_least(db, options.bookmark)?
+                ctx.registry.cached_at_least(db, options.bookmark)?
             } else {
                 None
             };
@@ -163,7 +228,7 @@ impl Execution<'_> {
                     let seen = (snapshot.latest_tx().0, snapshot.latest_tick());
                     drop(snapshot);
                     #[cfg(feature = "test-hooks")]
-                    if let Some(hook) = &self.config.after_statement_read {
+                    if let Some(hook) = &ctx.config.after_statement_read {
                         (hook.0)();
                     }
                     Some((params, input, seen))
@@ -171,68 +236,63 @@ impl Execution<'_> {
                 None => None,
             };
             let pinned = early.as_ref().map_or(0, |(_, _, (tx, _))| *tx);
-            let (output, summary) = self.registry.write(
+            let (output, summary) = ctx.registry.write(
                 db,
-                self.config
-                    .busy_timeout
-                    .min(deadline.saturating_duration_since(Instant::now())),
+                ctx.remaining_busy_timeout(),
                 options.bookmark.max(pinned),
                 |world| {
-                    let mut tx = world.begin();
-                    tx.set_concurrency(options.concurrency.core_mode());
-                    tx.set_schema_additions_only(!held.admin);
-                    tx.set_deadline(deadline);
-                    let (params, input) = match early {
-                        Some((params, input, (_, tick))) => {
-                            tx.set_start_tick(tick);
-                            (params, input)
-                        }
-                        None => {
-                            // Other writers wait while this runs, so a
-                            // reading part gets a tenth of a query's steps;
-                            // staging then has the whole statement's budget
-                            // again, as on the other path.
-                            let limits = kala_query::Limits {
-                                max_steps: if reads { UNDER_WRITER_STEPS } else { full.max_steps },
-                                ..full
+                    let (mut staged, result) = ctx.run_autocommit_txn(
+                        world,
+                        |tx| {
+                            let (params, input) = match early {
+                                Some((params, input, (_, tick))) => {
+                                    tx.set_start_tick(tick);
+                                    (params, input)
+                                }
+                                None => {
+                                    // Other writers wait while this runs, so a
+                                    // reading part gets a tenth of a query's steps;
+                                    // staging then has the whole statement's budget
+                                    // again, as on the other path.
+                                    let limits = kala_query::Limits {
+                                        max_steps: if reads { UNDER_WRITER_STEPS } else { full.max_steps },
+                                        ..full
+                                    };
+                                    let (params, input) = prepare(tx.base_world(), limits)?;
+                                    (params, input.with_stage_limits(full))
+                                }
                             };
-                            let (params, input) = prepare(tx.base_world(), limits)?;
-                            (params, input.with_stage_limits(full))
-                        }
-                    };
-                    let mut staged = stage_statement_with_limit(&mut tx, statement, input, &params, self.config.max_write_primitives)
-                        .map_err(|e| write::statement_error(e, held.read))?;
-                    // Render RETURN from the staged transaction before the
-                    // durable append, under the limits the real rendering
-                    // has: a result that cannot be sent refuses the
-                    // statement while nothing is committed. Final IDs can
-                    // only be a few digits wider (a commit renumbering over
-                    // another process's writes), hence the margin.
-                    let mut total = input_bytes;
-                    write::charge(&mut total, staged.retained_bytes, self.config.max_transaction_bytes)?;
-                    if !fields.is_empty() {
-                        query::render(
-                            query::RenderWorld::Staged(&tx),
-                            fields.clone(),
-                            staged.rows.clone(),
-                            staged.tick,
-                            Default::default(),
-                            query::RenderOptions::write(stop, max.saturating_sub(64), depth, &staged.row_ticks)
-                                .preview(),
-                        )?;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(write::timeout());
-                    }
-                    let result = tx.commit().map_err(|e| {
-                        write::commit_error(
-                            world,
-                            e,
-                            std::slice::from_ref(&staged.staged),
-                            held.read,
-                        )
-                    })?;
-                    write::log_commit(self.connection_id, Some(self.principal), db, &result, 1);
+                            let staged = stage_statement_with_limit(
+                                tx,
+                                statement,
+                                input,
+                                &params,
+                                ctx.config.max_write_primitives,
+                            )
+                            .map_err(|e| write::statement_error(e, held.read))?;
+                            // Render RETURN from the staged transaction before the
+                            // durable append, under the limits the real rendering
+                            // has: a result that cannot be sent refuses the
+                            // statement while nothing is committed. Final IDs can
+                            // only be a few digits wider (a commit renumbering over
+                            // another process's writes), hence the margin.
+                            let mut total = input_bytes;
+                            write::charge(&mut total, staged.retained_bytes, ctx.config.max_transaction_bytes)?;
+                            if !fields.is_empty() {
+                                query::render(
+                                    query::RenderWorld::Staged(tx),
+                                    fields.clone(),
+                                    staged.rows.clone(),
+                                    staged.tick,
+                                    Default::default(),
+                                    query::RenderOptions::write(stop, max.saturating_sub(64), depth, &staged.row_ticks)
+                                        .preview(),
+                                )?;
+                            }
+                            Ok(staged)
+                        },
+                        |staged| std::slice::from_ref(&staged.staged),
+                    )?;
                     let outcome = if result.committed {
                         "write committed"
                     } else {
@@ -281,15 +341,12 @@ impl Execution<'_> {
         given: &Map,
         policy: kala_lang::ParamPolicy,
     ) -> Result<RunResult, Failure> {
-        let Self {
-            db,
-            options,
-            privileges: held,
-            deadline,
-            ..
-        } = self;
+        let (ctx, transaction) = self.into_parts();
+        let db = ctx.db;
+        let options = ctx.options;
+        let held = ctx.privileges;
         let read = held.read;
-        let input_bytes = write_input_bytes(text.len(), given, self.config.max_transaction_bytes)?;
+        let input_bytes = write_input_bytes(text.len(), given, ctx.config.max_transaction_bytes)?;
         let templates = kala_lang::write::prepare_write_forms(text)
             .map_err(write::parse_error)?
             .collect::<Result<Vec<_>, _>>()
@@ -336,41 +393,36 @@ impl Execution<'_> {
                 .map_err(|e| write::parameter_binding_error(e, read))
         };
         let mut output = write::output();
-        let max_message = self.config.max_message_bytes;
-        let max_depth = self.config.max_depth;
-        if let Some(tx) = self.transaction {
-            let account = format!("{}@{}", self.principal, self.host);
-            write::charge(
-                &mut tx.bytes,
-                input_bytes,
-                self.config.max_transaction_bytes,
-            )?;
+        let max_message = ctx.config.max_message_bytes;
+        let max_depth = ctx.config.max_depth;
+        if let Some(tx) = transaction {
+            write::charge(&mut tx.bytes, input_bytes, ctx.config.max_transaction_bytes)?;
             for (index, template) in templates.iter().enumerate() {
                 write::admit(
                     template.prototype(),
                     tx.forms.len() + index,
-                    self.config.max_transaction_forms,
+                    ctx.config.max_transaction_forms,
                     tx.mode_set,
                     held,
                 )?;
             }
-            let mut remaining = self.config.max_transaction_bytes - tx.bytes;
+            let mut remaining = ctx.config.max_transaction_bytes - tx.bytes;
             // Source text already covers the ordinary literal effects. Charge
             // the extra retained state when a small request expands at staging.
             let mut covered = input_bytes;
             let mut data = false;
             for (index, template) in templates.iter().enumerate() {
                 let expires = tx.deadline;
-                let owned = tx.writer(self.registry, self.config, &account, held.admin)?;
+                let owned = ctx.open_tx_writer(tx)?;
                 let (staged, retained) = owned.with(|t| {
                     t.set_deadline(expires);
                     let form = bind(t.base_world(), template, &mut remaining)?;
-                    write::stage(t, &form, read, self.config.max_write_primitives)
+                    write::stage(t, &form, read, ctx.config.max_write_primitives)
                 })?;
                 write::consume(
                     &mut remaining,
                     retained.saturating_sub(covered),
-                    self.config.max_transaction_bytes,
+                    ctx.config.max_transaction_bytes,
                 )?;
                 covered = covered.saturating_sub(retained);
                 data |= staged.ops.iter().any(|op| write::writes_data(op.kind));
@@ -388,7 +440,7 @@ impl Execution<'_> {
                 })?;
                 tx.forms.push(staged);
             }
-            tx.bytes = self.config.max_transaction_bytes - remaining;
+            tx.bytes = ctx.config.max_transaction_bytes - remaining;
             let kind = if tx.summary_reads {
                 "rw"
             } else if data {
@@ -403,83 +455,72 @@ impl Execution<'_> {
                 write::admit(
                     template.prototype(),
                     0,
-                    self.config.max_transaction_forms,
+                    ctx.config.max_transaction_forms,
                     false,
                     held,
                 )?;
             }
-            let mut summary = write::Summary::new(self.config.max_message_bytes)
+            let mut summary = write::Summary::new(ctx.config.max_message_bytes)
                 .with_compact(options.compact_summary);
-            self.registry.write(
+            ctx.registry.write(
                 db,
-                self.config
-                    .busy_timeout
-                    .min(deadline.saturating_duration_since(Instant::now())),
+                ctx.remaining_busy_timeout(),
                 options.bookmark,
                 |world| {
-                    let mut remaining = self.config.max_transaction_bytes - input_bytes;
+                    let mut remaining = ctx.config.max_transaction_bytes - input_bytes;
                     let mut committed = 0;
                     for (index, template) in templates.iter().enumerate() {
                         let prior = committed;
                         let result = (|| {
-                            if Instant::now() >= deadline {
+                            if Instant::now() >= ctx.deadline {
                                 return Err(write::timeout());
                             }
-                            let mut tx = world.begin();
-                            tx.set_concurrency(options.concurrency.core_mode());
-                            tx.set_deadline(deadline);
-                            tx.set_schema_additions_only(!held.admin);
-                            let form = bind(tx.base_world(), template, &mut remaining)?;
-                            let (staged, retained) = write::stage(
-                                &mut tx,
-                                &form,
-                                read,
-                                self.config.max_write_primitives,
+                            let (staged, result) = ctx.run_autocommit_txn(
+                                world,
+                                |tx| {
+                                    let form = bind(tx.base_world(), template, &mut remaining)?;
+                                    let (staged, retained) = write::stage(
+                                        tx,
+                                        &form,
+                                        read,
+                                        ctx.config.max_write_primitives,
+                                    )?;
+                                    // Each auto-commit form releases its expanded staged state at commit.
+                                    let mut available = remaining;
+                                    write::consume(
+                                        &mut available,
+                                        retained.saturating_sub(input_bytes),
+                                        ctx.config.max_transaction_bytes,
+                                    )?;
+                                    // Check record size before durable append; final IDs have fixed encoding bounds.
+                                    let mut preview = write::output();
+                                    let mut preview_ops = staged.ops.clone();
+                                    for op in &mut preview_ops {
+                                        op.entries =
+                                            vec![kala_core::EntryId(i64::MAX as u64); op.changed];
+                                    }
+                                    write::rows(
+                                        &mut preview,
+                                        &preview_ops,
+                                        index + 1,
+                                        read,
+                                        |id| tx.format_id(id),
+                                        max_message.saturating_sub(64),
+                                        max_depth,
+                                    )?;
+                                    if output.encoded_bytes.saturating_add(preview.encoded_bytes)
+                                        > write::MAX_STAGED_BYTES
+                                    {
+                                        return Err(Failure::new(
+                                            INVALID,
+                                            "write result exceeds the 16 MiB result limit",
+                                        ));
+                                    }
+                                    Ok(staged)
+                                },
+                                std::slice::from_ref,
                             )?;
-                            // Each auto-commit form releases its expanded staged state at commit.
-                            let mut available = remaining;
-                            write::consume(
-                                &mut available,
-                                retained.saturating_sub(input_bytes),
-                                self.config.max_transaction_bytes,
-                            )?;
-                            // Check record size before durable append; final IDs have fixed encoding bounds.
-                            let mut preview = write::output();
-                            let mut preview_ops = staged.ops.clone();
-                            for op in &mut preview_ops {
-                                op.entries = vec![kala_core::EntryId(i64::MAX as u64); op.changed];
-                            }
-                            write::rows(
-                                &mut preview,
-                                &preview_ops,
-                                index + 1,
-                                read,
-                                |id| tx.format_id(id),
-                                max_message.saturating_sub(64),
-                                max_depth,
-                            )?;
-                            if output.encoded_bytes.saturating_add(preview.encoded_bytes)
-                                > write::MAX_STAGED_BYTES
-                            {
-                                return Err(Failure::new(
-                                    INVALID,
-                                    "write result exceeds the 16 MiB result limit",
-                                ));
-                            }
-                            if Instant::now() >= deadline {
-                                return Err(write::timeout());
-                            }
-                            let result = tx.commit().map_err(|e| {
-                                write::commit_error(world, e, std::slice::from_ref(&staged), read)
-                            })?;
                             committed += usize::from(result.committed);
-                            write::log_commit(
-                                self.connection_id,
-                                Some(self.principal),
-                                db,
-                                &result,
-                                1,
-                            );
                             let report = staged.clone().complete(&result);
                             summary.add(
                                 world,

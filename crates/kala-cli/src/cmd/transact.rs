@@ -358,19 +358,26 @@ pub fn run(args: &TransactArgs) -> Result<Done, CliError> {
     let text = read_input(&args.input)?;
     let mode = crate::cli::concurrency(&args.concurrency);
     let mut w = open_target(args)?;
-    let cypher = args.lang == "cypher";
     let lang = super::language::front_end(&args.lang)?;
-    let forms: Box<dyn Iterator<Item = Result<Input<'_>, CliError>> + '_> = if cypher {
-        Box::new(
-            kala_lang::write::statements(&text)
-                .map(|s| s.map(Input::Statement).map_err(|e| user(e.to_string()))),
-        )
-    } else {
-        Box::new(
-            kala_lang::write::prepare_write_forms(&text)
-                .map_err(|e| user(e.to_string()))?
-                .map(|f| f.map(Input::Form).map_err(|e| user(e.to_string()))),
-        )
+    let (item_label, forms): (
+        &'static str,
+        Box<dyn Iterator<Item = Result<Input<'_>, CliError>> + '_>,
+    ) = match lang.write_syntax() {
+        kala_lang::WriteSyntax::Cypher => (
+            "statement",
+            Box::new(
+                kala_lang::write::statements(&text)
+                    .map(|s| s.map(Input::Statement).map_err(|e| user(e.to_string()))),
+            ),
+        ),
+        kala_lang::WriteSyntax::Datalog => (
+            "form",
+            Box::new(
+                kala_lang::write::prepare_write_forms(&text)
+                    .map_err(|e| user(e.to_string()))?
+                    .map(|f| f.map(Input::Form).map_err(|e| user(e.to_string()))),
+            ),
+        ),
     };
     // A dry run previews every form on one discarded copy, so later forms
     // see earlier ones exactly as a real run would.
@@ -386,13 +393,7 @@ pub fn run(args: &TransactArgs) -> Result<Done, CliError> {
         }) {
             Ok(report) => report,
             Err(e) => {
-                let e = item_failed(
-                    if cypher { "statement" } else { "form" },
-                    i + 1,
-                    count,
-                    dry_run,
-                    e,
-                );
+                let e = item_failed(item_label, i + 1, count, dry_run, e);
                 if let (true, CliError::Conflict(conflict)) = (json, &e) {
                     print(&conflict_json(i + 1, count, conflict))?;
                 }

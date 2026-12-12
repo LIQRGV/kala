@@ -419,348 +419,179 @@ pub enum Op {
     },
 }
 
-impl Op {
-    /// The operator's variant name (`Expand`, `Fixpoint`, ...), as printed
-    /// by [`Plan::explain`] and named in errors.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Op::Optional { .. } => "Optional",
-            Op::Row { .. } => "Row",
-            Op::Output { .. } => "Output",
-            Op::Unit => "Unit",
-            Op::NodeScan { .. } => "NodeScan",
-            Op::NodeSeek { .. } => "NodeSeek",
-            Op::Expand { .. } => "Expand",
-            Op::Filter { .. } => "Filter",
-            Op::Join { .. } => "Join",
-            Op::Project { .. } => "Project",
-            Op::Union { .. } => "Union",
-            Op::History { .. } => "History",
-            Op::During { .. } => "During",
-            Op::Apply { .. } => "Apply",
-            Op::Not { .. } => "Not",
-            Op::Difference { .. } => "Difference",
-            Op::Intersect { .. } => "Intersect",
-            Op::Aggregate { .. } => "Aggregate",
-            Op::Fixpoint { .. } => "Fixpoint",
-            Op::Rel { .. } => "Rel",
-        }
-    }
+/// Declares [`Op`]'s tree mechanics (`name`, `children`, `rebuild`,
+/// `shallow_eq`, and `detach_children`) from one table of all variants so every
+/// traversal stays exhaustive and ordered consistently.
+macro_rules! impl_op_tree {
+    (
+        unit: $unit:ident,
+        unary: [ $( $unary:ident { $( $uf:ident ),* $(,)? } ),* $(,)? ],
+        binary: [ $( $binary:ident { $b1:ident, $b2:ident } ),* $(,)? ],
+        union: $union:ident { $u_inputs:ident },
+        fixpoint: $fixpoint:ident { $fp_rels:ident, $fp_body:ident },
+    ) => {
+        impl Op {
+            /// The operator's variant name (`Expand`, `Fixpoint`, ...), as printed
+            /// by [`Plan::explain`] and named in errors.
+            pub fn name(&self) -> &'static str {
+                match self {
+                    Op::$unit => stringify!($unit),
+                    $( Op::$unary { .. } => stringify!($unary), )*
+                    $( Op::$binary { .. } => stringify!($binary), )*
+                    Op::$union { .. } => stringify!($union),
+                    Op::$fixpoint { .. } => stringify!($fixpoint),
+                }
+            }
 
-    /// Appends the operator's direct children to `out`, in one fixed order:
-    /// inputs (left before right, a `Not`'s input before its body), a
-    /// `Union`'s inputs in order, a `Fixpoint`'s body then every relation's
-    /// rules in order. [`Op::rebuild`] consumes children in this order.
-    pub(crate) fn children<'p>(&'p self, out: &mut Vec<&'p Op>) {
-        match self {
-            Op::Unit => {}
-            Op::Row { input, .. }
-            | Op::Output { input, .. }
-            | Op::NodeScan { input, .. }
-            | Op::NodeSeek { input, .. }
-            | Op::Expand { input, .. }
-            | Op::Filter { input, .. }
-            | Op::Project { input, .. }
-            | Op::History { input, .. }
-            | Op::During { input, .. }
-            | Op::Apply { input, .. }
-            | Op::Aggregate { input, .. }
-            | Op::Rel { input, .. } => out.push(input),
-            Op::Join { left, right }
-            | Op::Optional {
-                input: left,
-                body: right,
+            /// Appends the operator's direct children to `out`, in one fixed order:
+            /// inputs (left before right, a `Not`'s input before its body), a
+            /// `Union`'s inputs in order, a `Fixpoint`'s body then every relation's
+            /// rules in order. [`Op::rebuild`] consumes children in this order.
+            pub(crate) fn children<'p>(&'p self, out: &mut Vec<&'p Op>) {
+                match self {
+                    Op::$unit => {}
+                    $( Op::$unary { input, .. } => out.push(input), )*
+                    $(
+                        Op::$binary { $b1, $b2 } => {
+                            out.push($b1);
+                            out.push($b2);
+                        }
+                    )*
+                    Op::$union { $u_inputs } => out.extend($u_inputs),
+                    Op::$fixpoint { $fp_rels, $fp_body } => {
+                        out.push($fp_body);
+                        for rel in $fp_rels {
+                            out.extend(&rel.rules);
+                        }
+                    }
+                }
             }
-            | Op::Not {
-                input: left,
-                body: right,
+
+            /// A copy of this operator's own fields with the given children (taken
+            /// from `kids` in [`Op::children`] order, exactly as many as it has).
+            fn rebuild(&self, kids: &mut impl Iterator<Item = Op>) -> Op {
+                let mut next = || {
+                    kids.next()
+                        .expect("invariant: rebuild gets one child per Op::children entry")
+                };
+                let mut input = || Box::new(next());
+                match self {
+                    Op::$unit => Op::$unit,
+                    $(
+                        Op::$unary { $( $uf, )* .. } => Op::$unary {
+                            input: input(),
+                            $( $uf: $uf.clone(), )*
+                        },
+                    )*
+                    $(
+                        Op::$binary { .. } => Op::$binary {
+                            $b1: input(),
+                            $b2: input(),
+                        },
+                    )*
+                    Op::$union { $u_inputs } => Op::$union {
+                        $u_inputs: $u_inputs.iter().map(|_| *input()).collect(),
+                    },
+                    Op::$fixpoint { $fp_rels, .. } => {
+                        let $fp_body = input();
+                        let $fp_rels = $fp_rels
+                            .iter()
+                            .map(|r| RelDef {
+                                name: r.name.clone(),
+                                vars: r.vars.clone(),
+                                rules: r.rules.iter().map(|_| *input()).collect(),
+                            })
+                            .collect();
+                        Op::$fixpoint { $fp_rels, $fp_body }
+                    }
+                }
             }
-            | Op::Difference { left, right }
-            | Op::Intersect { left, right } => {
-                out.push(left);
-                out.push(right);
-            }
-            Op::Union { inputs } => out.extend(inputs),
-            Op::Fixpoint { rels, body } => {
-                out.push(body);
-                for rel in rels {
-                    out.extend(&rel.rules);
+
+            /// Whether the two operators are the same variant with equal own fields
+            /// (children not compared, but their arrangement is: a `Union`'s input
+            /// count, each `Fixpoint` relation's rule count).
+            fn shallow_eq(&self, other: &Op) -> bool {
+                match self {
+                    Op::$unit => matches!(other, Op::$unit),
+                    $(
+                        Op::$unary { $( $uf, )* .. } => {
+                            let lhs = ( $( $uf, )* );
+                            let Op::$unary { $( $uf, )* .. } = other else {
+                                return false;
+                            };
+                            let rhs = ( $( $uf, )* );
+                            lhs == rhs
+                        }
+                    )*
+                    $( Op::$binary { .. } => matches!(other, Op::$binary { .. }), )*
+                    Op::$union { $u_inputs: lhs } => matches!(
+                        other,
+                        Op::$union { $u_inputs: rhs } if lhs.len() == rhs.len()
+                    ),
+                    Op::$fixpoint { $fp_rels: r1, .. } => matches!(
+                        other,
+                        Op::$fixpoint { $fp_rels: r2, .. }
+                            if r1.len() == r2.len()
+                                && r1.iter().zip(r2).all(|(a, b)| a.same_shape(b))
+                    ),
                 }
             }
         }
-    }
 
-    /// A copy of this operator's own fields with the given children (taken
-    /// from `kids` in [`Op::children`] order, exactly as many as it has).
-    fn rebuild(&self, kids: &mut impl Iterator<Item = Op>) -> Op {
-        let mut next = || {
-            kids.next()
-                .expect("invariant: rebuild gets one child per Op::children entry")
-        };
-        let mut input = || Box::new(next());
-        match self {
-            Op::Row { action, .. } => Op::Row {
-                input: input(),
-                action: action.clone(),
-            },
-            Op::Output { spec, .. } => Op::Output {
-                input: input(),
-                spec: spec.clone(),
-            },
-            Op::Unit => Op::Unit,
-            Op::NodeScan { var, node_type, .. } => Op::NodeScan {
-                input: input(),
-                var: var.clone(),
-                node_type: node_type.clone(),
-            },
-            Op::NodeSeek { var, entity, .. } => Op::NodeSeek {
-                input: input(),
-                var: var.clone(),
-                entity: entity.clone(),
-            },
-            Op::Expand {
-                entity,
-                attr,
-                value,
-                tick,
-                access,
-                ..
-            } => Op::Expand {
-                input: input(),
-                entity: entity.clone(),
-                attr: attr.clone(),
-                value: value.clone(),
-                tick: tick.clone(),
-                access: *access,
-            },
-            Op::Filter { pred, .. } => Op::Filter {
-                input: input(),
-                pred: pred.clone(),
-            },
-            Op::Join { .. } => Op::Join {
-                left: input(),
-                right: input(),
-            },
-            Op::Project { vars, .. } => Op::Project {
-                input: input(),
-                vars: vars.clone(),
-            },
-            Op::Union { inputs } => Op::Union {
-                inputs: inputs.iter().map(|_| *input()).collect(),
-            },
-            Op::History {
-                entity,
-                attr,
-                value,
-                tick,
-                op,
-                precision,
-                ..
-            } => Op::History {
-                input: input(),
-                entity: entity.clone(),
-                attr: attr.clone(),
-                value: value.clone(),
-                tick: tick.clone(),
-                op: op.clone(),
-                precision: precision.clone(),
-            },
-            Op::During {
-                entity,
-                attr,
-                value,
-                out,
-                ..
-            } => Op::During {
-                input: input(),
-                entity: entity.clone(),
-                attr: attr.clone(),
-                value: value.clone(),
-                out: out.clone(),
-            },
-            Op::Apply {
-                func, args, out, ..
-            } => Op::Apply {
-                input: input(),
-                func: *func,
-                args: args.clone(),
-                out: out.clone(),
-            },
-            Op::Optional { .. } => Op::Optional {
-                input: input(),
-                body: input(),
-            },
-            Op::Not { .. } => Op::Not {
-                input: input(),
-                body: input(),
-            },
-            Op::Difference { .. } => Op::Difference {
-                left: input(),
-                right: input(),
-            },
-            Op::Intersect { .. } => Op::Intersect {
-                left: input(),
-                right: input(),
-            },
-            Op::Aggregate { group, aggs, .. } => Op::Aggregate {
-                input: input(),
-                group: group.clone(),
-                aggs: aggs.clone(),
-            },
-            Op::Fixpoint { rels, .. } => {
-                let body = input();
-                let rels = rels
-                    .iter()
-                    .map(|r| RelDef {
-                        name: r.name.clone(),
-                        vars: r.vars.clone(),
-                        rules: r.rules.iter().map(|_| *input()).collect(),
-                    })
-                    .collect();
-                Op::Fixpoint { rels, body }
+        /// Moves `op`'s non-`Unit` children into `todo`, leaving `Unit` in their
+        /// place. Skipping `Unit`s keeps dropping a leaf-only operator allocation-free.
+        fn detach_children(op: &mut Op, todo: &mut Vec<Op>) {
+            let mut take = |child: &mut Op| {
+                if !matches!(child, Op::Unit) {
+                    todo.push(std::mem::replace(child, Op::Unit));
+                }
+            };
+            match op {
+                Op::$unit => {}
+                $( Op::$unary { input, .. } => take(input), )*
+                $(
+                    Op::$binary { $b1, $b2 } => {
+                        take($b1);
+                        take($b2);
+                    }
+                )*
+                Op::$union { $u_inputs } => todo.append($u_inputs),
+                Op::$fixpoint { $fp_rels, $fp_body } => {
+                    take($fp_body);
+                    for rel in $fp_rels {
+                        todo.append(&mut rel.rules);
+                    }
+                }
             }
-            Op::Rel { name, args, .. } => Op::Rel {
-                input: input(),
-                name: name.clone(),
-                args: args.clone(),
-            },
         }
-    }
+    };
+}
 
-    /// Whether the two operators are the same variant with equal own fields
-    /// (children not compared, but their arrangement is: a `Union`'s input
-    /// count, each `Fixpoint` relation's rule count).
-    fn shallow_eq(&self, other: &Op) -> bool {
-        match (self, other) {
-            (Op::Row { action: a, .. }, Op::Row { action: b, .. }) => a == b,
-            (Op::Output { spec: a, .. }, Op::Output { spec: b, .. }) => a == b,
-            (Op::Unit, Op::Unit)
-            | (Op::Join { .. }, Op::Join { .. })
-            | (Op::Optional { .. }, Op::Optional { .. })
-            | (Op::Not { .. }, Op::Not { .. })
-            | (Op::Difference { .. }, Op::Difference { .. })
-            | (Op::Intersect { .. }, Op::Intersect { .. }) => true,
-            (
-                Op::NodeScan {
-                    var: v1,
-                    node_type: n1,
-                    ..
-                },
-                Op::NodeScan {
-                    var: v2,
-                    node_type: n2,
-                    ..
-                },
-            ) => v1 == v2 && n1 == n2,
-            (
-                Op::NodeSeek {
-                    var: v1,
-                    entity: e1,
-                    ..
-                },
-                Op::NodeSeek {
-                    var: v2,
-                    entity: e2,
-                    ..
-                },
-            ) => v1 == v2 && e1 == e2,
-            (
-                Op::Expand {
-                    entity: e1,
-                    attr: a1,
-                    value: v1,
-                    tick: t1,
-                    access: x1,
-                    ..
-                },
-                Op::Expand {
-                    entity: e2,
-                    attr: a2,
-                    value: v2,
-                    tick: t2,
-                    access: x2,
-                    ..
-                },
-            ) => e1 == e2 && a1 == a2 && v1 == v2 && t1 == t2 && x1 == x2,
-            (Op::Filter { pred: p1, .. }, Op::Filter { pred: p2, .. }) => p1 == p2,
-            (Op::Project { vars: v1, .. }, Op::Project { vars: v2, .. }) => v1 == v2,
-            (Op::Union { inputs: i1 }, Op::Union { inputs: i2 }) => i1.len() == i2.len(),
-            (
-                Op::History {
-                    entity: e1,
-                    attr: a1,
-                    value: v1,
-                    tick: t1,
-                    op: o1,
-                    precision: p1,
-                    ..
-                },
-                Op::History {
-                    entity: e2,
-                    attr: a2,
-                    value: v2,
-                    tick: t2,
-                    op: o2,
-                    precision: p2,
-                    ..
-                },
-            ) => e1 == e2 && a1 == a2 && v1 == v2 && t1 == t2 && o1 == o2 && p1 == p2,
-            (
-                Op::During {
-                    entity: e1,
-                    attr: a1,
-                    value: v1,
-                    out: o1,
-                    ..
-                },
-                Op::During {
-                    entity: e2,
-                    attr: a2,
-                    value: v2,
-                    out: o2,
-                    ..
-                },
-            ) => e1 == e2 && a1 == a2 && v1 == v2 && o1 == o2,
-            (
-                Op::Apply {
-                    func: f1,
-                    args: a1,
-                    out: o1,
-                    ..
-                },
-                Op::Apply {
-                    func: f2,
-                    args: a2,
-                    out: o2,
-                    ..
-                },
-            ) => f1 == f2 && a1 == a2 && o1 == o2,
-            (
-                Op::Aggregate {
-                    group: g1,
-                    aggs: a1,
-                    ..
-                },
-                Op::Aggregate {
-                    group: g2,
-                    aggs: a2,
-                    ..
-                },
-            ) => g1 == g2 && a1 == a2,
-            (Op::Fixpoint { rels: r1, .. }, Op::Fixpoint { rels: r2, .. }) => {
-                r1.len() == r2.len() && r1.iter().zip(r2).all(|(a, b)| a.same_shape(b))
-            }
-            (
-                Op::Rel {
-                    name: n1, args: a1, ..
-                },
-                Op::Rel {
-                    name: n2, args: a2, ..
-                },
-            ) => n1 == n2 && a1 == a2,
-            _ => false,
-        }
-    }
+impl_op_tree! {
+    unit: Unit,
+    unary: [
+        Row { action },
+        Output { spec },
+        NodeScan { var, node_type },
+        NodeSeek { var, entity },
+        Expand { entity, attr, value, tick, access },
+        Filter { pred },
+        Project { vars },
+        History { entity, attr, value, tick, op, precision },
+        During { entity, attr, value, out },
+        Apply { func, args, out },
+        Aggregate { group, aggs },
+        Rel { name, args },
+    ],
+    binary: [
+        Join { left, right },
+        Optional { input, body },
+        Not { input, body },
+        Difference { left, right },
+        Intersect { left, right },
+    ],
+    union: Union { inputs },
+    fixpoint: Fixpoint { rels, body },
 }
 
 impl Clone for Op {
@@ -895,52 +726,6 @@ impl Drop for Op {
         while let Some(mut op) = todo.pop() {
             detach_children(&mut op, &mut todo);
             // `op` now has only `Unit` children: dropping it doesn't recurse.
-        }
-    }
-}
-
-/// Moves `op`'s non-`Unit` children into `todo`, leaving `Unit` in their
-/// place. Skipping `Unit`s keeps dropping a leaf-only operator allocation-free.
-fn detach_children(op: &mut Op, todo: &mut Vec<Op>) {
-    let mut take = |child: &mut Op| {
-        if !matches!(child, Op::Unit) {
-            todo.push(std::mem::replace(child, Op::Unit));
-        }
-    };
-    match op {
-        Op::Unit => {}
-        Op::Row { input, .. }
-        | Op::Output { input, .. }
-        | Op::NodeScan { input, .. }
-        | Op::NodeSeek { input, .. }
-        | Op::Expand { input, .. }
-        | Op::Filter { input, .. }
-        | Op::Project { input, .. }
-        | Op::History { input, .. }
-        | Op::During { input, .. }
-        | Op::Apply { input, .. }
-        | Op::Aggregate { input, .. }
-        | Op::Rel { input, .. } => take(input),
-        Op::Join { left, right }
-        | Op::Optional {
-            input: left,
-            body: right,
-        }
-        | Op::Not {
-            input: left,
-            body: right,
-        }
-        | Op::Difference { left, right }
-        | Op::Intersect { left, right } => {
-            take(left);
-            take(right);
-        }
-        Op::Union { inputs } => todo.append(inputs),
-        Op::Fixpoint { rels, body } => {
-            take(body);
-            for rel in rels {
-                todo.append(&mut rel.rules);
-            }
         }
     }
 }
