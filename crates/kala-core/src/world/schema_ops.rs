@@ -79,16 +79,7 @@ impl SchemaSnapshot {
         self.attributes
             .iter()
             .zip(&catalog.attributes)
-            .any(|(old, new)| {
-                old.name != new.name
-                    || old.value_type != new.value_type
-                    || old.kind != new.kind
-                    || old.cardinality != new.cardinality
-                    || old.indexed != new.indexed
-                    || old.direction != new.direction
-                    || old.inverse != new.inverse
-                    || old.reverse_cardinality != new.reverse_cardinality
-            })
+            .any(|(old, new)| attr_change_affects_overlaps(old, new))
     }
     /// Whether the schema at the snapshot has `name`, as an attribute's
     /// name or its inverse name.
@@ -133,6 +124,20 @@ impl SchemaSnapshot {
         catalog.node_types.truncate(self.node_count);
         catalog.rebuild_schema_names();
     }
+}
+
+/// Whether changing an existing attribute definition from `old` to `new` can
+/// change overlap warnings beyond sides touched by facts in the same
+/// transaction: inferred and deprecated flags alone do not.
+pub(super) fn attr_change_affects_overlaps(old: &AttrDef, new: &AttrDef) -> bool {
+    old.name != new.name
+        || old.value_type != new.value_type
+        || old.kind != new.kind
+        || old.cardinality != new.cardinality
+        || old.indexed != new.indexed
+        || old.direction != new.direction
+        || old.inverse != new.inverse
+        || old.reverse_cardinality != new.reverse_cardinality
 }
 
 /// Scalar attributes infer one value, except node labels, which are a set.

@@ -33,6 +33,19 @@ impl CapturedWarnings {
 }
 
 impl Txn<'_> {
+    /// Whether this transaction's staged schema edits can change overlap
+    /// warnings on sides no staged fact touches.
+    pub(super) fn overlap_schema_changed(&self) -> bool {
+        self.s.schema_before.as_ref().is_some_and(|before| {
+            before.changes_overlaps(&self.world.catalog)
+                || self
+                    .s
+                    .order
+                    .iter()
+                    .any(|e| matches!(e, OrderedEntry::Schema(SchemaEdit::Migration { .. })))
+        })
+    }
+
     /// Which overlap checks this commit's warnings compare before and
     /// after. Read while the transaction's schema edits are still applied.
     pub(super) fn warning_scope(&self, warn: bool) -> WarningScope {
@@ -43,15 +56,7 @@ impl Txn<'_> {
         // touches (a relabel, rename or migration) needs the whole-world scan;
         // new declarations, node types, deprecations and settings keep the
         // touched-sides diff, which costs what the transaction wrote.
-        let schema_changed = self.s.schema_before.as_ref().is_some_and(|before| {
-            before.changes_overlaps(&self.world.catalog)
-                || self
-                    .s
-                    .order
-                    .iter()
-                    .any(|e| matches!(e, OrderedEntry::Schema(SchemaEdit::Migration { .. })))
-        });
-        if schema_changed {
+        if self.overlap_schema_changed() {
             return WarningScope::World;
         }
         // Touched sides are named and oriented with this transaction's schema

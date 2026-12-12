@@ -32,6 +32,20 @@ Alternating edits at 4,096 cost **1.59×** the many write (limit 3×, was 615.55
 
 Limits that remain:
 
-* A miss costs the same as before. It now happens once per side for a handle, then again after a schema commit, another handle's commit, a reopen, an eviction or an ordinary-path commit on that side.
+* A miss costs the same as before. It now happens once per side for a handle, then again after an overlap-relevant schema edit (renaming, relabeling, migrating), another handle's commit touching that side or changing overlap-relevant schema, a reopen, an eviction or an ordinary-path commit on that side.
 * An explicit Bolt transaction commits on its own handle, which starts with nothing cached. Only statements committed on the long-lived writer handle reuse sides.
 * Meeting the first-miss limit needs an interval index kept up to date as facts are applied, with a checkpoint field and doctor checks. That is an owner decision and is not part of this change.
+
+## Selective invalidation on schema additions and catch-up
+
+`WarningCaches` previously cleared every cached side on any schema transaction (`declare_node_type`, `declare_attribute`, `deprecate_attribute`, `world_setting`) and on any `World::catch_up()`. `Txn::overlap_schema_changed()` and `World::apply_tail()` now preserve untouched cached sides unless an entry modifies overlap-relevant schema (and `index_entry` still evicts individual sides whose facts or corrections changed via `warning_cache.touch`), pinned by `cargo test --locked -p kala-core --test warning_cache`.
+
+Default `warning_edits` now triggers its miss with a `rename_attribute` round-trip so `first_miss` still measures a true cold rebuild, while `warning_edits -- --invalidation` isolates schema additions and cross-handle `catch_up()`. Five release trials pinned to CPU 2 on WSL2 (ext4, Rust 1.100.0); medians across trials:
+
+| Visits per subject | Genuine miss (`first_miss`) | `after_node_type` | `after_new_attr` | `mem_warm` | `true_cold_miss` (reopen, ext4) | `after_catch_up_untouched` (ext4) | `file_warm` (ext4) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 113.1 µs | 7.42 µs | 5.39 µs | 3.70 µs | 3.10 ms | 2.84 ms | 3.01 ms |
+| 1,024 | 500.2 µs | 7.65 µs | 5.72 µs | 3.86 µs | 3.62 ms | 3.52 ms | 3.06 ms |
+| 4,096 | 2,792.9 µs | 9.86 µs | 7.61 µs | 5.69 µs | 6.44 ms | 6.30 ms | 3.02 ms |
+
+At 4,096 visits in default `warning_edits`, genuine `first_miss` growth from 256 → 4,096 remains **24.70×** (`alt/many` **1.31×**, `warm/many` **1.25×**, bulk load growth 1,024 → 4,096 **4.21×**), so **#6 remains open**. On unrelated schema additions (`declare_node_type`, `declare_attribute`), cached edits drop from millisecond rebuilds to **5–10 µs** (~283–367× faster at 4,096 visits). File-backed trials 4–5 in `--invalidation` hit 4.7–10.0 ms host ext4 `fsync` jitter (masking `catch_up` CPU savings in the median on this run).

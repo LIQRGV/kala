@@ -271,8 +271,11 @@ impl World {
         let applied = tail.txns();
         if let Some(tip) = tail.tip {
             let kept = self.journal.entries().len();
+            let before_tx = self.latest_tx();
+            let mut overlap_schema_changed = false;
             let mut txn = ReplayTxn::default();
             for entry in &tail.entries {
+                overlap_schema_changed |= self.entry_changes_overlaps(&entry.body);
                 if let Err(e) = self.replay_entry(entry, &mut txn) {
                     self.roll_back_to(kept);
                     self.gate.stop_following(e.clone());
@@ -280,6 +283,8 @@ impl World {
                 }
             }
             self.journal.advance(tip);
+            self.warning_cache
+                .committed(before_tx, self.latest_tx(), overlap_schema_changed);
         }
         let Some(held) = held else {
             return Ok(applied);
@@ -304,6 +309,22 @@ impl World {
         }
         self.gate.no_damaged_tail();
         Ok(applied)
+    }
+
+    /// Whether a replayed tail entry can change overlap warnings on sides its
+    /// fact entries do not directly touch. Must be checked before applying `body`.
+    fn entry_changes_overlaps(&self, body: &EntryBody) -> bool {
+        match body {
+            EntryBody::Schema(SchemaEdit::Migration { .. })
+            | EntryBody::DefineNodeType { .. }
+            | EntryBody::DefineAttr { .. } => true,
+            EntryBody::Schema(SchemaEdit::Attribute { id, def }) => self
+                .catalog
+                .attributes
+                .get(id.0 as usize)
+                .is_some_and(|old| schema_ops::attr_change_affects_overlaps(old, def)),
+            _ => false,
+        }
     }
 
     /// Rebuilds the world from its first `kept` kept entries, dropping
