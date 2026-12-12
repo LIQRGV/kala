@@ -24,16 +24,202 @@ use std::ops::ControlFlow;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
+enum SessionPhase {
     Connected,
     Authentication,
-    Ready,
-    Streaming,
-    TxReady,
-    TxStreaming,
-    Failed,
+    Ready(AuthContext),
+    Streaming {
+        auth: AuthContext,
+        pending_result: PendingResult,
+    },
+    TxReady {
+        auth: AuthContext,
+        tx: Transaction,
+    },
+    TxStreaming {
+        auth: AuthContext,
+        tx: Transaction,
+        pending_result: PendingResult,
+    },
+    Failed(AuthContext),
 }
+
+struct AuthContext {
+    identity: Identity,
+    /// The accounts file as it was when `identity`'s grants were read.
+    grants_seen: Option<crate::registry::Stamp>,
+}
+
+impl SessionPhase {
+    fn auth(&self) -> Option<&AuthContext> {
+        match self {
+            Self::Connected | Self::Authentication => None,
+            Self::Ready(auth)
+            | Self::Streaming { auth, .. }
+            | Self::TxReady { auth, .. }
+            | Self::TxStreaming { auth, .. }
+            | Self::Failed(auth) => Some(auth),
+        }
+    }
+
+    fn auth_mut(&mut self) -> Option<&mut AuthContext> {
+        match self {
+            Self::Connected | Self::Authentication => None,
+            Self::Ready(auth)
+            | Self::Streaming { auth, .. }
+            | Self::TxReady { auth, .. }
+            | Self::TxStreaming { auth, .. }
+            | Self::Failed(auth) => Some(auth),
+        }
+    }
+
+    fn tx(&self) -> Option<&Transaction> {
+        match self {
+            Self::TxReady { tx, .. } | Self::TxStreaming { tx, .. } => Some(tx),
+            _ => None,
+        }
+    }
+
+    fn tx_mut(&mut self) -> Option<&mut Transaction> {
+        match self {
+            Self::TxReady { tx, .. } | Self::TxStreaming { tx, .. } => Some(tx),
+            _ => None,
+        }
+    }
+
+    fn auth_and_tx_mut(&mut self) -> Result<(&AuthContext, Option<&mut Transaction>), Failure> {
+        match self {
+            Self::Ready(auth) => Ok((auth, None)),
+            Self::TxReady { auth, tx } => Ok((auth, Some(tx))),
+            _ => Err(Failure::invalid()),
+        }
+    }
+
+    fn stream_parts_mut(
+        &mut self,
+    ) -> Result<(&mut PendingResult, Option<&mut Transaction>), Failure> {
+        match self {
+            Self::Streaming { pending_result, .. } => Ok((pending_result, None)),
+            Self::TxStreaming {
+                tx, pending_result, ..
+            } => Ok((pending_result, Some(tx))),
+            _ => Err(Failure::invalid()),
+        }
+    }
+
+    fn take_auth(phase: Self) -> Option<AuthContext> {
+        match phase {
+            Self::Connected | Self::Authentication => None,
+            Self::Ready(auth)
+            | Self::Streaming { auth, .. }
+            | Self::TxReady { auth, .. }
+            | Self::TxStreaming { auth, .. }
+            | Self::Failed(auth) => Some(auth),
+        }
+    }
+
+    fn reset(&mut self) {
+        let old = std::mem::replace(self, Self::Connected);
+        if let Some(auth) = Self::take_auth(old) {
+            *self = Self::Ready(auth);
+        }
+    }
+
+    fn expire_tx(&mut self) {
+        if matches!(self, Self::TxReady { .. } | Self::TxStreaming { .. }) {
+            self.reset();
+        }
+    }
+
+    fn enter_failed(&mut self) -> bool {
+        let old = std::mem::replace(self, Self::Connected);
+        if let Some(auth) = Self::take_auth(old) {
+            *self = Self::Failed(auth);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn enter_tx(&mut self, tx: Transaction) -> Result<(), Failure> {
+        let old = std::mem::replace(self, Self::Connected);
+        match old {
+            Self::Ready(auth) => {
+                *self = Self::TxReady { auth, tx };
+                Ok(())
+            }
+            other => {
+                *self = other;
+                Err(Failure::invalid())
+            }
+        }
+    }
+
+    fn take_tx_to_ready(&mut self) -> Result<Transaction, Failure> {
+        let old = std::mem::replace(self, Self::Connected);
+        match old {
+            Self::TxReady { auth, tx } => {
+                *self = Self::Ready(auth);
+                Ok(tx)
+            }
+            other => {
+                *self = other;
+                Err(Failure::invalid())
+            }
+        }
+    }
+
+    fn enter_stream(&mut self, pending_result: PendingResult) -> Result<(), Failure> {
+        let old = std::mem::replace(self, Self::Connected);
+        match old {
+            Self::Ready(auth) => {
+                *self = Self::Streaming {
+                    auth,
+                    pending_result,
+                };
+                Ok(())
+            }
+            Self::TxReady { auth, tx } => {
+                *self = Self::TxStreaming {
+                    auth,
+                    tx,
+                    pending_result,
+                };
+                Ok(())
+            }
+            other => {
+                *self = other;
+                Err(Failure::invalid())
+            }
+        }
+    }
+
+    fn finish_stream(&mut self) -> Result<PendingResult, Failure> {
+        let old = std::mem::replace(self, Self::Connected);
+        match old {
+            Self::Streaming {
+                auth,
+                pending_result,
+            } => {
+                *self = Self::Ready(auth);
+                Ok(pending_result)
+            }
+            Self::TxStreaming {
+                auth,
+                tx,
+                pending_result,
+            } => {
+                *self = Self::TxReady { auth, tx };
+                Ok(pending_result)
+            }
+            other => {
+                *self = other;
+                Err(Failure::invalid())
+            }
+        }
+    }
+}
+
 // Once any bytes might have been written, a transport error is terminal:
 // appending FAILURE could otherwise corrupt a partially transmitted chunk.
 enum RequestError {
@@ -46,10 +232,8 @@ impl From<Failure> for RequestError {
     }
 }
 struct Session<'a> {
-    state: State,
+    phase: SessionPhase,
     minor: u8,
-    authenticated: bool,
-    identity: Option<Identity>,
     registry: &'a Registry,
     auth: &'a dyn Authenticator,
     config: &'a ServerConfig,
@@ -58,12 +242,8 @@ struct Session<'a> {
     /// The connection arrived over TLS (for the auth log only).
     tls: bool,
     advertised_address: String,
-    pending_result: Option<PendingResult>,
-    transaction: Option<Transaction>,
     /// The open transaction expired while the next request was awaited.
     expired: bool,
-    /// The accounts file as it was when `identity`'s grants were read.
-    grants_seen: Option<crate::registry::Stamp>,
 }
 /// What every connection of one server shares.
 pub(crate) struct Shared<'a> {
@@ -97,10 +277,8 @@ pub(crate) fn serve(
     };
     logln!("event=bolt_negotiated connection_id={id} version=5.{minor}");
     let mut session = Session {
-        state: State::Connected,
+        phase: SessionPhase::Connected,
         minor,
-        authenticated: false,
-        identity: None,
         registry: shared.registry,
         auth: shared.auth,
         config,
@@ -111,10 +289,7 @@ pub(crate) fn serve(
             .advertised_address
             .clone()
             .unwrap_or_else(|| reached.to_string()),
-        pending_result: None,
-        transaction: None,
         expired: false,
-        grants_seen: None,
     };
     loop {
         let Some(message) = session.receive(stream)? else {
@@ -133,7 +308,9 @@ pub(crate) fn serve(
             } else {
                 message
             };
-        if session.state == State::Failed && !matches!(message, Ok(Message::Reset)) {
+        if matches!(session.phase, SessionPhase::Failed(_))
+            && !matches!(message, Ok(Message::Reset))
+        {
             session.send(stream, &Value::Structure(0x7e, vec![]), deadline)?;
             continue;
         }
@@ -149,7 +326,7 @@ pub(crate) fn serve(
         // The idle clock runs only while the server waits for the client:
         // it starts when the response has been sent, never while a request
         // is being worked on.
-        if let Some(tx) = &mut session.transaction {
+        if let Some(tx) = session.phase.tx_mut() {
             tx.idle_deadline = Instant::now() + config.tx_limits().tx_idle_timeout;
         }
     }
@@ -163,7 +340,7 @@ impl Session<'_> {
         stream: &mut dyn Transport,
     ) -> io::Result<Option<Result<Message, Failure>>> {
         let config = self.config;
-        let expires = self.transaction.as_ref().map(Transaction::idle_expires);
+        let expires = self.phase.tx().map(Transaction::idle_expires);
         let mut expired = false;
         let bytes = match chunk::read_message_expiring(
             stream,
@@ -171,8 +348,7 @@ impl Session<'_> {
             config.idle_timeout,
             expires,
             || {
-                self.transaction = None;
-                self.pending_result = None;
+                self.phase.expire_tx();
                 expired = true;
             },
         ) {
@@ -235,23 +411,21 @@ impl Session<'_> {
             self.id,
             failure.code
         );
-        self.pending_result = None;
-        self.transaction = None;
         self.send(
             stream,
             &failure.value(),
             Instant::now() + self.config.write_timeout,
         )?;
-        if !self.authenticated {
-            return Ok(ControlFlow::Break(()));
+        if self.phase.enter_failed() {
+            Ok(ControlFlow::Continue(()))
+        } else {
+            Ok(ControlFlow::Break(()))
         }
-        self.state = State::Failed;
-        Ok(ControlFlow::Continue(()))
     }
     fn send(&self, stream: &mut dyn Transport, value: &Value, deadline: Instant) -> io::Result<()> {
         let deadline = self
-            .transaction
-            .as_ref()
+            .phase
+            .tx()
             .map_or(deadline, |tx| tx.deadline.min(deadline));
         let bytes = packstream::encode_with_limits(
             value,
@@ -261,7 +435,7 @@ impl Session<'_> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "response size limit exceeded"))?;
         chunk::write_message(stream, &bytes, deadline)
     }
-    fn authenticate(&mut self, mut map: Map) -> Result<(), Failure> {
+    fn authenticate(&mut self, mut map: Map) -> Result<AuthContext, Failure> {
         fn field(map: &mut Map, name: &str) -> Result<String, Failure> {
             match map.remove(name) {
                 None => Ok(String::new()),
@@ -287,7 +461,7 @@ impl Session<'_> {
         };
         // Before the accounts are read: a change that lands in between is
         // then noticed (a newer stamp), never missed.
-        self.grants_seen = self.registry.accounts_stamp().and_then(Result::ok);
+        let grants_seen = self.registry.accounts_stamp().and_then(Result::ok);
         let identity = self
             .auth
             .authenticate_peer(&token, self.peer)
@@ -309,8 +483,10 @@ impl Session<'_> {
             self.id,
             crate::error::escape(&identity.principal),
         );
-        self.identity = Some(identity);
-        Ok(())
+        Ok(AuthContext {
+            identity,
+            grants_seen,
+        })
     }
     /// Runs one request and sends its response. Each message is accepted
     /// only in the states the guards name; anything else is invalid.
@@ -321,28 +497,51 @@ impl Session<'_> {
         stop: &AtomicBool,
     ) -> Result<(), RequestError> {
         let response = match msg {
-            Message::Hello(extra) if self.state == State::Connected => self.hello(extra)?,
-            Message::Logon(extra) if self.minor >= 1 && self.state == State::Authentication => {
+            Message::Hello(extra) if matches!(self.phase, SessionPhase::Connected) => {
+                self.hello(extra)?
+            }
+            Message::Logon(extra)
+                if self.minor >= 1 && matches!(self.phase, SessionPhase::Authentication) =>
+            {
                 self.logon(extra)?
             }
-            Message::Logoff if self.minor >= 1 && self.state == State::Ready => self.logoff(),
-            Message::Reset if self.authenticated => self.reset(),
-            Message::Route { db, impersonate } if self.state == State::Ready => {
+            Message::Logoff if self.minor >= 1 && matches!(self.phase, SessionPhase::Ready(_)) => {
+                self.logoff()
+            }
+            Message::Reset if self.phase.auth().is_some() => self.reset(),
+            Message::Route { db, impersonate } if matches!(self.phase, SessionPhase::Ready(_)) => {
                 self.route(db.as_deref(), impersonate)?
             }
-            Message::Telemetry if self.minor >= 4 && self.state == State::Ready => success([]),
-            Message::Begin(extra) if self.state == State::Ready => self.begin(&extra)?,
-            Message::Commit if self.state == State::TxReady => self.end(true)?,
-            Message::Rollback if self.state == State::TxReady => self.end(false)?,
+            Message::Telemetry
+                if self.minor >= 4 && matches!(self.phase, SessionPhase::Ready(_)) =>
+            {
+                success([])
+            }
+            Message::Begin(extra) if matches!(self.phase, SessionPhase::Ready(_)) => {
+                self.begin(&extra)?
+            }
+            Message::Commit if matches!(self.phase, SessionPhase::TxReady { .. }) => {
+                self.end(true)?
+            }
+            Message::Rollback if matches!(self.phase, SessionPhase::TxReady { .. }) => {
+                self.end(false)?
+            }
             Message::Run {
                 text,
                 params,
                 extra,
-            } if matches!(self.state, State::Ready | State::TxReady) => {
+            } if matches!(
+                self.phase,
+                SessionPhase::Ready(_) | SessionPhase::TxReady { .. }
+            ) =>
+            {
                 self.run(&text, &params, &extra, stop)?
             }
             Message::Pull { n, qid, discard }
-                if matches!(self.state, State::Streaming | State::TxStreaming) =>
+                if matches!(
+                    self.phase,
+                    SessionPhase::Streaming { .. } | SessionPhase::TxStreaming { .. }
+                ) =>
             {
                 self.pull(stream, n, qid, discard)?
             }
@@ -358,11 +557,10 @@ impl Session<'_> {
     /// HELLO: Bolt 5.0 authenticates here; from 5.1 on LOGON does.
     fn hello(&mut self, extra: Map) -> Result<Value, Failure> {
         if self.minor == 0 {
-            self.authenticate(extra)?;
-            self.authenticated = true;
-            self.state = State::Ready;
+            let auth = self.authenticate(extra)?;
+            self.phase = SessionPhase::Ready(auth);
         } else {
-            self.state = State::Authentication;
+            self.phase = SessionPhase::Authentication;
         }
         // Drivers require an agent starting with `Neo4j/` and may
         // read its version for feature checks, so it names the Bolt-5
@@ -392,24 +590,18 @@ impl Session<'_> {
     }
     /// LOGON (Bolt 5.1+).
     fn logon(&mut self, extra: Map) -> Result<Value, Failure> {
-        self.authenticate(extra)?;
-        self.authenticated = true;
-        self.state = State::Ready;
+        let auth = self.authenticate(extra)?;
+        self.phase = SessionPhase::Ready(auth);
         Ok(success([]))
     }
     /// LOGOFF (Bolt 5.1+): back to waiting for a LOGON.
     fn logoff(&mut self) -> Value {
-        self.authenticated = false;
-        self.identity = None;
-        self.grants_seen = None;
-        self.state = State::Authentication;
+        self.phase = SessionPhase::Authentication;
         success([])
     }
     /// RESET: drops any unsent result and clears a failure.
     fn reset(&mut self) -> Value {
-        self.transaction = None;
-        self.pending_result = None;
-        self.state = State::Ready;
+        self.phase.reset();
         success([])
     }
     /// Shared authorization and existence checks; ROUTE reveals no more than
@@ -417,9 +609,9 @@ impl Session<'_> {
     fn database(&self, requested: Option<&str>) -> Result<String, Failure> {
         let name = self.registry.name(requested)?;
         if !self
-            .identity
-            .as_ref()
-            .is_some_and(|id| id.permits_read(name))
+            .phase
+            .auth()
+            .is_some_and(|auth| auth.identity.permits_read(name))
         {
             return Err(Failure::new(
                 crate::error::FORBIDDEN,
@@ -448,11 +640,9 @@ impl Session<'_> {
         let db = match self.registry.name(requested)? {
             "system" => "system".to_owned(),
             name => {
-                if !self
-                    .identity
-                    .as_ref()
-                    .is_some_and(|id| id.permits_read(name) || id.permits_write(name))
-                {
+                if !self.phase.auth().is_some_and(|auth| {
+                    auth.identity.permits_read(name) || auth.identity.permits_write(name)
+                }) {
                     return Err(Failure::new(
                         crate::error::FORBIDDEN,
                         format!("access to database {name:?} is forbidden"),
@@ -503,25 +693,25 @@ impl Session<'_> {
             return Ok(());
         };
         let stamp = stamp?;
-        if self.grants_seen.as_ref() == Some(&stamp) {
+        let auth = self.phase.auth_mut().ok_or_else(Failure::invalid)?;
+        if auth.grants_seen.as_ref() == Some(&stamp) {
             return Ok(());
         }
-        let identity = self.identity.as_mut().ok_or_else(Failure::invalid)?;
-        let current = self.auth.refresh(identity).map_err(|_| {
+        let current = self.auth.refresh(&auth.identity).map_err(|_| {
             Failure::new(
                 crate::error::FORBIDDEN,
                 "this connection's privileges could not be verified",
             )
         })?;
-        self.grants_seen = Some(stamp);
+        auth.grants_seen = Some(stamp);
         match current {
             Some(current) => {
-                *identity = current;
+                auth.identity = current;
                 Ok(())
             }
             None => {
                 // Fail closed for everything that follows on this connection.
-                identity.grants.clear();
+                auth.identity.grants.clear();
                 Err(Failure::new(
                     crate::error::FORBIDDEN,
                     "this connection's account no longer exists",
@@ -549,9 +739,9 @@ impl Session<'_> {
                 "read_only",
             ))
         } else if !self
-            .identity
-            .as_ref()
-            .is_some_and(|id| id.permits_write(db))
+            .phase
+            .auth()
+            .is_some_and(|auth| auth.identity.permits_write(db))
         {
             Some((
                 crate::error::FORBIDDEN,
@@ -573,9 +763,9 @@ impl Session<'_> {
             "event=bolt_write_refused connection_id={} db={:?} user={:?} reason={reason}",
             self.id,
             crate::error::escape(db),
-            self.identity
-                .as_ref()
-                .map(|id| crate::error::escape(&id.principal))
+            self.phase
+                .auth()
+                .map(|auth| crate::error::escape(&auth.identity.principal))
         );
     }
     fn requested<'a>(&self, extra: &'a Map) -> Result<Option<&'a str>, Failure> {
@@ -598,7 +788,7 @@ impl Session<'_> {
         let name = self.registry.name(self.requested(extra)?)?.to_owned();
         let options = Options::parse(extra, &name, self.config)?;
         self.refresh_grants()?;
-        let identity = self.identity.as_ref().ok_or_else(Failure::invalid)?;
+        let identity = &self.phase.auth().ok_or_else(Failure::invalid)?.identity;
         if !identity.permits_read(&name) && !identity.permits_write(&name) {
             return Err(Failure::new(
                 crate::error::FORBIDDEN,
@@ -618,6 +808,7 @@ impl Session<'_> {
             tx_limits.busy_timeout.min(options.timeout),
         )?;
         let deadline = now + options.timeout;
+        let identity = &self.phase.auth().ok_or_else(Failure::invalid)?.identity;
         let snapshot = options.concurrency.start_snapshot(
             self.registry,
             self.config,
@@ -626,112 +817,107 @@ impl Session<'_> {
             begun,
             deadline,
         )?;
-        self.transaction = Some(Transaction {
+        let tx = Transaction {
             snapshot,
             db: name,
             read_only: options.read_only,
             concurrency: options.concurrency,
             compact_summary: options.compact_summary,
-            forms: Vec::new(),
             bytes: 0,
             queried: false,
             summary_reads: false,
             mode_set: writer_at_begin,
-            cypher_forms: Vec::new(),
             server_statement: false,
-            pending: crate::reads::Reads::default(),
             deadline,
             idle_deadline: Instant::now() + tx_limits.tx_idle_timeout,
-        });
-        if self
-            .transaction
-            .as_ref()
-            .is_some_and(|t| Instant::now() >= t.deadline)
-        {
-            self.transaction = None;
+        };
+        if Instant::now() >= tx.deadline {
             return Err(write::timeout());
         }
-        self.state = State::TxReady;
+        self.phase.enter_tx(tx)?;
         Ok(success([]))
     }
     fn end(&mut self, commit: bool) -> Result<Value, Failure> {
-        let transaction = self.transaction.take().ok_or_else(Failure::invalid)?;
-        self.state = State::Ready;
+        let transaction = self.phase.take_tx_to_ready()?;
         if !commit {
             return Ok(success([]));
         }
         let db = transaction.db;
         let read = self
-            .identity
-            .as_ref()
-            .is_some_and(|id| id.permits_read(&db));
-        let forms = transaction.forms;
+            .phase
+            .auth()
+            .is_some_and(|auth| auth.identity.permits_read(&db));
         let deadline = transaction.deadline;
-        if let Snapshot::Write(mut tx, _slot) = transaction.snapshot {
-            if forms.is_empty() {
-                let txid = tx.snapshot_tx().0;
-                return Ok(success([
-                    ("db", Value::String(db.clone())),
-                    ("type", Value::String("r".into())),
-                    ("bookmark", Value::String(format!("kala:{db}:{txid}"))),
-                ]));
-            }
-            tx.with(|t| t.set_deadline(deadline));
-            let (world, result) =
-                if transaction.concurrency == crate::transaction::ConcurrencyMode::Optimistic {
-                    self.registry.group_commit(&db, *tx, deadline, read)?
-                } else {
-                    tx.commit()
-                };
-            let result = result.map_err(|e| {
-                self.log_refused(&db, "conflict");
-                write::commit_error(&world, e, &forms, read)
-            })?;
-            write::log_commit(
-                self.id,
-                self.identity.as_ref().map(|id| id.principal.as_str()),
-                &db,
-                &result,
-                forms.len(),
-            );
-            let mut summary = write::Summary::new(self.config.max_message_bytes)
-                .with_compact(transaction.compact_summary);
-            let completed: Vec<_> = forms
-                .into_iter()
-                .map(|form| {
-                    let report = form.clone().complete(&result);
-                    StagedWrite {
-                        ops: report.ops,
-                        ..form
-                    }
-                })
-                .collect();
-            summary.add(&world, &result, &completed, read);
-            self.registry.committed(&db, world);
-            for index in transaction.cypher_forms {
-                summary.operations(index + 1, &completed[index].ops);
-            }
-            Ok(Value::Structure(
-                0x70,
-                vec![Value::Map(summary.metadata(
+        match transaction.snapshot {
+            Snapshot::Write {
+                mut tx,
+                forms,
+                cypher_forms,
+                ..
+            } => {
+                if forms.is_empty() {
+                    let txid = tx.snapshot_tx().0;
+                    return Ok(success([
+                        ("db", Value::String(db.clone())),
+                        ("type", Value::String("r".into())),
+                        ("bookmark", Value::String(format!("kala:{db}:{txid}"))),
+                    ]));
+                }
+                tx.with(|t| t.set_deadline(deadline));
+                let (world, result) =
+                    if transaction.concurrency == crate::transaction::ConcurrencyMode::Optimistic {
+                        self.registry.group_commit(&db, *tx, deadline, read)?
+                    } else {
+                        tx.commit()
+                    };
+                let result = result.map_err(|e| {
+                    self.log_refused(&db, "conflict");
+                    write::commit_error(&world, e, &forms, read)
+                })?;
+                write::log_commit(
+                    self.id,
+                    self.phase
+                        .auth()
+                        .map(|auth| auth.identity.principal.as_str()),
                     &db,
-                    transaction.summary_reads,
-                    self.config.max_message_bytes,
-                    self.config.max_depth,
-                ))],
-            ))
-        } else {
-            let Snapshot::Read(world) = transaction.snapshot else {
-                unreachable!()
-            };
-            Ok(success([
+                    &result,
+                    forms.len(),
+                );
+                let mut summary = write::Summary::new(self.config.max_message_bytes)
+                    .with_compact(transaction.compact_summary);
+                let completed: Vec<_> = forms
+                    .into_iter()
+                    .map(|form| {
+                        let report = form.clone().complete(&result);
+                        StagedWrite {
+                            ops: report.ops,
+                            ..form
+                        }
+                    })
+                    .collect();
+                summary.add(&world, &result, &completed, read);
+                self.registry.committed(&db, world);
+                for index in cypher_forms {
+                    summary.operations(index + 1, &completed[index].ops);
+                }
+                Ok(Value::Structure(
+                    0x70,
+                    vec![Value::Map(summary.metadata(
+                        &db,
+                        transaction.summary_reads,
+                        self.config.max_message_bytes,
+                        self.config.max_depth,
+                    ))],
+                ))
+            }
+            Snapshot::Read { world, .. } => Ok(success([
                 ("db", Value::String(db.clone())),
                 ("type", Value::String("r".into())),
                 (
                     "bookmark",
                     Value::String(format!("kala:{db}:{}", world.latest_tx().0)),
                 ),
-            ]))
+            ])),
         }
     }
     /// Classify once through kala-lang, after database authorization.
@@ -743,7 +929,7 @@ impl Session<'_> {
         stop: &AtomicBool,
     ) -> Result<Value, Failure> {
         let requested = self.requested(extra)?;
-        let name = if let Some(tx) = &self.transaction {
+        let name = if let Some(tx) = self.phase.tx() {
             if requested.is_some_and(|name| name != tx.db) {
                 return Err(Failure::new(
                     INVALID,
@@ -761,7 +947,7 @@ impl Session<'_> {
                 "pessimistic concurrency requires BEGIN metadata",
             ));
         }
-        let identity = self.identity.as_ref().ok_or_else(Failure::invalid)?;
+        let identity = &self.phase.auth().ok_or_else(Failure::invalid)?.identity;
         let read = identity.permits_read(&name);
         let write_grant = identity.permits_write(&name);
         let system = name == "system";
@@ -791,15 +977,19 @@ impl Session<'_> {
         };
         let started = Instant::now();
         let deadline = self
-            .transaction
-            .as_ref()
+            .phase
+            .tx()
             .map_or(started + options.timeout, |tx| tx.deadline);
         let result = match statement {
             kala_lang::Statement::Concurrency(mode) => {
                 self.allow_write_run(&name, &options)?;
-                let tx = self.transaction.as_mut().ok_or_else(|| Failure::new(INVALID,
-                    "use BEGIN metadata or put SET CONCURRENCY_MODE first in an explicit transaction"))?;
-                if tx.mode_set || tx.queried || tx.server_statement || !tx.forms.is_empty() {
+                let tx = self.phase.tx_mut().ok_or_else(|| {
+                    Failure::new(
+                        INVALID,
+                        "use BEGIN metadata or put SET CONCURRENCY_MODE first in an explicit transaction",
+                    )
+                })?;
+                if tx.mode_set || tx.queried || tx.server_statement || tx.has_forms() {
                     return Err(Failure::new(
                         INVALID,
                         "concurrency is allowed only in the first statement of a transaction",
@@ -829,11 +1019,7 @@ impl Session<'_> {
                     .inspect_err(|failure| self.log_refused(&name, refusal_reason(failure)))?
             }
             kala_lang::Statement::Server(statement) => {
-                if self
-                    .transaction
-                    .as_ref()
-                    .is_some_and(|tx| !tx.forms.is_empty())
-                {
+                if self.phase.tx().is_some_and(Transaction::has_forms) {
                     return Err(Failure::new(
                         INVALID,
                         "server statements cannot run inside a write transaction",
@@ -848,10 +1034,10 @@ impl Session<'_> {
                         "read privilege is required",
                     ));
                 }
-                let identity = self.identity.as_ref().ok_or_else(Failure::invalid)?;
-                if let Some(tx) = &mut self.transaction {
+                if let Some(tx) = self.phase.tx_mut() {
                     tx.server_statement = true;
                 }
+                let identity = &self.phase.auth().ok_or_else(Failure::invalid)?.identity;
                 let output = query::until(deadline, |deadline| {
                     let rows = crate::metadata::rows(
                         &statement.request,
@@ -885,13 +1071,14 @@ impl Session<'_> {
                     "event=bolt_query_started connection_id={} db={name}",
                     self.id
                 );
-                let output = if let Some(tx) = &mut self.transaction {
+                let message_limits = self.config.message_limits();
+                let output = if let Some(tx) = self.phase.tx_mut() {
                     let output = query::run(
                         tx.read_view()?,
                         text,
                         params,
                         stop,
-                        self.config.message_limits(),
+                        message_limits,
                         deadline,
                     )?;
                     tx.record(&output.reads, true);
@@ -902,14 +1089,7 @@ impl Session<'_> {
                         options.bookmark,
                         self.config.busy_timeout.min(options.timeout),
                     )?;
-                    query::run(
-                        &world,
-                        text,
-                        params,
-                        stop,
-                        self.config.message_limits(),
-                        deadline,
-                    )?
+                    query::run(&world, text, params, stop, message_limits, deadline)?
                 };
                 logln!(
                     "event=bolt_query_completed connection_id={} rows={}",
@@ -920,21 +1100,15 @@ impl Session<'_> {
             }
         };
         if self
-            .transaction
-            .as_ref()
+            .phase
+            .tx()
             .is_some_and(|t| Instant::now() >= t.deadline)
         {
-            self.transaction = None;
             return Err(write::timeout());
         }
         let pending_result = PendingResult::new(result, name, started);
         let header = pending_result.header();
-        self.pending_result = Some(pending_result);
-        self.state = if self.transaction.is_some() {
-            State::TxStreaming
-        } else {
-            State::Streaming
-        };
+        self.phase.enter_stream(pending_result)?;
         Ok(header)
     }
     fn allow_write_run(
@@ -942,13 +1116,10 @@ impl Session<'_> {
         db: &str,
         options: &Options,
     ) -> Result<write::Privileges, Failure> {
-        if self.transaction.is_none() {
+        if self.phase.tx().is_none() {
             self.refresh_grants()?;
         }
-        let mode = self
-            .transaction
-            .as_ref()
-            .map_or(options.read_only, |tx| tx.read_only);
+        let mode = self.phase.tx().map_or(options.read_only, |tx| tx.read_only);
         self.write_allowed(db, mode)?;
         if self.config.max_message_bytes < 1024 || self.config.max_depth < 8 {
             return Err(Failure::new(
@@ -956,17 +1127,13 @@ impl Session<'_> {
                 "writes require a message limit of at least 1024 bytes and depth 8",
             ));
         }
-        if self
-            .transaction
-            .as_ref()
-            .is_some_and(|tx| tx.server_statement)
-        {
+        if self.phase.tx().is_some_and(|tx| tx.server_statement) {
             return Err(Failure::new(
                 INVALID,
                 "server statements and writes cannot share a transaction",
             ));
         }
-        let identity = self.identity.as_ref().ok_or_else(Failure::invalid)?;
+        let identity = &self.phase.auth().ok_or_else(Failure::invalid)?.identity;
         Ok(write::Privileges {
             read: identity.permits_read(db),
             admin: identity.permits_admin(db),
@@ -979,18 +1146,18 @@ impl Session<'_> {
         deadline: Instant,
     ) -> Result<write::execute::Execution<'a>, Failure> {
         let privileges = self.allow_write_run(db, options)?;
-        let identity = self.identity.as_ref().ok_or_else(Failure::invalid)?;
+        let (auth, transaction) = self.phase.auth_and_tx_mut()?;
         Ok(write::execute::Execution {
             db,
             registry: self.registry,
             config: self.config,
             options,
-            transaction: self.transaction.as_mut(),
+            transaction,
             privileges,
             deadline,
             connection_id: self.id,
-            principal: &identity.principal,
-            host: &identity.host,
+            principal: &auth.identity.principal,
+            host: &auth.identity.host,
         })
     }
     /// PULL, or DISCARD (`discard`): sends or drops the next `n` rows (-1 =
@@ -1007,35 +1174,33 @@ impl Session<'_> {
                 Failure::new(INVALID, "only the last result (qid 0 or -1) is available").into(),
             );
         }
-        let mut result = self.pending_result.take().ok_or_else(Failure::invalid)?;
-        let deadline = self
-            .transaction
-            .as_ref()
-            .map_or(Instant::now() + self.config.write_timeout, |tx| {
-                tx.deadline.min(Instant::now() + self.config.write_timeout)
+        let write_timeout = self.config.write_timeout;
+        let has_more = {
+            let (result, mut tx) = self.phase.stream_parts_mut()?;
+            let now = Instant::now();
+            let deadline = tx.as_deref().map_or(now + write_timeout, |tx| {
+                tx.deadline.min(now + write_timeout)
             });
-        for (bytes, exposes) in result.take_rows(n) {
-            if !discard
-                && exposes
-                && let Some(tx) = &mut self.transaction
-            {
-                tx.written()
-                    .ok_or_else(Failure::invalid)?
-                    .with(|t| t.set_ids_exposed(true));
+            for (bytes, exposes) in result.take_rows(n) {
+                if !discard
+                    && exposes
+                    && let Some(tx) = tx.as_deref_mut()
+                {
+                    tx.written()
+                        .ok_or_else(Failure::invalid)?
+                        .with(|t| t.set_ids_exposed(true));
+                }
+                if !discard {
+                    chunk::write_message(stream, &bytes, deadline)
+                        .map_err(RequestError::Transport)?;
+                }
             }
-            if !discard {
-                chunk::write_message(stream, &bytes, deadline).map_err(RequestError::Transport)?;
-            }
-        }
-        if result.has_more() {
-            self.pending_result = Some(result);
+            result.has_more()
+        };
+        if has_more {
             Ok(success([("has_more", Value::Bool(true))]))
         } else {
-            self.state = if self.transaction.is_some() {
-                State::TxReady
-            } else {
-                State::Ready
-            };
+            let result = self.phase.finish_stream()?;
             Ok(result.finish())
         }
     }

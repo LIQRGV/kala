@@ -116,7 +116,7 @@ impl<'a> Execution<'a> {
         let deadline = ctx.deadline;
         let fields = statement.fields();
         let rw = statement.has_reading_part() || !fields.is_empty();
-        let prior = transaction.as_ref().map_or(0, |tx| tx.forms.len());
+        let prior = transaction.as_ref().map_or(0, |tx| tx.form_count());
         let write_limits = ctx.config.write_limits();
         let message_limits = ctx.config.message_limits();
         write::admit_needs(
@@ -199,8 +199,7 @@ impl<'a> Execution<'a> {
             } else {
                 "w"
             };
-            tx.cypher_forms.push(tx.forms.len());
-            tx.forms.push(staged);
+            tx.push_form(staged, true);
             Ok(RunResult::typed(output, kind))
         } else {
             // Where the reading part runs. A write never replays the log to
@@ -415,7 +414,7 @@ impl<'a> Execution<'a> {
             for (index, template) in templates.iter().enumerate() {
                 write::admit(
                     template.prototype(),
-                    tx.forms.len() + index,
+                    tx.form_count() + index,
                     write_limits.max_transaction_forms,
                     tx.mode_set,
                     held,
@@ -453,7 +452,7 @@ impl<'a> Execution<'a> {
                         max_depth,
                     )
                 })?;
-                tx.forms.push(staged);
+                tx.push_form(staged, false);
             }
             tx.bytes = write_limits.max_transaction_bytes - remaining;
             let kind = if tx.summary_reads {
