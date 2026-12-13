@@ -104,6 +104,42 @@ impl std::fmt::Debug for Hook {
         f.write_str("Hook")
     }
 }
+impl ServerConfig {
+    pub(crate) fn message_limits(&self) -> crate::config::MessageLimits {
+        crate::config::MessageLimits {
+            max_message_bytes: self.max_message_bytes,
+            max_depth: self.max_depth,
+        }
+    }
+
+    pub(crate) fn write_limits(&self) -> crate::config::WriteLimits {
+        crate::config::WriteLimits {
+            max_transaction_forms: self.max_transaction_forms,
+            max_transaction_bytes: self.max_transaction_bytes,
+            max_write_primitives: self.max_write_primitives,
+            max_write_rows: self.max_write_rows,
+        }
+    }
+
+    pub(crate) fn tx_limits(&self) -> crate::config::TxLimits {
+        crate::config::TxLimits {
+            max_write_transactions: self.max_write_transactions,
+            busy_timeout: self.busy_timeout,
+            tx_timeout: self.tx_timeout,
+            tx_idle_timeout: self.tx_idle_timeout,
+        }
+    }
+
+    pub(crate) fn checkpoint_policy(&self) -> crate::config::CheckpointPolicy {
+        crate::config::CheckpointPolicy {
+            log_size: self.checkpoint_log_size,
+            interval: self.checkpoint_interval,
+            delta_percent: self.checkpoint_delta_percent,
+            on_shutdown: self.checkpoint_on_shutdown,
+        }
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -395,7 +431,12 @@ impl Server {
     /// join the bounded client threads. No detached connections survive return.
     pub fn run(mut self, shutdown: Arc<AtomicBool>) -> io::Result<()> {
         let checkpoints = (!self.config.read_only && self.registry.serves_system())
-            .then(|| crate::checkpoints::Worker::start(self.registry.clone(), &self.config))
+            .then(|| {
+                crate::checkpoints::Worker::start(
+                    self.registry.clone(),
+                    self.config.checkpoint_policy(),
+                )
+            })
             .transpose()?;
         let standby = self
             .standby

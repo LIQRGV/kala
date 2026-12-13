@@ -1,7 +1,20 @@
 //! The indexes: their key-value types, how a committed entry is written
 //! into them ([`World::index_entry`]) and the seeks every read is built from.
 
-use super::*;
+use super::ids::StagedIds;
+use super::meter::Work;
+use super::{AttrCounts, AttrStats, FactDef, Mark, Op, TxId, World};
+use crate::error::Error;
+use crate::id::{AttrId, EntityId, IdError};
+use crate::key::{self, ValueRef};
+use crate::schema::AttrDef;
+use crate::store::{CountMap, OrderedKv, OrderedMap, PrefixVec};
+use crate::tick::{Precision, Tick};
+use crate::value::{Value, ValueType, fold_for_search};
+use crate::value_table::{ContentHash, ValueTable, fnv1a64};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ops::Bound;
 
 /// An `E`-layout index with its value references resolved, and the stored
 /// keys that couldn't be (see [`World::resolved_e_index`]).

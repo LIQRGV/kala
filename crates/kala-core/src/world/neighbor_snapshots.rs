@@ -1,6 +1,15 @@
 //! Optional per-handle snapshots of one adjacency list at selected story ticks.
-use super::*;
-use std::collections::BTreeSet;
+use super::index::{LatestIndex, holds, holds_latest, under};
+use super::meter::{MeteredView, Work};
+use super::view::View;
+use super::{Direction, Op, TxId, World};
+use crate::error::Error;
+use crate::id::{AttrId, EntityId};
+use crate::key;
+use crate::tick::Tick;
+use crate::value::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 /// Event keys a timeline may add after it is built. Corrections to new dates
 /// add one key each and none is ever removed, so past this allowance the
@@ -602,7 +611,12 @@ impl<'w> MeteredView<'w> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Timeline;
+    use crate::id::{EntityId, NodeTypeId};
+    use crate::schema::{AttrDef, Cardinality, Kind, Schema};
+    use crate::tick::Tick;
+    use crate::value::{Value, ValueType};
+    use crate::world::{Correction, Direction, Op, TxId, World};
 
     #[test]
     fn corrections_patch_prepared_reads_and_repreparation_discards_old_dates() {

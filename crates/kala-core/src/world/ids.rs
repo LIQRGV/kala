@@ -1,6 +1,14 @@
 //! Identity: node types, entities, handles and interned edges.
 
-use super::*;
+use super::catalog::Catalog;
+use super::meter::Work;
+use super::{TxId, World};
+use crate::error::Error;
+use crate::id::{AttrId, EdgeId, EntityId, NodeTypeId};
+use crate::schema::RefDirection;
+use crate::store::PrefixVec;
+use crate::value_table::ValueTable;
+use std::collections::{HashMap, HashSet};
 
 /// One declared node type and its sequence counter.
 #[derive(Debug, Clone, borsh::BorshSerialize, borsh::BorshDeserialize)]
@@ -396,7 +404,7 @@ impl Catalog {
 
 impl World {
     /// Whether the entity or edge `id` is defined at the latest canon (its
-    /// `DEFINE` is committed). Same as [`View::is_defined`] on
+    /// `DEFINE` is committed). Same as [`View::is_defined`](crate::View::is_defined) on
     /// `at_canon(latest_tx())`. Constant time: sequences are assigned without
     /// gaps, so no walk over the type's entities is needed.
     pub fn is_defined(&self, id: EntityId) -> bool {
@@ -425,7 +433,7 @@ impl World {
     /// The sequence number is the next one for that type, starting at 1.
     /// Handles are exact strings, unique across the whole world (not per
     /// type) and permanent. One auto-committed transaction (see
-    /// [`Txn::create_entity`]): it advances the tx by one. A failed create
+    /// [`Txn::create_entity`](crate::Txn::create_entity)): it advances the tx by one. A failed create
     /// changes nothing.
     pub fn create_entity(
         &mut self,

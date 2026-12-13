@@ -1,7 +1,13 @@
 //! [`OwnedTxn`]: a write transaction that owns its world handle, so it can
 //! be kept in a struct and borrowed again for each call.
 
-use super::*;
+use super::concurrency::Concurrency;
+use super::ids::NodeType;
+use super::txn::{CommitResult, Txn, TxnState};
+use super::write_gate::WriteGate;
+use super::{TxId, World};
+use crate::error::Error;
+use crate::log::{self, EntryBody, EntryId, LogEntry, WriterLock};
 
 /// Private world at completion and the result for its transaction.
 pub type OwnedCommit = (World, Result<CommitResult, Error>);
@@ -91,7 +97,7 @@ impl World {
         self.writable()?;
         let held = self.lock_and_catch_up()?;
         let mut owned = self.own_transaction();
-        owned.state.track &= held.is_none();
+        owned.state.tracking.track &= held.is_none();
         owned.state.held = held;
         Ok(owned)
     }
@@ -173,7 +179,7 @@ impl OwnedTxn {
         // has no schema edits for its drop to restore.
         std::mem::swap(&mut txn.s, &mut self.state);
         drop(txn);
-        if let Some(schema) = &mut self.state.schema_before {
+        if let Some(schema) = &mut self.state.schema.schema_before {
             schema.park(&mut self.world.catalog, &mut self.parked_types);
         }
         out
@@ -202,7 +208,9 @@ impl OwnedTxn {
         if self.state.poisoned {
             return Err(Error::TransactionAborted);
         }
-        if self.state.order.is_empty() && self.state.current_tick() == self.world.latest_tick() {
+        if self.state.staging.order.is_empty()
+            && self.state.current_tick() == self.world.latest_tick()
+        {
             return Ok(&self.world);
         }
         if self.view.is_none() {
@@ -213,7 +221,7 @@ impl OwnedTxn {
             }));
         }
         let view = self.view.as_mut().expect("initialized above");
-        for entry in &self.state.order[view.applied..] {
+        for entry in &self.state.staging.order[view.applied..] {
             self.state.check_deadline()?;
             let id = view.world.journal.next_entry();
             self.state
@@ -284,9 +292,9 @@ impl OwnedTxn {
         if !(2..=Self::MAX_GROUP_SIZE).contains(&transactions.len())
             || transactions.iter().any(|tx| {
                 tx.state.held.is_some()
-                    || tx.state.order.is_empty()
+                    || tx.state.staging.order.is_empty()
                     || tx.world.journal.log.is_none()
-                    || tx.state.concurrency != Concurrency::Optimistic
+                    || tx.state.tracking.concurrency != Concurrency::Optimistic
             })
         {
             return serial(transactions);
@@ -363,7 +371,7 @@ fn resume<'w>(
     stand_in: TxnState,
 ) -> Txn<'w> {
     let mut s = std::mem::replace(state, stand_in);
-    if let Some(schema) = &mut s.schema_before {
+    if let Some(schema) = &mut s.schema.schema_before {
         schema.resume(&mut world.catalog, parked_types);
     }
     Txn { world, s }

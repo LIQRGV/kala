@@ -290,6 +290,35 @@ fn fact_failure(tx: &Txn<'_>, subject: EntityId, error: crate::Error) -> Failure
     }
 }
 
+/// Parameters for [`occupant`].
+struct OccupantQuery<'a> {
+    subject: EntityId,
+    attr: &'a str,
+    stored: &'a Value,
+    shown: &'a Value,
+    tick: Tick,
+}
+
+/// Parameters for [`stage_set`].
+struct SetWrite<'a> {
+    entity: EntityId,
+    attr: &'a str,
+    values: &'a [Value],
+    at: Option<Tick>,
+    precision: Precision,
+}
+
+/// Parameters for [`Stager::fact`].
+#[derive(Clone, Debug)]
+pub struct FactWrite<'a> {
+    pub entity: EntityId,
+    pub attr: &'a str,
+    pub value: Value,
+    pub op: Op,
+    pub at: Option<Tick>,
+    pub precision: Precision,
+}
+
 /// What holds `(subject, attr, stored)` at exactly `tick`, to explain a
 /// same-tick conflict; `shown` is the value as the author wrote it.
 ///
@@ -300,12 +329,15 @@ fn fact_failure(tx: &Txn<'_>, subject: EntityId, error: crate::Error) -> Failure
 fn occupant(
     tx: &Txn<'_>,
     state: &FormState,
-    subject: EntityId,
-    attr: &str,
-    stored: &Value,
-    shown: &Value,
-    tick: Tick,
+    query: OccupantQuery<'_>,
 ) -> Result<Option<Occupant>, Failure> {
+    let OccupantQuery {
+        subject,
+        attr,
+        stored,
+        shown,
+        tick,
+    } = query;
     let found = match tx.entry_at_tick(subject, attr, stored, tick, &state.read_meter) {
         Ok(found) => found,
         Err(crate::Error::WorkInterrupted {
@@ -511,17 +543,15 @@ impl Stager {
     }
 
     /// Assert or retract a fact through the transaction's inference policy.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fact(
-        &mut self,
-        tx: &mut Txn<'_>,
-        entity: EntityId,
-        attr: &str,
-        value: Value,
-        op: Op,
-        at: Option<Tick>,
-        precision: Precision,
-    ) -> Result<usize, WriteError> {
+    pub fn fact(&mut self, tx: &mut Txn<'_>, write: FactWrite<'_>) -> Result<usize, WriteError> {
+        let FactWrite {
+            entity,
+            attr,
+            value,
+            op,
+            at,
+            precision,
+        } = write;
         let kind = match op {
             Op::Assert => "assert",
             Op::Retract => "retract",
@@ -538,7 +568,17 @@ impl Stager {
                 // holds the tick and how to correct it. (A text form's
                 // plain `:assert` / `:retract` keeps its short message.)
                 Err(crate::Error::SameTickConflict { .. }) if state.bounded_statement => {
-                    let occupant = occupant(tx, state, entity, attr, &value, &value, tick)?;
+                    let occupant = occupant(
+                        tx,
+                        state,
+                        OccupantQuery {
+                            subject: entity,
+                            attr,
+                            stored: &value,
+                            shown: &value,
+                            tick,
+                        },
+                    )?;
                     return Err(Failure::SameTick(Box::new(SameTick {
                         subject: label(tx, entity),
                         attr: attr.to_owned(),
@@ -624,7 +664,17 @@ impl Stager {
             values
         };
         self.apply(tx, "set", |tx, state| {
-            stage_set(tx, entity, attr, values, at, precision, state)
+            stage_set(
+                tx,
+                state,
+                SetWrite {
+                    entity,
+                    attr,
+                    values,
+                    at,
+                    precision,
+                },
+            )
         })
         .map(|_| ())
     }
@@ -811,13 +861,16 @@ fn widened(tx: &Txn<'_>, attr: &str, value: Value) -> Value {
 
 fn stage_set(
     tx: &mut Txn<'_>,
-    entity: EntityId,
-    attr: &str,
-    values: &[Value],
-    at: Option<Tick>,
-    precision: Precision,
     state: &mut FormState,
+    write: SetWrite<'_>,
 ) -> Result<Effect, Failure> {
+    let SetWrite {
+        entity,
+        attr,
+        values,
+        at,
+        precision,
+    } = write;
     if values.len() > MAX_SET_VALUES {
         return Err(if state.bounded_statement {
             Failure::SetValueCount
@@ -954,8 +1007,17 @@ fn stage_set(
         match result {
             Ok(r) => changed += r.changed,
             Err(crate::Error::SameTickConflict { .. }) => {
-                let occupant =
-                    occupant(tx, state, subject, stored_attr, &stored_value, &value, tick)?;
+                let occupant = occupant(
+                    tx,
+                    state,
+                    OccupantQuery {
+                        subject,
+                        attr: stored_attr,
+                        stored: &stored_value,
+                        shown: &value,
+                        tick,
+                    },
+                )?;
                 return Err(Failure::SameTick(Box::new(SameTick {
                     subject: label(tx, entity),
                     attr: attr.to_owned(),

@@ -1,6 +1,13 @@
 //! Interval candidates for successive edits to directed cardinality-one sides.
-use super::*;
-use std::collections::BTreeSet;
+use super::WarningScope;
+use crate::id::{AttrId, EntityId};
+use crate::key;
+use crate::overlap::{Interval, Overlap, Side, Warnings, value_intervals};
+use crate::tick::Tick;
+use crate::value::{Value, ValueType};
+use crate::world::{Change, TxId, World};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 /// The intervals of one `(entity, attr)` forward side at the handle's
 /// latest canon.

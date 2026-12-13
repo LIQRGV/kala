@@ -25,11 +25,11 @@ fn cumulative_summary_details_are_bounded_before_final_encoding() {
         summary.add(&world, &result, &[], true);
         let optional = Value::Map(
             [
-                ("entries".into(), ids(&summary.entries)),
-                ("ids".into(), Value::List(summary.mapping.clone())),
+                ("entries".into(), ids(summary.entries())),
+                ("ids".into(), Value::List(summary.mapping().to_vec())),
                 (
                     "notifications".into(),
-                    Value::List(summary.notifications.clone()),
+                    Value::List(summary.notifications().to_vec()),
                 ),
             ]
             .into(),

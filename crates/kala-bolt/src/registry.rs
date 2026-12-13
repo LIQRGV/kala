@@ -1134,11 +1134,7 @@ mod tests {
             (Error::DuplicateHandle("greg".into()), false),
             (Error::UnknownAttribute("nope".into()), false),
         ] {
-            assert_eq!(
-                crate::write::leaves_handle_unusable(&error),
-                lost,
-                "{error:?}"
-            );
+            assert_eq!(error.is_fatal_to_handle(), lost, "{error:?}");
             let (_dir, registry) = registry();
             let busy = Duration::from_secs(1);
             let failed = registry.write("varrow", busy, 0, |_| -> Result<(), Failure> {

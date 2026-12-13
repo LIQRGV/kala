@@ -62,10 +62,11 @@ impl Options {
                 }
             }
         }
+        let tx_limits = config.tx_limits();
         let timeout = match extra.get("tx_timeout") {
-            None | Some(Value::Integer(0)) => config.tx_timeout,
+            None | Some(Value::Integer(0)) => tx_limits.tx_timeout,
             Some(Value::Integer(ms)) if *ms > 0 => {
-                config.tx_timeout.min(Duration::from_millis(*ms as u64))
+                tx_limits.tx_timeout.min(Duration::from_millis(*ms as u64))
             }
             _ => return Err(Failure::invalid()),
         };
@@ -127,12 +128,19 @@ fn bookmark_tx(bookmark: &str, db: &str) -> Result<Option<u64>, Failure> {
 /// What an explicit transaction reads and, once it writes, stages into.
 pub(crate) enum Snapshot {
     /// The registry's shared read snapshot, pinned when the transaction
-    /// began. An ordinary transaction starts here, and one
-    /// that never writes stays here: it costs no replay and no slot.
-    Read(Arc<World>),
-    /// A private writable handle and its slot under the write-transaction
-    /// cap, opened at the first write or by the mode at BEGIN.
-    Write(Box<OwnedTxn>, WriteSlot),
+    /// began, with reads accumulated before a write handle opens.
+    /// An ordinary transaction starts here, and one that never writes
+    /// stays here: it costs no replay and no slot.
+    Read { world: Arc<World>, pending: Reads },
+    /// A private writable handle, its slot under the write-transaction cap,
+    /// and its staged forms, opened at the first write or by the mode at BEGIN.
+    Write {
+        tx: Box<OwnedTxn>,
+        _slot: WriteSlot,
+        forms: Vec<StagedWrite>,
+        /// Indexes into `forms` for which the per-operation report goes in the summary.
+        cypher_forms: Vec<usize>,
+    },
 }
 pub(crate) struct Transaction {
     pub snapshot: Snapshot,
@@ -141,18 +149,12 @@ pub(crate) struct Transaction {
     /// The selected mode; applied to a writer when it opens.
     pub concurrency: ConcurrencyMode,
     pub compact_summary: bool,
-    pub forms: Vec<StagedWrite>,
     pub bytes: usize,
     pub queried: bool,
     /// The summary type includes reads for a query, a read pipeline or RETURN.
     pub summary_reads: bool,
     pub mode_set: bool,
-    /// Indexes into forms for which the per-operation report goes in the summary.
-    pub cypher_forms: Vec<usize>,
     pub server_statement: bool,
-    /// What the queries run so far depend on, kept until the writable
-    /// handle exists to record it on.
-    pub pending: Reads,
     /// The end of the transaction's total time (`--tx-timeout`, or the
     /// client's shorter `tx_timeout`). It bounds all server-side work:
     /// queries, staging, the commit and sending responses.
@@ -163,11 +165,39 @@ pub(crate) struct Transaction {
     pub idle_deadline: Instant,
 }
 impl Transaction {
+    /// The number of write forms or statements staged in this transaction.
+    pub fn form_count(&self) -> usize {
+        match &self.snapshot {
+            Snapshot::Read { .. } => 0,
+            Snapshot::Write { forms, .. } => forms.len(),
+        }
+    }
+
+    /// Whether any write forms or statements have been staged in this transaction.
+    pub fn has_forms(&self) -> bool {
+        self.form_count() > 0
+    }
+
+    /// Records a staged write form or statement on the opened write snapshot.
+    pub fn push_form(&mut self, form: StagedWrite, is_cypher: bool) {
+        if let Snapshot::Write {
+            forms,
+            cypher_forms,
+            ..
+        } = &mut self.snapshot
+        {
+            if is_cypher {
+                cypher_forms.push(forms.len());
+            }
+            forms.push(form);
+        }
+    }
+
     /// The pinned snapshot plus all changes staged by earlier statements.
     pub fn read_view(&mut self) -> Result<&World, Failure> {
         match &mut self.snapshot {
-            Snapshot::Read(world) => Ok(world),
-            Snapshot::Write(tx, _) => tx.read_view().map_err(|e| write::store_error(e, true)),
+            Snapshot::Read { world, .. } => Ok(world),
+            Snapshot::Write { tx, .. } => tx.read_view().map_err(|e| write::store_error(e, true)),
         }
     }
     /// Attach dependencies before opening a writer or directly to a live transaction.
@@ -178,24 +208,24 @@ impl Transaction {
             return;
         }
         match &mut self.snapshot {
-            Snapshot::Write(owned, _) => {
-                owned.with(|tx| {
-                    if tx.schema_changes().is_empty() {
-                        reads.note(tx);
+            Snapshot::Write { tx, .. } => {
+                tx.with(|t| {
+                    if t.schema_changes().is_empty() {
+                        reads.note(t);
                     } else {
-                        tx.note_read_all();
+                        t.note_read_all();
                     }
                 });
             }
-            Snapshot::Read(_) if !self.read_only => self.pending.merge(reads),
-            _ => {}
+            Snapshot::Read { pending, .. } if !self.read_only => pending.merge(reads),
+            Snapshot::Read { .. } => {}
         }
     }
     /// The transaction's writable handle, if it is already open.
     pub fn written(&mut self) -> Option<&mut OwnedTxn> {
         match &mut self.snapshot {
-            Snapshot::Write(tx, _) => Some(tx),
-            Snapshot::Read(_) => None,
+            Snapshot::Write { tx, .. } => Some(tx),
+            Snapshot::Read { .. } => None,
         }
     }
     /// The writable transaction, opened now if this is the first write.
@@ -219,12 +249,13 @@ impl Transaction {
         account: &str,
         admin: bool,
     ) -> Result<&mut OwnedTxn, Failure> {
-        if let Snapshot::Read(world) = &self.snapshot {
+        if let Snapshot::Read { world, pending } = &mut self.snapshot {
             let begun = Arc::clone(world);
             let pinned = begun.latest_tx();
-            let slot = registry.write_slot(config.max_write_transactions, account)?;
+            let tx_limits = config.tx_limits();
+            let slot = registry.write_slot(tx_limits.max_write_transactions, account)?;
             let remaining = self.deadline.saturating_duration_since(Instant::now());
-            let writer = registry.open_writer(&self.db, config.busy_timeout.min(remaining))?;
+            let writer = registry.open_writer(&self.db, tx_limits.busy_timeout.min(remaining))?;
             if writer.latest_tx() < pinned {
                 return Err(Failure::new(
                     write::CONFLICT,
@@ -238,15 +269,20 @@ impl Transaction {
             } else {
                 writer.into_transaction()
             };
+            let taken_pending = std::mem::take(pending);
             owned.with(|tx| {
                 tx.set_concurrency(self.concurrency.core_mode());
                 tx.set_deadline(self.deadline);
                 tx.set_schema_additions_only(!admin);
                 tx.set_start_tick(begun.latest_tick());
-                self.pending.note(tx);
+                taken_pending.note(tx);
             });
-            self.pending = Reads::default();
-            self.snapshot = Snapshot::Write(Box::new(owned), slot);
+            self.snapshot = Snapshot::Write {
+                tx: Box::new(owned),
+                _slot: slot,
+                forms: Vec::new(),
+                cypher_forms: Vec::new(),
+            };
         }
         self.written().ok_or_else(Failure::invalid)
     }

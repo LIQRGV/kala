@@ -168,7 +168,17 @@ impl Exec<'_, '_> {
             ordinal,
         } = action
         {
-            return self.bag_project(rows, vars, *distinct, order, skip, limit, *ordinal);
+            return self.bag_project(
+                rows,
+                super::bags::BagProjection {
+                    vars,
+                    distinct: *distinct,
+                    keys: order,
+                    skip,
+                    limit,
+                    ordinal: *ordinal,
+                },
+            );
         }
         if let RowAction::Group { keys, aggregates } = action {
             return self.bag_group(rows, keys, aggregates);

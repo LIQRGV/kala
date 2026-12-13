@@ -1,7 +1,14 @@
 //! Bounded reads: [`WorkMeter`] counts the index keys a read examines, and
 //! [`MeteredView`] is a [`View`] whose reads charge one.
 
-use super::*;
+use super::view::View;
+use super::{Change, Direction, Overlap, Tick, TxId, Value, World};
+use crate::error::{Error, WorkInterruptReason};
+use crate::id::{EdgeId, EntityId};
+use crate::interval::IntervalSet;
+use crate::value::ValueType;
+use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering as AtomicOrdering};
 
 /// A counter of index work, for callers that budget reads (a query
 /// executor's step budget): a [`View::metered`] view adds one per index key

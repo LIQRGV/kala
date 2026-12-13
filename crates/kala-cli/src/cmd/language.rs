@@ -25,6 +25,10 @@ impl Language {
     pub(crate) fn name(&self) -> &'static str {
         self.0.name()
     }
+    /// How write scripts in this language are split and staged.
+    pub(crate) fn write_syntax(&self) -> kala_lang::WriteSyntax {
+        self.0.write_syntax()
+    }
     /// Parses and compiles `text` against `world`. Front-end messages escape
     /// the input they echo; `main` escapes the whole line again.
     pub(crate) fn prepare(&self, world: &World, text: &str) -> Result<Prepared, CliError> {

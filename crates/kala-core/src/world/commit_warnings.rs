@@ -1,7 +1,15 @@
 //! Determine which cardinality overlaps a commit introduced or resolved.
 
 mod warning_cache;
-use super::*;
+use super::catalog::Catalog;
+use super::schema_ops::OrderedEntry;
+use super::txn::Txn;
+use super::{FactDef, World};
+use crate::id::{AttrId, EntityId};
+use crate::overlap::{Interval, Overlap, Side, Warnings};
+use crate::schema::{Cardinality, Kind, SchemaEdit};
+use crate::value::Value;
+use std::collections::BTreeMap;
 #[cfg(feature = "test-hooks")]
 pub use warning_cache::WarningCachePath;
 pub(super) use warning_cache::{WarningCache, WarningCaches};
@@ -36,10 +44,11 @@ impl Txn<'_> {
     /// Whether this transaction's staged schema edits can change overlap
     /// warnings on sides no staged fact touches.
     pub(super) fn overlap_schema_changed(&self) -> bool {
-        self.s.schema_before.as_ref().is_some_and(|before| {
+        self.s.schema.schema_before.as_ref().is_some_and(|before| {
             before.changes_overlaps(&self.world.catalog)
                 || self
                     .s
+                    .staging
                     .order
                     .iter()
                     .any(|e| matches!(e, OrderedEntry::Schema(SchemaEdit::Migration { .. })))
@@ -65,7 +74,7 @@ impl Txn<'_> {
         WarningScope::Sides(
             self.world
                 .catalog
-                .touched_side_values(self.s.entries.iter().map(|e| e.key_and_mark().0)),
+                .touched_side_values(self.s.staging.entries.iter().map(|e| e.key_and_mark().0)),
         )
     }
 }

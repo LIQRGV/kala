@@ -1,6 +1,15 @@
 //! Evidence for doctor findings at the view's pinned canon.
 
-use super::*;
+use super::View;
+use crate::id::{AttrId, EdgeId, EntityId};
+use crate::key;
+use crate::log::{EntryBody, EntryId};
+use crate::overlap::{Overlap, Side};
+use crate::tick::Tick;
+use crate::value::Value;
+use crate::world::journal::{StoredEntry, as_fact};
+use crate::world::{FactDef, Mark, Op, TxId};
+use std::collections::HashMap;
 
 impl View<'_> {
     /// The entries visible in this canon that store something at a key

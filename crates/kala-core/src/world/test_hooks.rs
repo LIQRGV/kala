@@ -2,8 +2,18 @@
 //! a world that the supported API never offers. This module is the only
 //! place in `world` gated on the feature.
 
-use super::*;
+use super::checkpoint::BaseRegistry;
+use super::commit_warnings;
+use super::index::Indexes;
+use super::journal::Journal;
+use super::meter::Work;
+use super::view::View;
+use super::{AttrCounts, Mark, Op, TxId, World};
 use crate::doctor::{IndexName, Tamper};
+use crate::error::Error;
+use crate::log::{self, LogWriter};
+use crate::store::{OrderedKv, OrderedMap};
+use std::path::Path;
 
 impl World {
     /// Successfully replayed post-genesis transactions on this handle. A newly

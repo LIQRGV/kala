@@ -3,7 +3,13 @@
 //! following a verified prefix need journal decoding and semantic replay.
 mod delta;
 mod shared;
-use super::*;
+use super::catalog::Catalog;
+use super::journal::{Journal, StoredEntry};
+use super::write_gate::WriteGate;
+use super::{CutCause, TxId, World};
+use crate::error::Error;
+use crate::log::{self, EntryBody, EntryId, LogEntry};
+use crate::store::PrefixVec;
 use borsh::{BorshDeserialize, BorshSerialize};
 use ring::digest::{Context, SHA256};
 use shared::BaseKey;
@@ -12,6 +18,7 @@ pub use shared::BaseRegistry;
 pub(super) use shared::{BaseProvider, DecodedBase, Unshared, process_bases};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAGIC: [u8; 8] = *b"KALACK04";
@@ -958,7 +965,9 @@ impl World {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{read_entries, write_entries};
+    use crate::log::{EntryBody, EntryId};
+    use crate::world::{EntryInfo, TxId};
 
     #[test]
     fn compact_rows_keep_the_entry_info_wire_format_and_validate_each_id() {

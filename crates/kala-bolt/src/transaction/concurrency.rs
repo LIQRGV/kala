@@ -4,6 +4,7 @@ use crate::{
     auth::Identity,
     error::{Failure, INVALID},
     packstream::Value,
+    reads::Reads,
     registry::Registry,
     server::ServerConfig,
     write,
@@ -69,13 +70,17 @@ impl ConcurrencyMode {
         deadline: Instant,
     ) -> Result<Snapshot, Failure> {
         if !self.requires_writer_at_begin() {
-            return Ok(Snapshot::Read(begun));
+            return Ok(Snapshot::Read {
+                world: begun,
+                pending: Reads::default(),
+            });
         }
 
+        let tx_limits = config.tx_limits();
         let account = format!("{}@{}", identity.principal, identity.host);
-        let slot = registry.write_slot(config.max_write_transactions, &account)?;
+        let slot = registry.write_slot(tx_limits.max_write_transactions, &account)?;
         let remaining = || {
-            config
+            tx_limits
                 .busy_timeout
                 .min(deadline.saturating_duration_since(Instant::now()))
         };
@@ -95,6 +100,11 @@ impl ConcurrencyMode {
             t.set_deadline(deadline);
             t.set_schema_additions_only(!identity.permits_admin(db));
         });
-        Ok(Snapshot::Write(Box::new(tx), slot))
+        Ok(Snapshot::Write {
+            tx: Box::new(tx),
+            _slot: slot,
+            forms: Vec::new(),
+            cypher_forms: Vec::new(),
+        })
     }
 }

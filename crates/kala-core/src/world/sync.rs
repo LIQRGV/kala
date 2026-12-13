@@ -38,7 +38,13 @@
 //! [`World::acknowledge_recovery`]. No open cuts a damaged tail, so every
 //! handle on the file meets it here and none writes past it unasked.
 
-use super::*;
+use super::open::ReplayTxn;
+use super::schema_ops;
+use super::write_gate::DamagedTail;
+use super::{CutCause, RecoveryReport, World};
+use crate::error::Error;
+use crate::log::{self, EntryBody, Tail, WriterLock};
+use crate::schema::SchemaEdit;
 use std::time::Duration;
 
 impl World {
@@ -69,7 +75,7 @@ impl World {
     /// file hasn't grown no lock is taken at all. A last transaction that
     /// is incomplete (cut short, or all there but failing its checksum) is
     /// left alone and not counted. Only a commit, which holds the writer
-    /// lock, cuts such a tail (see [`Txn::commit`]).
+    /// lock, cuts such a tail (see [`Txn::commit`](crate::Txn::commit)).
     ///
     /// Fails with:
     /// - [`Error::LogDiverged`] if the file is no longer the log this handle
@@ -162,7 +168,7 @@ impl World {
     /// Brings the log file to its committed end now, without committing
     /// anything: takes the writer lock (waiting up to the busy timeout),
     /// applies what other handles appended and cuts an incomplete last
-    /// transaction exactly as a commit would (see [`Txn::commit`]): a torn
+    /// transaction exactly as a commit would (see [`Txn::commit`](crate::Txn::commit)): a torn
     /// one always, a damaged one only if this handle reported it (at
     /// [`World::open`] or by a refused commit) and
     /// [`World::acknowledge_recovery`] was called since. Returns

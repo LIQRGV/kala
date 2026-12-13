@@ -77,7 +77,7 @@ fn two_world_publication() {
                 .write(name, Duration::from_secs(5), 0, |_| Ok(()))
                 .unwrap();
         }
-        let worker = Worker::start(registry.clone(), &config).unwrap();
+        let worker = Worker::start(registry.clone(), config.checkpoint_policy()).unwrap();
         thread::sleep(Duration::from_millis(phase));
         let start = Instant::now();
         let ends = ["a", "b"].map(|name| {
