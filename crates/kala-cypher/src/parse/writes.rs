@@ -10,6 +10,13 @@ impl Parser<'_> {
         matches!(&self.token().kind, Kind::Ident(s,false) if s.eq_ignore_ascii_case(word))
     }
 
+    fn peek_kw(&self, offset: usize, word: &str) -> bool {
+        matches!(
+            self.tokens.get(self.at + offset).map(|t| &t.kind),
+            Some(Kind::Ident(s, false)) if s.eq_ignore_ascii_case(word)
+        )
+    }
+
     pub(super) fn updates(
         &mut self,
         mut clauses: Vec<Clause>,
@@ -50,6 +57,21 @@ impl Parser<'_> {
             self.bump();
             self.bump();
             return self.constraint();
+        }
+        if clauses.is_empty()
+            && self.is_kw("CREATE")
+            && self.peek_kw(1, "OR")
+            && self.peek_kw(2, "REPLACE")
+            && self.peek_kw(3, "DATABASE")
+        {
+            return Err(self.err(
+                "CREATE OR REPLACE DATABASE is not supported; Kala never overwrites an existing database",
+            ));
+        }
+        if clauses.is_empty() && self.is_kw("CREATE") && self.peek_kw(1, "DATABASE") {
+            self.bump();
+            self.bump();
+            return self.create_database();
         }
         let mut bindings = read_bindings(&clauses);
         let read_names: Vec<_> = bindings.keys().cloned().collect();
@@ -252,6 +274,35 @@ impl Parser<'_> {
             params: vec![],
         }))
     }
+    /// `<name|$param> [IF NOT EXISTS] [NOWAIT | WAIT [n [SECOND[S]]]]`,
+    /// after `CREATE DATABASE`.
+    fn create_database(&mut self) -> Result<Statement, CypherError> {
+        let name = match self.bump().kind {
+            Kind::Ident(s, _) => DatabaseName::Literal(s),
+            Kind::Param(p) => DatabaseName::Param(p),
+            _ => return Err(self.err("database name or parameter expected")),
+        };
+        let if_not_exists = if self.kw("IF") {
+            self.need_kw("NOT")?;
+            self.need_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        if !self.kw("NOWAIT")
+            && self.kw("WAIT")
+            && matches!(&self.token().kind, Kind::Number(s) if s.parse::<u64>().is_ok())
+        {
+            self.bump();
+            let _ = self.kw("SECONDS") || self.kw("SECOND") || self.kw("SECS") || self.kw("SEC");
+        }
+        self.write_end()?;
+        Ok(Statement::CreateDatabase(CreateDatabase {
+            name,
+            if_not_exists,
+        }))
+    }
+
     fn update_clauses(
         &mut self,
         bindings: &mut BTreeMap<String, bool>,
@@ -263,6 +314,11 @@ impl Parser<'_> {
                 if self.is_kw("CONSTRAINT") {
                     return Err(self.err(
                         "CREATE CONSTRAINT must be a statement of its own (no reading part, no other clause)",
+                    ));
+                }
+                if self.is_kw("DATABASE") {
+                    return Err(self.err(
+                        "CREATE DATABASE must be a statement of its own (no reading part, no other clause)",
                     ));
                 }
                 if self.is_kw("INDEX") {

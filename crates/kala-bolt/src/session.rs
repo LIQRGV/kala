@@ -1020,6 +1020,12 @@ impl Session<'_> {
                 tx.mode_set = true;
                 RunResult::typed(query::Output::empty(), "r")
             }
+            kala_lang::Statement::CreateDatabase(_) => {
+                return Err(Failure::new(
+                    crate::error::SYNTAX,
+                    "CREATE DATABASE is not supported yet",
+                ));
+            }
             kala_lang::Statement::CypherWrite(statement) => {
                 let execution = self.write_execution(&name, &options, deadline)?;
                 execution

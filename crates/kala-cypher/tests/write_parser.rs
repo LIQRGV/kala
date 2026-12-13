@@ -20,9 +20,43 @@ fn supported_write_clauses_parse() {
         "MATCH (a), (b) MERGE (a)-[r:link]->(b) ON CREATE SET r.x = 3",
         "UNWIND $handles AS h CREATE (n:T {kala_handle:h}) RETURN n, h",
         "SET CONCURRENCY_MODE = 'weak'",
+        "CREATE DATABASE wa_abc",
+        "CREATE DATABASE `wa_abc`",
+        "CREATE DATABASE $name",
+        "CREATE DATABASE wa_abc IF NOT EXISTS",
+        "CREATE DATABASE wa_abc NOWAIT",
+        "CREATE DATABASE wa_abc WAIT",
+        "CREATE DATABASE wa_abc WAIT 5 SECONDS;",
     ] {
         assert_eq!(parse(text), Ok(()), "{text}");
     }
+}
+
+#[test]
+fn create_database_parses_literal_param_and_if_not_exists_and_read_refuses_it() {
+    use kala_cypher::ast::{CreateDatabase, DatabaseName, Statement};
+
+    match kala_cypher::parse_statement("CREATE DATABASE wa_abc").unwrap() {
+        Statement::CreateDatabase(cmd) => assert_eq!(
+            cmd,
+            CreateDatabase {
+                name: DatabaseName::Literal("wa_abc".into()),
+                if_not_exists: false,
+            }
+        ),
+        other => panic!("unexpected statement: {other:?}"),
+    }
+    match kala_cypher::parse_statement("CREATE DATABASE $name IF NOT EXISTS WAIT 3 SEC").unwrap() {
+        Statement::CreateDatabase(cmd) => assert_eq!(
+            cmd,
+            CreateDatabase {
+                name: DatabaseName::Param("name".into()),
+                if_not_exists: true,
+            }
+        ),
+        other => panic!("unexpected statement: {other:?}"),
+    }
+    assert!(kala_cypher::parse("CREATE DATABASE wa_abc").is_err());
 }
 
 #[test]
@@ -55,6 +89,11 @@ fn unsupported_write_shapes_name_the_reason() {
         ("FOREACH (i IN [1] | CREATE (:T))", "FOREACH"),
         ("LOAD CSV FROM 'file' AS row CREATE (:T)", "LOAD"),
         ("CALL { CREATE (:T) } RETURN 1", "subquer"),
+        ("CREATE OR REPLACE DATABASE wa_abc", "overwrite"),
+        ("MATCH (n) CREATE DATABASE wa_abc", "statement of its own"),
+        ("CREATE DATABASE wa_abc RETURN 1", "end"),
+        ("CREATE DATABASE wa_abc AT TICK 1", "end"),
+        ("CREATE DATABASE wa_abc OPTIONS {}", "end"),
     ] {
         let error = parse(text).expect_err(text);
         assert!(

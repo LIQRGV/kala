@@ -713,15 +713,15 @@ pub enum UserCommand {
         #[command(flatten)]
         write: UserWrite,
     },
-    /// Grant read, write, backup or admin on a database (or *).
+    /// Grant read, write, backup, admin or create on a database (or * / <prefix>*).
     Grant {
         /// The server directory containing `system.kala`.
         dir: PathBuf,
         /// The account identifier (`name@host`).
         account: String,
-        /// Privilege to grant (`read`, `write`, `backup`, or `admin`).
+        /// Privilege to grant (`read`, `write`, `backup`, `admin`, or `create`).
         privilege: String,
-        /// Target database name, or `*`.
+        /// Target database name, `*`, or `<prefix>*` (for `create`).
         database: String,
         #[command(flatten)]
         write: UserWrite,
@@ -737,9 +737,9 @@ pub enum UserCommand {
         dir: PathBuf,
         /// The account identifier (`name@host`).
         account: String,
-        /// Privilege to revoke (`read`, `write`, `backup`, or `admin`).
+        /// Privilege to revoke (`read`, `write`, `backup`, `admin`, or `create`).
         privilege: String,
-        /// Target database name, or `*`.
+        /// Target database name, `*`, or `<prefix>*` (for `create`).
         database: String,
         #[command(flatten)]
         write: UserWrite,

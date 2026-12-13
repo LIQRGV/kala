@@ -64,6 +64,7 @@ pub struct ServerStatement {
     /// Shared plan that projects and filters the supplied table.
     pub prepared: Prepared,
 }
+pub use kala_cypher::ast::{CreateDatabase, DatabaseName};
 pub use kala_query::{DatabaseSelection, ServerRequest};
 
 /// Adapter-level statement classification, before opening a writable handle.
@@ -78,6 +79,8 @@ pub enum Statement {
     CypherWrite(Box<write::WriteStatement>),
     /// A transaction mode directive, admitted before opening a writer.
     Concurrency(kala_core::Concurrency),
+    /// A `CREATE DATABASE` administration command.
+    CreateDatabase(CreateDatabase),
 }
 
 /// Classifies prefix-stripped text through its selected front-end.
@@ -247,6 +250,7 @@ impl FrontEnd for Cypher {
                 Ok(Statement::CypherWrite(Box::new(statement)))
             }
             kala_cypher::ast::Statement::Concurrency(mode) => Ok(Statement::Concurrency(mode)),
+            kala_cypher::ast::Statement::CreateDatabase(cmd) => Ok(Statement::CreateDatabase(cmd)),
             kala_cypher::ast::Statement::Read(query) => {
                 Ok(match Cypher::server(text, &query, refuse)? {
                     Some(statement) => Statement::Server(Box::new(statement)),
