@@ -6,25 +6,61 @@ use common::*;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 
-const SUBCOMMANDS: [&str; 10] = [
-    "load",
+const SUBCOMMANDS: [&str; 27] = [
+    "archive",
     "asof",
-    "neighbors",
-    "history",
-    "find",
-    "list",
-    "edge",
+    "backup",
+    "checkpoint",
+    "config",
+    "create",
     "doctor",
-    "log",
+    "dump",
+    "edge",
+    "explain",
+    "export",
+    "find",
+    "history",
     "info",
+    "list",
+    "load",
+    "log",
+    "neighbors",
+    "query",
+    "recover",
+    "repl",
+    "restore",
+    "schema",
+    "serve",
+    "transact",
+    "upgrade",
+    "user",
 ];
 
 fn check_usage(o: &std::process::Output) {
     let out = stdout(o);
+    let mut prev_pos = None;
     for s in SUBCOMMANDS {
+        let pos = out
+            .lines()
+            .position(|l| l.split_whitespace().next() == Some(s))
+            .unwrap_or_else(|| panic!("help should list subcommand `{s}` on its own line:\n{out}"));
+        if let Some(prev) = prev_pos {
+            assert!(
+                pos > prev,
+                "help subcommand `{s}` (line {pos}) is not in alphabetical order after line {prev}:\n{out}"
+            );
+        }
+        prev_pos = Some(pos);
+    }
+    for stale in [
+        "Serve read-only",
+        "Run a Datalog query.",
+        "Commit Datalog write",
+        "Print a Datalog query's plan",
+    ] {
         assert!(
-            out.lines().any(|l| l.split_whitespace().next() == Some(s)),
-            "help should list subcommand `{s}` on its own line:\n{out}"
+            !out.contains(stale),
+            "help still contains stale description `{stale}`:\n{out}"
         );
     }
     assert!(!o.stdout.contains(&0x1b) && !o.stderr.contains(&0x1b));
