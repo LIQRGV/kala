@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use kala_core::log::{EntryBody, LogEntry};
-use kala_core::{EntityId, Interval, Overlap, Side, Value, World};
+use kala_core::{EntityId, Overlap, World};
 
 use crate::escape;
 
@@ -99,40 +99,20 @@ pub fn entity(n: &dyn Names, id: EntityId) -> String {
     escape::label(&n.label(id))
 }
 
-/// A value for a one-line message, escaped (and cut).
-pub fn value(n: &dyn Names, v: &Value) -> String {
-    match v {
-        Value::Ref(id) => entity(n, *id),
-        Value::Str(s) if n.is_system() && s.starts_with("$argon2") => "\"<redacted>\"".into(),
-        Value::Str(s) => format!("\"{}\"", escape::value(s)),
-        Value::Bool(b) => b.to_string(),
-        Value::I64(i) => i.to_string(),
-        Value::F64(f) => f.to_string(),
-    }
-}
-
-fn interval(i: &Interval) -> String {
-    match i.until {
-        Some(u) => format!("from tick {} until tick {}", i.from.0, u.0),
-        None => format!("from tick {} on", i.from.0),
-    }
-}
-
 /// `greg located_in: varrow and ashford both hold from tick 601 on`, every
 /// piece escaped.
 pub fn overlap_line(n: &dyn Names, o: &Overlap) -> String {
-    let who = entity(n, o.entity);
-    let attr = escape::value(&o.attr);
-    let (a, b) = if n.is_system() && o.attr == "password_hash" {
-        ("<redacted>".into(), "<redacted>".into())
-    } else {
-        (value(n, &o.a), value(n, &o.b))
-    };
-    let during = interval(&o.during);
-    match o.side {
-        Side::Forward => format!("{who} {attr}: {a} and {b} both hold {during}"),
-        Side::Reverse => {
-            format!("{who} {attr} (reverse): {a} and {b} both point at it {during}")
-        }
-    }
+    o.describe(
+        |id| entity(n, id),
+        escape::value,
+        |s| {
+            if n.is_system() && o.attr == "password_hash" {
+                "<redacted>".into()
+            } else if n.is_system() && s.starts_with("$argon2") {
+                "\"<redacted>\"".into()
+            } else {
+                format!("\"{}\"", escape::value(s))
+            }
+        },
+    )
 }

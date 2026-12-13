@@ -2130,3 +2130,116 @@ fn explicit_transaction_summary_details_supports_compact_and_rejects_invalid() {
     assert_eq!(kala.get("tick_min"), Some(&Value::Integer(910)));
     assert_eq!(kala.get("tick_max"), Some(&Value::Integer(910)));
 }
+
+fn overlap_descriptions(summary: &std::collections::BTreeMap<String, Value>) -> Vec<String> {
+    let Some(Value::List(notes)) = summary.get("notifications") else {
+        return vec![];
+    };
+    notes
+        .iter()
+        .filter_map(|item| {
+            let Value::Map(m) = item else { return None };
+            if m.get("code") != Some(&string("Kala.Warning.Overlap")) {
+                return None;
+            }
+            match m.get("description") {
+                Some(Value::String(s)) => Some(s.clone()),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn overlap_notifications_use_handles_and_human_readable_values() {
+    let fixture = "
+schema:
+  node_types: [CHARACTER, PLACE]
+  attributes:
+    - { name: age, type: i64, cardinality: one }
+    - { name: ruled_by, type: ref, cardinality: many, reverse: one }
+entities:
+  CHARACTER: [c797, edwin, mara]
+  PLACE: [varrow]
+transactions:
+  - tick: 100
+    ops:
+      - assert: [c797, age, 27]
+      - assert: [edwin, ruled_by, varrow]
+";
+    let dir = tempfile::tempdir().unwrap();
+    drop(kala_fixture::load_fixture_to(fixture, &dir.path().join("world.kala")).unwrap());
+    let config = ServerConfig {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        default_db: Some("world".into()),
+        ..ServerConfig::default()
+    };
+    let server = Server::bind_accounts(dir.path(), config).unwrap();
+    let running = Running::from_server(dir, server);
+    let mut client = Client::ready(&running);
+
+    // 1. Handled forward scalar overlap with open interval (`from tick ... on`).
+    let (_, s1) = write(&mut client, "[:assert :c797 :age 46 :at 200]");
+    let desc1 = overlap_descriptions(&s1);
+    assert_eq!(
+        desc1,
+        vec!["overlap introduced: c797 age: 27 and 46 both hold from tick 200 on"]
+    );
+    for text in &desc1 {
+        assert!(!text.contains("I64("), "{text}");
+        assert!(!text.contains("Forward"), "{text}");
+        assert!(!text.contains("until None"), "{text}");
+        assert!(!text.contains("CHARACTER#"), "{text}");
+    }
+
+    // 2. Bounded interval (`until tick ...`) when retracted later.
+    let (_, s2) = write(
+        &mut client,
+        "[[:assert :c797 :age 50 :at 300] [:retract :c797 :age 50 :at 400]]",
+    );
+    let desc2 = overlap_descriptions(&s2);
+    assert!(
+        desc2
+            .iter()
+            .any(|d| d.contains("from tick 300 until tick 400")),
+        "{desc2:?}"
+    );
+
+    // 3. Reverse ref overlap on a handled target with handled sources.
+    let (_, s3) = write(&mut client, "[:assert :mara :ruled_by :varrow :at 500]");
+    let desc3 = overlap_descriptions(&s3);
+    assert_eq!(
+        desc3,
+        vec![
+            "overlap introduced: varrow ruled_by (reverse): edwin and mara both point at it from tick 500 on"
+        ]
+    );
+
+    // 4. Unhandled entity falls back cleanly to TYPE#id without Rust Debug output.
+    client.run(
+        "CREATE (:CHARACTER {age: 10}) AT TICK 600",
+        map(&[]),
+        map(&[]),
+    );
+    client.pull(-1);
+    let w = World::open_read_only(&running.dir.path().join("world.kala")).unwrap();
+    let unhandled_id = w
+        .entities_of_type("CHARACTER")
+        .unwrap()
+        .find(|id| w.handle_of(*id).is_none())
+        .expect("unhandled node");
+    let expected_id = w.format_id(unhandled_id);
+    client.run(
+        "MATCH (n:CHARACTER) WHERE n.kala_handle IS NULL SET n.age = 20 AT TICK 595",
+        map(&[]),
+        map(&[]),
+    );
+    let (_, s4) = client.pull(-1);
+    let desc4 = overlap_descriptions(&s4);
+    assert_eq!(
+        desc4,
+        vec![format!(
+            "overlap introduced: {expected_id} age: 10 and 20 both hold from tick 600 on"
+        )]
+    );
+}

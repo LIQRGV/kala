@@ -89,6 +89,44 @@ pub struct Overlap {
     pub during: Interval,
 }
 
+impl Overlap {
+    /// Formats this overlap as a human-readable line using caller-supplied
+    /// formatters for entities, attribute names, and string values.
+    pub fn describe(
+        &self,
+        entity: impl Fn(EntityId) -> String,
+        attr: impl Fn(&str) -> String,
+        str_val: impl Fn(&str) -> String,
+    ) -> String {
+        let who = entity(self.entity);
+        let a = attr(&self.attr);
+        let va = format_value(&self.a, &entity, &str_val);
+        let vb = format_value(&self.b, &entity, &str_val);
+        let when = match self.during.until {
+            None => format!("from tick {} on", self.during.from.0),
+            Some(u) => format!("from tick {} until tick {}", self.during.from.0, u.0),
+        };
+        match self.side {
+            Side::Forward => format!("{who} {a}: {va} and {vb} both hold {when}"),
+            Side::Reverse => format!("{who} {a} (reverse): {va} and {vb} both point at it {when}"),
+        }
+    }
+}
+
+fn format_value(
+    value: &Value,
+    entity: &dyn Fn(EntityId) -> String,
+    str_val: &dyn Fn(&str) -> String,
+) -> String {
+    match value {
+        Value::I64(n) => n.to_string(),
+        Value::F64(f) => f.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Str(s) => str_val(s),
+        Value::Ref(id) => entity(*id),
+    }
+}
+
 /// Builds each value's holding intervals from change points, as
 /// [`View::history`](crate::View::history) returns them.
 ///
@@ -387,5 +425,90 @@ pub(crate) fn diff_intervals(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::NodeTypeId;
+
+    fn entity_formatter(id: EntityId) -> String {
+        if id.seq() == 1 {
+            "greg".into()
+        } else {
+            format!("CHARACTER#{}", id.seq())
+        }
+    }
+
+    #[test]
+    fn describe_formats_forward_reverse_bounds_and_all_value_variants() {
+        let e1 = EntityId::new(NodeTypeId(0), 1).unwrap();
+        let e2 = EntityId::new(NodeTypeId(0), 2).unwrap();
+        let e3 = EntityId::new(NodeTypeId(0), 3).unwrap();
+
+        let forward_open = Overlap {
+            entity: e1,
+            attr: "age".into(),
+            side: Side::Forward,
+            a: Value::I64(27),
+            b: Value::I64(46),
+            during: Interval {
+                from: Tick(17097),
+                until: None,
+            },
+        };
+        assert_eq!(
+            forward_open.describe(entity_formatter, str::to_owned, |s| format!("\"{s}\"")),
+            "greg age: 27 and 46 both hold from tick 17097 on"
+        );
+
+        let reverse_bounded = Overlap {
+            entity: e1,
+            attr: "parent_of".into(),
+            side: Side::Reverse,
+            a: Value::Ref(e2),
+            b: Value::Ref(e3),
+            during: Interval {
+                from: Tick(10),
+                until: Some(Tick(25)),
+            },
+        };
+        assert_eq!(
+            reverse_bounded.describe(entity_formatter, str::to_owned, |s| format!("\"{s}\"")),
+            "greg parent_of (reverse): CHARACTER#2 and CHARACTER#3 both point at it from tick 10 until tick 25"
+        );
+
+        let scalars = Overlap {
+            entity: e2,
+            attr: "misc".into(),
+            side: Side::Forward,
+            a: Value::Bool(true),
+            b: Value::Str("hello".into()),
+            during: Interval {
+                from: Tick(-5),
+                until: Some(Tick(0)),
+            },
+        };
+        assert_eq!(
+            scalars.describe(entity_formatter, str::to_owned, |s| format!("\"{s}\"")),
+            "CHARACTER#2 misc: true and \"hello\" both hold from tick -5 until tick 0"
+        );
+
+        let floats = Overlap {
+            entity: e2,
+            attr: "weight".into(),
+            side: Side::Forward,
+            a: Value::F64(1.5),
+            b: Value::F64(2.25),
+            during: Interval {
+                from: Tick(1),
+                until: None,
+            },
+        };
+        assert_eq!(
+            floats.describe(entity_formatter, str::to_owned, |s| format!("\"{s}\"")),
+            "CHARACTER#2 weight: 1.5 and 2.25 both hold from tick 1 on"
+        );
     }
 }
