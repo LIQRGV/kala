@@ -43,8 +43,14 @@ pub(super) fn run(plan: &Plan, world: &mut World) -> Result<(), FixtureError> {
     };
     let mut tx = world.begin();
     for (ty, hs) in &plan.entities {
-        for h in hs {
-            let id = tx.create_entity(ty, Some(h)).map_err(|e| store(None, e))?;
+        for (h, loc) in hs {
+            let id = tx.create_entity(ty, Some(h)).map_err(|e| {
+                store(None, e).with_loc(*loc).with_context(Some(format!(
+                    "entity {} `{}`",
+                    Echo(ty),
+                    Echo(h)
+                )))
+            })?;
             r.handles.insert(h.clone(), id);
         }
     }
@@ -63,12 +69,22 @@ impl Runner<'_> {
         }
         // Per op: the entries it stored and, for a labelled write, the label.
         let mut stored: Vec<Outcome<'_>> = Vec::with_capacity(t.ops.len());
-        for (at, op) in &t.ops {
-            let s = self.op(&mut tx, at, op)?;
+        for p in &t.ops {
+            let s = self.op(&mut tx, &p.at, &p.op).map_err(|e| {
+                let ctx = op_context(&p.op, &e.kind).or_else(|| p.context.clone());
+                e.with_loc(p.loc).with_context(ctx)
+            })?;
             stored.push(s);
         }
-        let last = t.ops.last().map(|(at, _)| at.clone());
-        let res = tx.commit_quiet().map_err(|e| store(last.clone(), e))?;
+        let last = t.ops.last();
+        let last_at = last.map(|p| p.at.clone());
+        let last_loc = last.and_then(|p| p.loc);
+        let last_ctx = last.and_then(|p| p.context.clone());
+        let res = tx.commit_quiet().map_err(|e| {
+            store(last_at.clone(), e)
+                .with_loc(last_loc)
+                .with_context(last_ctx.clone())
+        })?;
         // Entries are listed in write order, `changed` per op.
         let mut next = res.entries.iter();
         for (changed, label) in stored {
@@ -83,9 +99,11 @@ impl Runner<'_> {
                 (_, Some(e)) => Labelled::Stored(e, vt),
                 (_, None) => {
                     return Err(invalid(
-                        last,
+                        last_at,
                         "internal: the commit listed fewer entries than its writes stored",
-                    ));
+                    )
+                    .with_loc(last_loc)
+                    .with_context(last_ctx));
                 }
             };
             self.labels.insert(l.to_owned(), named);
@@ -291,4 +309,36 @@ fn exact_f64(i: i128) -> Option<f64> {
     (-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT)
         .contains(&i)
         .then_some(i as f64)
+}
+
+fn op_context(op: &POp, kind: &FixtureErrorKind) -> Option<String> {
+    match op {
+        POp::Write {
+            op, subject, attr, ..
+        } => {
+            let v = crate::plan::verb_str(*op);
+            if matches!(
+                kind,
+                FixtureErrorKind::UnknownHandle(_) | FixtureErrorKind::UnknownEdge(_)
+            ) {
+                Some(format!("{v} :{}", Echo(attr)))
+            } else {
+                let subj = match subject {
+                    Subject::Handle(h) => Echo(h).to_string(),
+                    Subject::Edge(..) => "[edge]".to_owned(),
+                };
+                Some(format!("{v} {subj} :{}", Echo(attr)))
+            }
+        }
+        POp::Create { node_type, handle } => {
+            Some(format!("create {} {}", Echo(node_type), Echo(handle)))
+        }
+        POp::Correct { label, .. } => {
+            if matches!(kind, FixtureErrorKind::UnknownLabel(_)) {
+                Some("correct".to_owned())
+            } else {
+                Some(format!("correct {}", Echo(label)))
+            }
+        }
+    }
 }

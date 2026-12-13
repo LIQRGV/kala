@@ -4,10 +4,11 @@ use std::fmt;
 use kala_core::Echo;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_saphyr::Spanned;
 use serde_saphyr::options::{DuplicateKeyPolicy, MergeKeyPolicy, NonFiniteFloatPolicy};
 
 use crate::MAX_FIXTURE_BYTES;
-use crate::error::{FixtureError, FixtureErrorKind, err, invalid};
+use crate::error::{FixtureError, FixtureErrorKind, SourceLoc, err, invalid};
 
 /// The parser options and budget approved for the loader
 /// (docs/slice-4-decisions.md "Dependencies").
@@ -61,13 +62,28 @@ pub(super) fn parse(yaml: &str) -> Result<Option<RawDoc>, FixtureError> {
     // (syntax, duplicate keys, tags, budgets), whatever the fixture types
     // expect. The later passes can then only fail on the fixture's shape: a
     // tagged key anywhere (`UntaggedKeys`), then the fixture types.
-    serde_saphyr::from_str_with_options::<IgnoredAny>(yaml, yaml_options())
-        .map_err(|e| err(None, FixtureErrorKind::Yaml(e.to_string())))?;
-    serde_saphyr::from_str_with_options::<Option<UntaggedKeys>>(yaml, yaml_options())
-        .map_err(|e| invalid(None, shape_message(&e)))?;
+    serde_saphyr::from_str_with_options::<IgnoredAny>(yaml, yaml_options()).map_err(|e| {
+        let loc = e.location().and_then(loc_of);
+        err(None, FixtureErrorKind::Yaml(e.to_string())).with_loc(loc)
+    })?;
+    serde_saphyr::from_str_with_options::<Option<UntaggedKeys>>(yaml, yaml_options()).map_err(
+        |e| {
+            let loc = e.location().and_then(loc_of);
+            invalid(None, shape_message(&e)).with_loc(loc)
+        },
+    )?;
     serde_saphyr::from_str_with_options::<Option<NoTag<RawDoc>>>(yaml, yaml_options())
         .map(|d| d.map(|d| d.0))
-        .map_err(|e| invalid(None, shape_message(&e)))
+        .map_err(|e| {
+            let loc = e.location().and_then(loc_of);
+            invalid(None, shape_message(&e)).with_loc(loc)
+        })
+}
+
+pub(super) fn loc_of(location: serde_saphyr::Location) -> Option<SourceLoc> {
+    let line = usize::try_from(location.line()).ok()?;
+    let column = usize::try_from(location.column()).ok()?;
+    (line > 0).then_some(SourceLoc { line, column })
 }
 
 /// The message of a shape error from the parser. An unknown field echoes
@@ -84,12 +100,8 @@ fn shape_message(e: &serde_saphyr::Error) -> String {
         serde_saphyr::Error::SerdeUnknownField {
             field, expected, ..
         } => {
-            let at = match e.location() {
-                Some(l) if l.line() > 0 => format!("line {} column {}: ", l.line(), l.column()),
-                _ => String::new(),
-            };
             format!(
-                "{at}unknown field `{}`, expected one of {}",
+                "unknown field `{}`, expected one of {}",
                 Echo(field),
                 expected.join(", ")
             )
@@ -374,9 +386,41 @@ impl<'de> Visitor<'de> for ArgsVisitor {
 
 untagged_any!(Args, RawArgs, ArgsVisitor, Args::NotAList("a tagged value"));
 
-/// The `entities` mapping, in YAML order.
+/// The entity handles list in `entities: { TYPE: [...] }`: a list of spanned
+/// scalars, or something that isn't a list.
+#[derive(Clone, Debug)]
+pub(super) enum Handles {
+    List(Vec<Spanned<Scalar>>),
+    NotAList,
+}
+
+struct HandlesVisitor;
+
+impl<'de> Visitor<'de> for HandlesVisitor {
+    type Value = Handles;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a list of handles")
+    }
+    scalar_visits!(|_: Scalar| Handles::NotAList);
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Handles, A::Error> {
+        let mut out = Vec::new();
+        while let Some(s) = seq.next_element::<Spanned<Scalar>>()? {
+            out.push(s);
+        }
+        Ok(Handles::List(out))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Handles, A::Error> {
+        drain_map(map)?;
+        Ok(Handles::NotAList)
+    }
+}
+
+untagged_any!(Handles, RawHandles, HandlesVisitor, Handles::NotAList);
+
+/// The `entities` mapping, in YAML order, with source locations for keys,
+/// values, and individual handles.
 #[derive(Debug)]
-pub(super) struct RawEntities(pub(super) Vec<(Scalar, Item)>);
+pub(super) struct RawEntities(pub(super) Vec<(Spanned<Scalar>, Spanned<Handles>)>);
 
 struct EntitiesVisitor;
 
@@ -387,7 +431,7 @@ impl<'de> Visitor<'de> for EntitiesVisitor {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RawEntities, A::Error> {
         let mut out = Vec::new();
-        while let Some(entry) = map.next_entry::<Scalar, Item>()? {
+        while let Some(entry) = map.next_entry::<Spanned<Scalar>, Spanned<Handles>>()? {
             out.push(entry);
         }
         Ok(RawEntities(out))
@@ -408,18 +452,18 @@ pub(super) struct RawDoc {
     #[serde(default, deserialize_with = "present")]
     pub(super) entities: Option<RawEntities>,
     #[serde(default, deserialize_with = "present")]
-    pub(super) transactions: Option<Vec<NoTag<RawTxn>>>,
+    pub(super) transactions: Option<Vec<NoTag<Spanned<RawTxn>>>>,
     #[serde(default, deserialize_with = "present")]
-    pub(super) operations: Option<Vec<NoTag<RawOp>>>,
+    pub(super) operations: Option<Vec<NoTag<Spanned<RawOp>>>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawSchema {
     #[serde(default, deserialize_with = "present")]
-    pub(super) node_types: Option<Vec<Scalar>>,
+    pub(super) node_types: Option<Vec<Spanned<Scalar>>>,
     #[serde(default, deserialize_with = "present")]
-    pub(super) attributes: Option<Vec<NoTag<RawAttr>>>,
+    pub(super) attributes: Option<Vec<NoTag<Spanned<RawAttr>>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -447,9 +491,9 @@ pub(super) struct RawAttr {
 #[serde(deny_unknown_fields)]
 pub(super) struct RawTxn {
     #[serde(default, deserialize_with = "present")]
-    pub(super) tick: Option<Scalar>,
+    pub(super) tick: Option<Spanned<Scalar>>,
     #[serde(deserialize_with = "untagged")]
-    pub(super) ops: Vec<NoTag<RawOp>>,
+    pub(super) ops: Vec<NoTag<Spanned<RawOp>>>,
 }
 
 /// One op as written: every key optional, "exactly one verb" checked in code.

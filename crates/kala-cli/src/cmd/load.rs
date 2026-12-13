@@ -296,6 +296,7 @@ fn load_to_temp(
                         kind: ErrorKind::AlreadyExists,
                         ..
                     }),
+                ..
             }) => continue,
             Err(e) => {
                 remove_quietly(&tmp);
@@ -334,21 +335,49 @@ fn place(tmp: &Path, world: &Path, force: bool) -> Result<(), CliError> {
     }
 }
 
-/// `<fixture>: transaction N, op M (label `l`): <why>`, positions 1-based.
+/// `<fixture>: [line L, ][transaction N, op M (label `l`, ctx)][ctx]: <why>`, positions 1-based.
 fn fixture_error(e: &FixtureError, fixture: &Path, world: &Path) -> CliError {
     let mut msg = escape::path(fixture);
     msg.push_str(": ");
+    let mut wrote = false;
+    if let Some(loc) = e.loc {
+        let _ = write!(msg, "line {}", loc.line);
+        wrote = true;
+    }
     if let Some(at) = &e.at {
-        let _ = write!(msg, "transaction {}, op {}", at.txn + 1, at.op + 1);
-        if let Some(l) = &at.label {
-            let _ = write!(msg, " (label `{}`)", escape::value(l));
+        if wrote {
+            msg.push_str(", ");
         }
+        let _ = write!(msg, "transaction {}, op {}", at.txn + 1, at.op + 1);
+        match (&at.label, &e.context) {
+            (Some(l), Some(ctx)) => {
+                let _ = write!(msg, " (label `{}`, {ctx})", escape::value(l));
+            }
+            (Some(l), None) => {
+                let _ = write!(msg, " (label `{}`)", escape::value(l));
+            }
+            (None, Some(ctx)) => {
+                let _ = write!(msg, " ({ctx})");
+            }
+            (None, None) => {}
+        }
+        wrote = true;
+    } else if let Some(ctx) = &e.context {
+        if wrote {
+            msg.push_str(", ");
+        }
+        msg.push_str(ctx);
+        wrote = true;
+    }
+    if wrote {
         msg.push_str(": ");
     }
     match &e.kind {
         // The world file couldn't be created: name the world, not the
         // fixture.
-        FixtureErrorKind::Store(core @ kala_core::Error::Io { .. }) if e.at.is_none() => {
+        FixtureErrorKind::Store(core @ kala_core::Error::Io { .. })
+            if e.at.is_none() && e.loc.is_none() =>
+        {
             CliError::core(
                 core,
                 format!("{}: cannot create the world: {core}", escape::path(world)),

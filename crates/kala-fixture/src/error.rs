@@ -3,6 +3,15 @@ use std::fmt;
 
 use kala_core::{Echo, Error};
 
+/// 1-based YAML source location for a fixture error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceLoc {
+    /// 1-based line number in the YAML input.
+    pub line: usize,
+    /// 1-based column number in the YAML input.
+    pub column: usize,
+}
+
 /// The position of an op in a fixture, 0-based.
 ///
 /// In the `transactions` form, `txn` is the transaction's index and `op` the
@@ -43,14 +52,34 @@ pub enum FixtureErrorKind {
     Store(Error),
 }
 
-/// A fixture load failure: where ([`OpRef`]; `None` for the schema, the
-/// entities section and whole-input errors) and why.
+/// A fixture load failure: where ([`SourceLoc`], [`OpRef`], and optional
+/// context) and why ([`FixtureErrorKind`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FixtureError {
     /// The op the error is about, if any.
     pub at: Option<OpRef>,
+    /// 1-based YAML line and column where the failing item appears, if known.
+    pub loc: Option<SourceLoc>,
+    /// Human-readable item context (such as attribute name or op summary).
+    pub context: Option<String>,
     /// What went wrong.
     pub kind: FixtureErrorKind,
+}
+
+impl FixtureError {
+    pub(super) fn with_loc(mut self, loc: Option<SourceLoc>) -> Self {
+        if self.loc.is_none() {
+            self.loc = loc;
+        }
+        self
+    }
+
+    pub(super) fn with_context(mut self, context: Option<String>) -> Self {
+        if self.context.is_none() {
+            self.context = context;
+        }
+        self
+    }
 }
 
 impl fmt::Display for FixtureErrorKind {
@@ -69,11 +98,31 @@ impl fmt::Display for FixtureErrorKind {
 
 impl fmt::Display for FixtureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut wrote = false;
+        if let Some(loc) = self.loc {
+            write!(f, "line {}", loc.line)?;
+            wrote = true;
+        }
         if let Some(at) = &self.at {
-            write!(f, "transaction {}, op {}", at.txn, at.op)?;
-            if let Some(l) = &at.label {
-                write!(f, " (label {})", Echo(l))?;
+            if wrote {
+                write!(f, ", ")?;
             }
+            write!(f, "transaction {}, op {}", at.txn, at.op)?;
+            match (&at.label, &self.context) {
+                (Some(l), Some(ctx)) => write!(f, " (label {}, {ctx})", Echo(l))?,
+                (Some(l), None) => write!(f, " (label {})", Echo(l))?,
+                (None, Some(ctx)) => write!(f, " ({ctx})")?,
+                (None, None) => {}
+            }
+            wrote = true;
+        } else if let Some(ctx) = &self.context {
+            if wrote {
+                write!(f, ", ")?;
+            }
+            write!(f, "{ctx}")?;
+            wrote = true;
+        }
+        if wrote {
             write!(f, ": ")?;
         }
         write!(f, "{}", self.kind)
@@ -90,7 +139,12 @@ impl std::error::Error for FixtureError {
 }
 
 pub(super) fn err(at: Option<OpRef>, kind: FixtureErrorKind) -> FixtureError {
-    FixtureError { at, kind }
+    FixtureError {
+        at,
+        loc: None,
+        context: None,
+        kind,
+    }
 }
 
 pub(super) fn invalid(at: Option<OpRef>, msg: impl Into<String>) -> FixtureError {

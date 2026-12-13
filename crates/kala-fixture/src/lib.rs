@@ -110,8 +110,9 @@
 //!
 //! ## Errors and limits
 //!
-//! A [`FixtureError`] says where ([`OpRef`], 0-based; `None` for the schema
-//! and entities sections) and what ([`FixtureErrorKind`]). Everything the YAML
+//! A [`FixtureError`] says where ([`SourceLoc`], [`OpRef`], and optional
+//! context; `OpRef` is `None` for the schema and entities sections) and what
+//! ([`FixtureErrorKind`]). Everything the YAML
 //! parser rejects is [`FixtureErrorKind::Yaml`]: syntax, duplicate keys, merge
 //! keys (`<<`), unsupported tags, several documents, and the budgets (input
 //! over [`MAX_FIXTURE_BYTES`], nesting deeper than 16, more than 1,000 aliases
@@ -151,6 +152,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![allow(clippy::result_large_err)]
 
 mod apply;
 mod error;
@@ -162,10 +164,9 @@ use std::path::Path;
 use kala_core::World;
 
 use apply::run;
-use error::store;
 use plan::plan;
 
-pub use error::{FixtureError, FixtureErrorKind, OpRef};
+pub use error::{FixtureError, FixtureErrorKind, OpRef, SourceLoc};
 
 /// The largest fixture the loader reads, in bytes (checked before parsing).
 pub const MAX_FIXTURE_BYTES: usize = 16 * 1024 * 1024;
@@ -174,7 +175,7 @@ pub const MAX_FIXTURE_BYTES: usize = 16 * 1024 * 1024;
 /// format. Never panics; a fixture that fails anywhere returns no world.
 pub fn load_fixture(yaml: &str) -> Result<World, FixtureError> {
     let plan = plan(yaml)?;
-    let mut world = World::in_memory(plan.schema.clone()).map_err(|e| store(None, e))?;
+    let mut world = World::in_memory(plan.schema.clone()).map_err(|e| plan.schema_error(e))?;
     run(&plan, &mut world)?;
     Ok(world)
 }
@@ -186,7 +187,7 @@ pub fn load_fixture(yaml: &str) -> Result<World, FixtureError> {
 /// `operations` form commits, and so fsyncs, once per op.
 pub fn load_fixture_to(yaml: &str, path: &Path) -> Result<World, FixtureError> {
     let plan = plan(yaml)?;
-    let mut world = World::create(path, plan.schema.clone()).map_err(|e| store(None, e))?;
+    let mut world = World::create(path, plan.schema.clone()).map_err(|e| plan.schema_error(e))?;
     run(&plan, &mut world)?;
     Ok(world)
 }

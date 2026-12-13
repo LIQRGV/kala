@@ -226,11 +226,61 @@ fn fixture_error_reports_position_label_and_leaves_no_world() {
         err.contains("transaction 2, op 1"),
         "positions are 1-based: {err}"
     );
+    assert!(err.contains("line "), "expected YAML line number: {err}");
     assert!(
         dir_names(&outd).is_empty(),
         "no world or temp file left: {:?}",
         dir_names(&outd)
     );
+}
+
+#[test]
+fn fixture_errors_include_yaml_line_and_context_for_schema_entity_and_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path().join("w.kala");
+
+    // 1. Schema error shows exact line and attribute name (no `attribute 0`).
+    let schema_fx = write_fixture(
+        dir.path(),
+        "bad-schema.yaml",
+        "schema:\n  node_types: [CHARACTER]\n  attributes:\n    - { name: age, type: integer }\n",
+    );
+    let o = load(&schema_fx, &world, &[]);
+    assert_eq!(code(&o), 1);
+    let err = stderr(&o);
+    assert!(err.contains("line 4"), "{err}");
+    assert!(err.contains("schema attribute `age`"), "{err}");
+    assert!(!err.contains("attribute 0"), "{err}");
+    assert!(!world.exists());
+
+    // 2. Entity error shows exact line and handle context.
+    let entity_fx = write_fixture(
+        dir.path(),
+        "bad-entity.yaml",
+        "schema:\n  node_types: [CHARACTER]\nentities:\n  CHARACTER:\n    - ok\n    - bad.name\n",
+    );
+    let o = load(&entity_fx, &world, &[]);
+    assert_eq!(code(&o), 1);
+    let err = stderr(&o);
+    assert!(err.contains("line 6"), "{err}");
+    assert!(err.contains("entity CHARACTER `bad.name`"), "{err}");
+    assert!(!world.exists());
+
+    // 3. Unlabeled op error shows exact line and op summary.
+    let op_fx = write_fixture(
+        dir.path(),
+        "bad-op.yaml",
+        "schema:\n  node_types: [CHARACTER]\n  attributes:\n    - { name: name, type: string }\nentities:\n  CHARACTER: [greg]\ntransactions:\n  - tick: 1\n    ops:\n      - assert: [greg, nope, \"x\"]\n",
+    );
+    let o = load(&op_fx, &world, &[]);
+    assert_eq!(code(&o), 1);
+    let err = stderr(&o);
+    assert!(err.contains("line 10"), "{err}");
+    assert!(
+        err.contains("transaction 1, op 1 (assert greg :nope)"),
+        "{err}"
+    );
+    assert!(!world.exists());
 }
 
 #[test]
