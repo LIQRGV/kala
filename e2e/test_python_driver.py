@@ -1060,6 +1060,47 @@ class WriteDriverTests(unittest.TestCase):
         with open(path, "rb") as stream:
             self.assertEqual(stream.read(), before)
 
+    def test_create_database_with_prefix_grant_on_system(self):
+        subprocess.run(
+            [os.environ["KALA_BINARY"], "user", "add", self.directory, "worldapp@localhost", "--trust"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            [os.environ["KALA_BINARY"], "user", "grant", self.directory, "worldapp@localhost", "create", "wa_*"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        for routing, db in [(False, "wa_py_direct"), (True, "wa_py_routed")]:
+            with self.subTest(routing=routing):
+                driver = self.driver("worldapp", routing=routing)
+                with driver.session(database="system") as sys_session:
+                    summary = sys_session.run("CREATE DATABASE $name", name=db).consume()
+                    self.assertEqual(summary.query_type, "s")
+                    with self.assertRaises(ClientError) as err:
+                        sys_session.run("CREATE DATABASE $name", name="forbidden_py").consume()
+                    self.assertEqual(err.exception.code, "Neo.ClientError.Security.Forbidden")
+                with driver.session(database=db) as app_session:
+                    app_session.execute_write(
+                        lambda tx: tx.run(
+                            "CREATE (:CHARACTER {kala_handle: 'hero', name: $name}) AT TICK 10",
+                            name=db,
+                        ).consume()
+                    )
+                    row = app_session.run(
+                        "MATCH (n {kala_handle: 'hero'}) AT TICK 10 RETURN n.name"
+                    ).single()
+                    self.assertEqual(row[0], db)
+                with driver.session(database="system") as sys_session:
+                    with self.assertRaises(ClientError) as dup:
+                        sys_session.run("CREATE DATABASE $name", name=db).consume()
+                    self.assertEqual(dup.exception.code, "Neo.ClientError.Database.DatabaseAlreadyExists")
+                with driver.session(database=db, default_access_mode=neo4j.READ_ACCESS) as app_session:
+                    row = app_session.run(
+                        "MATCH (n {kala_handle: 'hero'}) AT TICK 10 RETURN n.name"
+                    ).single()
+                    self.assertEqual(row[0], db)
+
 
 if __name__ == "__main__":
     print("Official Python driver: neo4j==" + neo4j.__version__, flush=True)
