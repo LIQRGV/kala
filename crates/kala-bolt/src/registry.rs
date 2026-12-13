@@ -2,7 +2,7 @@
 mod commit_queue;
 mod discovery;
 
-use crate::error::{DATABASE, Failure, escape};
+use crate::error::{DATABASE, DATABASE_EXISTS, Failure, escape};
 use crate::log::logln;
 use discovery::{DatabaseNames, Discovery};
 use kala_core::World;
@@ -192,6 +192,8 @@ pub(crate) struct Registry {
     pub(crate) checkpoints: Mutex<Option<crate::checkpoints::Signals>>,
     default: Option<String>,
     write_transactions: Arc<Mutex<WriteSlots>>,
+    /// Serializes Bolt `CREATE DATABASE` preflight, publish, and rollback.
+    create_lock: Mutex<()>,
     /// `kala serve --acknowledge-recovery`: see [`Registry::recover`].
     acknowledge_recovery: bool,
 }
@@ -579,6 +581,7 @@ impl Registry {
             checkpoints: Mutex::default(),
             default,
             write_transactions: Arc::default(),
+            create_lock: Mutex::default(),
             acknowledge_recovery: false,
         })
     }
@@ -637,6 +640,116 @@ impl Registry {
     }
     pub fn require(&self, name: &str) -> Result<(), Failure> {
         self.database(name).map(drop)
+    }
+
+    /// Creates a new empty world `<directory>/<name>.kala` without overwriting
+    /// any existing database, atomically grants `read` and `write` to `owner`
+    /// when needed, and registers the world immediately.
+    ///
+    /// Returns `Ok(true)` if created, or `Ok(false)` when `if_not_exists` is
+    /// true and the database already exists (never altering existing grants).
+    pub(crate) fn create_database(
+        &self,
+        name: &str,
+        owner: &kala_system::auth::Identity,
+        max_databases: usize,
+        if_not_exists: bool,
+        busy_timeout: Duration,
+    ) -> Result<bool, Failure> {
+        if name == "system" || name.len() > 250 || !kala_system::valid_database_name(name) {
+            return Err(Failure::new(
+                crate::error::INVALID,
+                format!("invalid database name {:?}", escape(name)),
+            ));
+        }
+        if !self.discovery.serves_system() || owner.generation == 0 {
+            return Err(Failure::new(
+                crate::error::FORBIDDEN,
+                "CREATE DATABASE requires account authentication",
+            ));
+        }
+        let _guard = self
+            .create_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.discovery.refresh_now().map_err(Failure::store)?;
+        let dir = self.discovery.directory();
+        let target = dir.join(format!("{name}.kala"));
+        let exists_on_disk = match std::fs::symlink_metadata(&target) {
+            Ok(_) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(Failure::store(err)),
+        };
+        if self.discovery.known(name).is_some() || exists_on_disk {
+            if if_not_exists {
+                return Ok(false);
+            }
+            return Err(Failure::new(
+                DATABASE_EXISTS,
+                format!("database {name:?} already exists"),
+            ));
+        }
+        if self.discovery.user_database_count() >= max_databases {
+            return Err(Failure::new(
+                crate::error::EXECUTION,
+                format!("database limit of {max_databases} reached"),
+            ));
+        }
+        let staging = CreateStaging::new(dir).map_err(Failure::store)?;
+        let staged = staging.path().join("world.kala");
+        {
+            let world = World::create(&staged, kala_core::Schema::new())
+                .map_err(|e| crate::write::store_error(e, false))?;
+            drop(world);
+        }
+        std::fs::File::open(&staged)
+            .and_then(|f| f.sync_all())
+            .map_err(Failure::store)?;
+        match publish_new_file(&staged, &target) {
+            Ok(()) => {}
+            Err(PublishError::AlreadyExists) if if_not_exists => {
+                let _ = self.discovery.refresh_now();
+                return Ok(false);
+            }
+            Err(PublishError::AlreadyExists) => {
+                return Err(Failure::new(
+                    DATABASE_EXISTS,
+                    format!("database {name:?} already exists"),
+                ));
+            }
+            Err(PublishError::Failure(failure)) => return Err(failure),
+        }
+        sync_dir(dir);
+        if !owner.permits_admin(name) && (!owner.permits_read(name) || !owner.permits_write(name)) {
+            let account = format!("{}@{}", owner.principal, owner.host);
+            let applied = kala_system::system::grant_created_database(
+                dir,
+                &account,
+                name,
+                owner.generation,
+                busy_timeout,
+            );
+            if let Err(err) = applied.result {
+                let _ = std::fs::remove_file(&target);
+                sync_dir(dir);
+                return Err(match err {
+                    kala_system::system::SystemError::AccountNotFound => Failure::new(
+                        crate::error::FORBIDDEN,
+                        "this connection's account no longer exists",
+                    ),
+                    kala_system::system::SystemError::Busy => {
+                        Failure::new(crate::write::CONFLICT, err.to_string())
+                    }
+                    kala_system::system::SystemError::InvalidGrant
+                    | kala_system::system::SystemError::ReservedSystem => {
+                        Failure::new(crate::error::INVALID, err.to_string())
+                    }
+                    other => Failure::store(other),
+                });
+            }
+        }
+        self.discovery.register_created(name, target);
+        Ok(true)
     }
     /// The database's reader snapshot slot. A poisoned mutex (a session
     /// thread panicked while it held the slot or a reload) is recovered as
@@ -751,6 +864,92 @@ impl Registry {
         }
         Ok(world)
     }
+}
+
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Private `0o700` staging directory inside the data directory, removed on drop.
+struct CreateStaging(PathBuf);
+
+impl CreateStaging {
+    fn new(parent: &Path) -> io::Result<Self> {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        for _ in 0..64 {
+            let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".kala-create-{}-{seq}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a unique database staging directory",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for CreateStaging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+enum PublishError {
+    AlreadyExists,
+    Failure(Failure),
+}
+
+fn publish_new_file(staged: &Path, target: &Path) -> Result<(), PublishError> {
+    match std::fs::hard_link(staged, target) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(PublishError::AlreadyExists),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::CrossesDevices | io::ErrorKind::Unsupported
+            ) =>
+        {
+            let mut src = std::fs::File::open(staged)
+                .map_err(|e| PublishError::Failure(Failure::store(e)))?;
+            let mut dst = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(PublishError::AlreadyExists);
+                }
+                Err(e) => return Err(PublishError::Failure(Failure::store(e))),
+            };
+            if let Err(e) = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+                let _ = std::fs::remove_file(target);
+                return Err(PublishError::Failure(Failure::store(e)));
+            }
+            Ok(())
+        }
+        Err(err) => Err(PublishError::Failure(Failure::store(err))),
+    }
+}
+
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 #[cfg(test)]

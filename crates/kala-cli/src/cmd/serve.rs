@@ -72,6 +72,10 @@ pub fn run(args: &ServeArgs) -> Result<String, CliError> {
         tx_timeout: args.tx_timeout.unwrap_or(defaults.tx_timeout),
         tx_idle_timeout: args.tx_idle_timeout.unwrap_or(defaults.tx_idle_timeout),
         busy_timeout: args.busy_timeout.unwrap_or(defaults.busy_timeout),
+        max_databases: args
+            .max_databases
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(defaults.max_databases),
         ..defaults
     };
     let stop = Arc::new(AtomicBool::new(false));

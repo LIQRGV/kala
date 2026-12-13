@@ -54,6 +54,9 @@ pub(crate) fn rows(
     for grant in &identity.grants {
         check()?;
         if let Some((privilege, target)) = grant.split_once(':') {
+            if privilege == "create" {
+                continue;
+            }
             wildcard |= target == "*";
             system_admin |= privilege == "admin" && (target == "*" || target == "system");
             grant_bytes = grant_bytes.saturating_add(64 + target.len());

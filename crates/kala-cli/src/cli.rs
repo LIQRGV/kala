@@ -384,6 +384,9 @@ pub struct ServeArgs {
     /// Maximum wait for a world writer or bookmark (default: 5s).
     #[arg(long, value_parser = parse_busy_timeout)]
     pub busy_timeout: Option<Duration>,
+    /// Maximum user databases on the server when creating new ones (default: 1024).
+    #[arg(long)]
+    pub max_databases: Option<std::num::NonZeroUsize>,
 }
 
 // `kala user`.

@@ -621,7 +621,7 @@ impl Session<'_> {
         self.registry.require(name)?;
         Ok(name.to_owned())
     }
-    fn route(&self, requested: Option<&str>, impersonate: bool) -> Result<Value, Failure> {
+    fn route(&mut self, requested: Option<&str>, impersonate: bool) -> Result<Value, Failure> {
         if impersonate {
             return Err(Failure::impersonation());
         }
@@ -640,16 +640,18 @@ impl Session<'_> {
         let db = match self.registry.name(requested)? {
             "system" => "system".to_owned(),
             name => {
+                let name = name.to_owned();
+                self.refresh_grants()?;
                 if !self.phase.auth().is_some_and(|auth| {
-                    auth.identity.permits_read(name) || auth.identity.permits_write(name)
+                    auth.identity.permits_read(&name) || auth.identity.permits_write(&name)
                 }) {
                     return Err(Failure::new(
                         crate::error::FORBIDDEN,
                         format!("access to database {name:?} is forbidden"),
                     ));
                 }
-                self.registry.require(name)?;
-                name.to_owned()
+                self.registry.require(&name)?;
+                name
             }
         };
         let servers = ["WRITE", "READ", "ROUTE"]
@@ -947,10 +949,17 @@ impl Session<'_> {
                 "pessimistic concurrency requires BEGIN metadata",
             ));
         }
-        let identity = &self.phase.auth().ok_or_else(Failure::invalid)?.identity;
-        let read = identity.permits_read(&name);
-        let write_grant = identity.permits_write(&name);
+        let (mut read, mut write_grant) = {
+            let identity = &self.phase.auth().ok_or_else(Failure::invalid)?.identity;
+            (identity.permits_read(&name), identity.permits_write(&name))
+        };
         let system = name == "system";
+        if !system && !read && !write_grant && self.phase.tx().is_none() {
+            self.refresh_grants()?;
+            let identity = &self.phase.auth().ok_or_else(Failure::invalid)?.identity;
+            read = identity.permits_read(&name);
+            write_grant = identity.permits_write(&name);
+        }
         if system
             && self.phase.tx().is_none()
             && let Ok(Some(prepared)) = query::constant_return(text)
@@ -974,7 +983,8 @@ impl Session<'_> {
         }
         let source = crate::language::detect(text);
         let statement = if !read && !write_grant {
-            // Preserve the existing SHOW DATABASES exception and refusal-before-parse behavior.
+            // Preserve the existing SHOW DATABASES exception and refusal-before-parse behavior,
+            // while also allowing callers to submit CREATE DATABASE on `system`.
             let denied = self.database(Some(&name)).err().unwrap_or_else(|| {
                 Failure::new(crate::error::FORBIDDEN, "read privilege is required")
             });
@@ -985,7 +995,35 @@ impl Session<'_> {
                 Ok(Some(s)) if matches!(s.request, kala_lang::ServerRequest::Databases(_)) => {
                     kala_lang::Statement::Server(Box::new(s))
                 }
-                _ => return Err(denied),
+                _ => {
+                    let has_create = self.phase.auth().is_some_and(|auth| {
+                        auth.identity
+                            .grants
+                            .iter()
+                            .any(|g| g.starts_with("create:"))
+                    });
+                    match source.as_ref().ok().filter(|src| {
+                        src.front_end.write_syntax() == kala_lang::WriteSyntax::Cypher
+                    }) {
+                        Some(src) => match kala_lang::classify(src.front_end, &src.text, &|attr| {
+                            system && attr == "password_hash"
+                        }) {
+                            Ok(stmt @ kala_lang::Statement::CreateDatabase(_)) => stmt,
+                            Err(err)
+                                if has_create
+                                    && src
+                                        .text
+                                        .split_whitespace()
+                                        .next()
+                                        .is_some_and(|w| w.eq_ignore_ascii_case("create")) =>
+                            {
+                                return Err(err.into());
+                            }
+                            _ => return Err(denied),
+                        },
+                        None => return Err(denied),
+                    }
+                }
             }
         } else {
             self.registry.require(&name)?;
@@ -1020,11 +1058,95 @@ impl Session<'_> {
                 tx.mode_set = true;
                 RunResult::typed(query::Output::empty(), "r")
             }
-            kala_lang::Statement::CreateDatabase(_) => {
-                return Err(Failure::new(
-                    crate::error::SYNTAX,
-                    "CREATE DATABASE is not supported yet",
-                ));
+            kala_lang::Statement::CreateDatabase(cmd) => {
+                if !system {
+                    return Err(Failure::new(
+                        crate::error::FORBIDDEN,
+                        "CREATE DATABASE must run against the \"system\" database",
+                    ));
+                }
+                if self.phase.tx().is_some() {
+                    return Err(Failure::new(
+                        INVALID,
+                        "CREATE DATABASE cannot run inside an explicit transaction",
+                    ));
+                }
+                if self.config.read_only {
+                    return Err(Failure::new(
+                        crate::error::FORBIDDEN,
+                        "this server is read-only",
+                    ));
+                }
+                if options.read_only {
+                    return Err(Failure::new(
+                        write::ACCESS,
+                        "a read transaction cannot write",
+                    ));
+                }
+                if !self.registry.serves_system() {
+                    return Err(Failure::new(
+                        crate::error::FORBIDDEN,
+                        "CREATE DATABASE requires account authentication",
+                    ));
+                }
+                self.refresh_grants()?;
+                let db_name = match &cmd.name {
+                    kala_lang::DatabaseName::Literal(name) => name.clone(),
+                    kala_lang::DatabaseName::Param(param) => match params.get(param.as_str()) {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(_) => {
+                            return Err(Failure::new(
+                                crate::error::TYPE,
+                                format!("parameter ${param} must be a string"),
+                            ));
+                        }
+                        None => {
+                            return Err(Failure::new(
+                                crate::error::MISSING,
+                                format!("missing parameter ${param}"),
+                            ));
+                        }
+                    },
+                };
+                if db_name == "system"
+                    || db_name.len() > 250
+                    || !kala_system::valid_database_name(&db_name)
+                {
+                    return Err(Failure::new(
+                        INVALID,
+                        format!("invalid database name {:?}", crate::error::escape(&db_name)),
+                    ));
+                }
+                let owner = self
+                    .phase
+                    .auth()
+                    .ok_or_else(Failure::invalid)?
+                    .identity
+                    .clone();
+                if !owner.permits_create(&db_name) {
+                    self.log_refused(&db_name, "privilege");
+                    return Err(Failure::new(
+                        crate::error::FORBIDDEN,
+                        format!("create privilege is required for database {db_name:?}"),
+                    ));
+                }
+                let created = self.registry.create_database(
+                    &db_name,
+                    &owner,
+                    self.config.max_databases,
+                    cmd.if_not_exists,
+                    self.config.busy_timeout.min(options.timeout),
+                )?;
+                self.refresh_grants()?;
+                if created {
+                    logln!(
+                        "event=bolt_database_created connection_id={} db={} principal={}",
+                        self.id,
+                        crate::error::escape(&db_name),
+                        crate::error::escape(&owner.principal),
+                    );
+                }
+                RunResult::typed(query::Output::empty(), "s")
             }
             kala_lang::Statement::CypherWrite(statement) => {
                 let execution = self.write_execution(&name, &options, deadline)?;
