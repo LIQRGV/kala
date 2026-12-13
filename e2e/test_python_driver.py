@@ -353,7 +353,8 @@ class DriverTests(unittest.TestCase):
 
     def test_syntax_language_errors_and_same_session_reuse(self):
         with self.driver.session(database="varrow") as session:
-            for query, located in [(PREFIX + "[:find", True), ("RETURN 1", False),
+            for query, located in [(PREFIX + "[:find", True),
+                                   ("CALL { MATCH (n) RETURN n } RETURN n", False),
                                    ("// kala:gremlin\ng.V()", False)]:
                 with self.subTest(query=query):
                     with self.assertRaises(ClientError) as error:

@@ -1,7 +1,7 @@
 //! Grammar and bounded-input regressions through the public front-end.
 use kala_core::Value;
 use kala_fixture::load_fixture;
-use kala_query::{Limits, Params, run};
+use kala_query::{Datum, Limits, Params, run};
 use proptest::prelude::*;
 
 const VARROW: &str = include_str!("../../kala-core/tests/fixtures/varrow.yaml");
@@ -108,6 +108,46 @@ fn byte_depth_and_element_limits_are_enforced() {
     assert!(kala_cypher::prepare(&w, &format!("MATCH (n) RETURN {parameters}")).is_err());
     let chain = format!("MATCH (n){} RETURN n", "-[:ally_of]->()".repeat(1024));
     assert!(kala_cypher::prepare(&w, &chain).is_err());
+}
+
+#[test]
+fn standalone_return_runs_without_scanning_a_graph() {
+    let w = load_fixture(VARROW).unwrap();
+    let p = kala_cypher::prepare(&w, "RETURN 1").unwrap();
+    let r = run(&w, &p.plan, &Params::new(), &Limits::default()).unwrap();
+    assert_eq!(r.columns.len(), 1);
+    assert_eq!(r.columns[0].0, "1");
+    assert_eq!(r.rows, vec![vec![Value::I64(1)]]);
+
+    let p = kala_cypher::prepare(
+        &w,
+        "RETURN 1 AS ok, 'alive' AS status, true AS b, null AS n",
+    )
+    .unwrap();
+    let r = run(&w, &p.plan, &Params::new(), &Limits::default()).unwrap();
+    assert_eq!(
+        r.columns.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+        vec!["ok", "status", "b", "n"]
+    );
+    assert_eq!(
+        r.rows,
+        vec![vec![
+            Datum::from(Value::I64(1)),
+            Datum::from(Value::Str("alive".into())),
+            Datum::from(Value::Bool(true)),
+            Datum::Null
+        ]]
+    );
+
+    let mut params = Params::new();
+    params.insert("x".into(), Value::I64(7));
+    let p = kala_cypher::prepare(&w, "RETURN $x AS x").unwrap();
+    let r = run(&w, &p.plan, &params, &Limits::default()).unwrap();
+    assert_eq!(r.rows, vec![vec![Value::I64(7)]]);
+
+    assert!(kala_cypher::prepare(&w, "RETURN *").is_err());
+    assert!(kala_cypher::prepare(&w, "RETURN unknown_var").is_err());
+    assert!(kala_cypher::prepare(&w, "RETURN 1 AT TICK 0").is_err());
 }
 
 proptest! {

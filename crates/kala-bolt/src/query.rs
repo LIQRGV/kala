@@ -136,6 +136,30 @@ pub(crate) fn run_server(
         system,
     )
 }
+/// Prepare a standalone pure-constant `RETURN` without opening a world.
+pub(crate) fn constant_return(text: &str) -> Result<Option<kala_query::Prepared>, Failure> {
+    let source = crate::language::detect(text)?;
+    source
+        .front_end
+        .prepare_constant_return(&source.text)
+        .map_err(Failure::from)
+}
+/// Execute a standalone pure-constant `RETURN` against an empty in-memory world.
+pub(crate) fn run_constant(
+    prepared: &kala_query::Prepared,
+    stop: Stop<'_>,
+    message_limits: MessageLimits,
+) -> Result<Output, Failure> {
+    let world = World::in_memory(kala_core::Schema::new()).map_err(Failure::store)?;
+    execute(
+        &world,
+        prepared,
+        QueryParams::default(),
+        stop,
+        message_limits,
+        true,
+    )
+}
 fn execute(
     world: &World,
     prepared: &kala_query::Prepared,

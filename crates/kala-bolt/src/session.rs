@@ -951,6 +951,27 @@ impl Session<'_> {
         let read = identity.permits_read(&name);
         let write_grant = identity.permits_write(&name);
         let system = name == "system";
+        if system
+            && self.phase.tx().is_none()
+            && let Ok(Some(prepared)) = query::constant_return(text)
+        {
+            let started = Instant::now();
+            let deadline = started + options.timeout;
+            let output = query::until(deadline, |deadline| {
+                query::run_constant(
+                    &prepared,
+                    query::Stop {
+                        flag: stop,
+                        deadline,
+                    },
+                    self.config.message_limits(),
+                )
+            })?;
+            let pending_result = PendingResult::new(RunResult::typed(output, "r"), name, started);
+            let header = pending_result.header();
+            self.phase.enter_stream(pending_result)?;
+            return Ok(header);
+        }
         let source = crate::language::detect(text);
         let statement = if !read && !write_grant {
             // Preserve the existing SHOW DATABASES exception and refusal-before-parse behavior.

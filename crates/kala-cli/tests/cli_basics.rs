@@ -163,3 +163,18 @@ fn esc_in_world_path_in_missing_directory_is_escaped() {
     assert!(err.starts_with("kala: error: "), "stderr: {err:?}");
     no_raw_controls(&err);
 }
+
+#[test]
+fn cypher_standalone_return_runs_via_cli_query() {
+    let fx = varrow();
+    let o = kala([
+        "query",
+        fx.path.to_str().unwrap(),
+        "--lang",
+        "cypher",
+        "RETURN 1 AS ok",
+    ]);
+    assert_eq!(code(&o), 0, "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("ok") && out.contains("1"), "stdout: {out:?}");
+}

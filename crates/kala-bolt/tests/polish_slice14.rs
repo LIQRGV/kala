@@ -423,3 +423,35 @@ fn a_path_ending_on_an_edge_entity_is_refused_not_sent_malformed() {
         structure(node.clone(), 0x4e);
     }
 }
+
+#[test]
+fn unprivileged_user_can_ping_system_with_constant_return_but_still_checks_world_grants() {
+    let server = account_server();
+    let mut c = alice(&server);
+
+    // alice has no system grants, yet RETURN 1 on system works as a server ping.
+    c.run("RETURN 1 AS ok", map(&[]), map(&[("db", string("system"))]));
+    let (rows, tail) = c.pull(-1);
+    assert_eq!(rows, vec![vec![Value::Integer(1)]]);
+    assert_eq!(tail["db"], string("system"));
+
+    // Parameterized / world / malformed queries on system are still forbidden without read:system.
+    for q in ["RETURN $x", "MATCH (n) RETURN n", MALFORMED] {
+        run_fails(&mut c, q, "system", FORBIDDEN);
+    }
+
+    // Impersonation is still forbidden even with RETURN 1 on system.
+    send_run(
+        &mut c,
+        "RETURN 1",
+        &[("db", string("system")), ("imp_user", string("alice"))],
+    );
+    let imp = c.failure(FORBIDDEN);
+    assert_eq!(text(&imp, "message"), "impersonation is not supported");
+    c.reset();
+
+    // On user worlds, RETURN 1 respects read privileges.
+    run_fails(&mut c, "RETURN 1", "hidden", FORBIDDEN);
+    c.run("RETURN 1", map(&[]), map(&[("db", string("varrow"))]));
+    assert_eq!(c.pull(-1).0, vec![vec![Value::Integer(1)]]);
+}

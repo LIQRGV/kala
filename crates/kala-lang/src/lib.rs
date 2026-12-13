@@ -120,6 +120,12 @@ pub trait FrontEnd: Sync {
         Ok(None)
     }
 
+    /// Recognize and prepare a standalone pure-constant `RETURN` without
+    /// opening any world.
+    fn prepare_constant_return(&self, _text: &str) -> Result<Option<Prepared>, LangError> {
+        Ok(None)
+    }
+
     /// The language's name (the `--lang` value; also used in logs).
     fn name(&self) -> &'static str;
     /// How write scripts in this language are split and staged.
@@ -257,6 +263,19 @@ impl FrontEnd for Cypher {
     ) -> Result<Option<ServerStatement>, LangError> {
         let query = kala_cypher::parse(text).map_err(cypher_error)?;
         Self::server(text, &query, refuse)
+    }
+
+    fn prepare_constant_return(&self, text: &str) -> Result<Option<Prepared>, LangError> {
+        let query = kala_cypher::parse(text).map_err(cypher_error)?;
+        if !query.is_pure_constant_return() {
+            return Ok(None);
+        }
+        let empty = World::in_memory(kala_core::Schema::new()).map_err(|_| LangError {
+            kind: ErrorKind::Type,
+            message: "could not initialize constant return schema".into(),
+        })?;
+        let prepared = kala_cypher::prepare_parsed(&empty, text, &query).map_err(cypher_error)?;
+        Ok(Some(prepared))
     }
     fn name(&self) -> &'static str {
         "cypher"

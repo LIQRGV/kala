@@ -133,6 +133,26 @@ impl Query {
             _ => None,
         })
     }
+
+    /// True for standalone `RETURN <const>, ...` queries that touch no world state,
+    /// parameters, aggregates, functions, sorting, or pagination.
+    pub fn is_pure_constant_return(&self) -> bool {
+        self.clauses.is_empty()
+            && !self.include_all
+            && self.order.is_empty()
+            && self.skip.is_none()
+            && self.limit.is_none()
+            && !self.items.is_empty()
+            && self.items.iter().all(|i| is_constant_expr(&i.expr))
+    }
+}
+
+fn is_constant_expr(expr: &Expr<String>) -> bool {
+    match expr {
+        Expr::Value(_) | Expr::Null => true,
+        Expr::List(xs) => xs.iter().all(is_constant_expr),
+        _ => false,
+    }
 }
 
 /// A complete statement classified by its parsed clauses.
@@ -300,5 +320,36 @@ impl WriteStatement {
     /// Parameter names from every clause, in lexical order with repetitions removed.
     pub fn parameters(&self) -> Vec<String> {
         self.params.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pure_constant_return_accepts_literals_and_rejects_everything_else() {
+        for ok in [
+            "RETURN 1",
+            "RETURN 1 AS ok",
+            "RETURN 'ok' AS s, true AS b, null AS n, [1, 'two', null] AS xs",
+            "// comment\nRETURN -42",
+        ] {
+            let q = crate::parse(ok).expect(ok);
+            assert!(q.is_pure_constant_return(), "{ok}");
+        }
+        for no in [
+            "RETURN $x",
+            "RETURN 1 + 0",
+            "RETURN 1 ORDER BY 1",
+            "RETURN 1 LIMIT 1",
+            "RETURN 1 SKIP 0",
+            "RETURN count(*)",
+            "MATCH (n) RETURN 1",
+            "UNWIND [1] AS x RETURN 1",
+            "SHOW DATABASES",
+        ] {
+            if let Ok(q) = crate::parse(no) {
+                assert!(!q.is_pure_constant_return(), "{no}");
+            }
+        }
     }
 }
