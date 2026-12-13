@@ -195,6 +195,11 @@ impl Input<'_> {
                             "use --concurrency for a transaction file, or put SET CONCURRENCY_MODE first in an explicit Bolt transaction",
                         ));
                     }
+                    kala_lang::Statement::CreateDatabase(_) => {
+                        return Err(user(
+                            "CREATE DATABASE is supported only over Bolt on the system database",
+                        ));
+                    }
                     _ => {
                         return Err(user(
                             "expected a write statement; use kala query --lang cypher for a read query",

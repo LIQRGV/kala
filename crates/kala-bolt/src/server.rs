@@ -79,6 +79,8 @@ pub struct ServerConfig {
     pub tx_idle_timeout: Duration,
     /// Maximum wait for a writer or a causal bookmark.
     pub busy_timeout: Duration,
+    /// Maximum user databases on the server when creating new ones over Bolt.
+    pub max_databases: usize,
     /// PackStream nesting limit (at most 32).
     pub max_depth: usize,
     /// Test hook, compiled only with the crate's `test-hooks` feature (no
@@ -171,6 +173,7 @@ impl Default for ServerConfig {
             tx_timeout: Duration::from_secs(60),
             tx_idle_timeout: Duration::from_secs(30),
             busy_timeout: Duration::from_secs(5),
+            max_databases: 1024,
             #[cfg(feature = "test-hooks")]
             after_statement_read: None,
         }
@@ -341,6 +344,7 @@ impl Server {
             || !(1..=100).contains(&config.checkpoint_delta_percent)
             || config.checkpoint_interval.is_zero()
             || config.max_connections == 0
+            || config.max_databases == 0
             || config.max_message_bytes == 0
             || !(1..=kala_lang::write::MAX_WRITE_ROWS).contains(&config.max_write_rows)
             || !(1..=kala_lang::write::MAX_WRITE_PRIMITIVES).contains(&config.max_write_primitives)

@@ -409,3 +409,15 @@ fn persisted_write_row_limit_and_explicit_serve_override_reach_client_queries() 
         );
     }
 }
+
+#[test]
+fn serve_rejects_zero_max_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kala"))
+        .args(["serve"])
+        .arg(dir.path())
+        .args(["--max-databases", "0"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}

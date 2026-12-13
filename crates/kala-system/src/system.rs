@@ -67,7 +67,7 @@ impl fmt::Display for SystemError {
                 "invalid host selector; use an IP, CIDR, trailing IPv4 wildcard, localhost, or %"
             }
             Self::InvalidGrant => {
-                "invalid grant; use read, write, backup, or admin and a database name or *"
+                "invalid grant; use read, write, backup, admin, or create and a database name, *, or <prefix>* (for create)"
             }
             Self::InvalidSetting => "unknown server setting or invalid value",
             Self::EmptyPassword => "empty passwords are refused",
@@ -486,9 +486,9 @@ pub enum Change<'a> {
     Grant {
         /// `user@host`.
         account: &'a str,
-        /// `read`, `write`, `backup` or `admin`.
+        /// `read`, `write`, `backup`, `admin` or `create`.
         privilege: &'a str,
-        /// A database name or `*`.
+        /// A database name, `*`, or `<prefix>*` (for `create`).
         db: &'a str,
     },
     /// Revoke `privilege:db`; an absent grant is "0 changed". The last
@@ -496,9 +496,9 @@ pub enum Change<'a> {
     Revoke {
         /// `user@host`.
         account: &'a str,
-        /// `read`, `write`, `backup` or `admin`.
+        /// `read`, `write`, `backup`, `admin` or `create`.
         privilege: &'a str,
-        /// A database name or `*`.
+        /// A database name, `*`, or `<prefix>*` (for `create`).
         db: &'a str,
     },
     /// Drop an account by retracting its active fields (history is kept).
@@ -572,19 +572,11 @@ pub fn apply(directory: impl AsRef<Path>, change: Change<'_>, recovery: Recovery
 /// writer lock is held by another writer (opening it, and committing the
 /// change); zero means one attempt. Past it the result is
 /// [`SystemError::Busy`] and nothing was written.
-pub fn apply_waiting(
-    directory: impl AsRef<Path>,
-    change: Change<'_>,
+fn retry_system_write(
     recovery: Recovery,
     busy_timeout: std::time::Duration,
+    mut step: impl FnMut(&mut Open) -> Result<WriteReport, SystemError>,
 ) -> Applied {
-    let directory = directory.as_ref();
-    let mut open = Open {
-        recovery,
-        busy_timeout,
-        recovered: None,
-        conflicted: false,
-    };
     // Every change is decided from the accounts as read (does the account
     // exist, is this the last admin, the next audit tick), so its
     // transaction counts as having read all of them: if another change is
@@ -592,6 +584,35 @@ pub fn apply_waiting(
     // and it is decided again from the accounts as they are now. Bounded:
     // past it the caller sees `Busy` ("retry the command").
     const CONFLICT_RETRIES: usize = 16;
+    let mut open = Open {
+        recovery,
+        busy_timeout,
+        recovered: None,
+        conflicted: false,
+    };
+    let mut attempt = 0;
+    let result = loop {
+        open.conflicted = false;
+        let result = step(&mut open);
+        if open.conflicted && attempt < CONFLICT_RETRIES {
+            attempt += 1;
+            continue;
+        }
+        break result;
+    };
+    Applied {
+        recovered: open.recovered,
+        result,
+    }
+}
+
+pub fn apply_waiting(
+    directory: impl AsRef<Path>,
+    change: Change<'_>,
+    recovery: Recovery,
+    busy_timeout: std::time::Duration,
+) -> Applied {
+    let directory = directory.as_ref();
     // What a change needs that doesn't depend on the accounts as read is
     // made once, before the first attempt: above all the password's hash
     // (argon2 is slow on purpose, and its salt is random: every attempt
@@ -611,42 +632,29 @@ pub fn apply_waiting(
         }
         _ => None,
     };
-    let mut attempt = 0;
-    let result = loop {
-        open.conflicted = false;
-        let result = match (&change, &secret) {
-            (Change::Add { .. }, Some(secret)) => add_inner(directory, secret, &mut open),
-            (Change::Set { .. }, Some(secret)) => set_inner(directory, secret, &mut open),
-            // `secret` is made for exactly these two changes, above.
-            (Change::Add { .. } | Change::Set { .. }, None) => Err(SystemError::InvalidSystem),
-            (
-                Change::Grant {
-                    account,
-                    privilege,
-                    db,
-                },
-                _,
-            ) => change_grant(directory, account, privilege, db, true, &mut open),
-            (
-                Change::Revoke {
-                    account,
-                    privilege,
-                    db,
-                },
-                _,
-            ) => change_grant(directory, account, privilege, db, false, &mut open),
-            (Change::Drop { account }, _) => drop_inner(directory, account, &mut open),
-        };
-        if open.conflicted && attempt < CONFLICT_RETRIES {
-            attempt += 1;
-            continue;
-        }
-        break result;
-    };
-    Applied {
-        recovered: open.recovered,
-        result,
-    }
+    retry_system_write(recovery, busy_timeout, |open| match (&change, &secret) {
+        (Change::Add { .. }, Some(secret)) => add_inner(directory, secret, open),
+        (Change::Set { .. }, Some(secret)) => set_inner(directory, secret, open),
+        // `secret` is made for exactly these two changes, above.
+        (Change::Add { .. } | Change::Set { .. }, None) => Err(SystemError::InvalidSystem),
+        (
+            Change::Grant {
+                account,
+                privilege,
+                db,
+            },
+            _,
+        ) => change_grant(directory, account, privilege, db, true, open),
+        (
+            Change::Revoke {
+                account,
+                privilege,
+                db,
+            },
+            _,
+        ) => change_grant(directory, account, privilege, db, false, open),
+        (Change::Drop { account }, _) => drop_inner(directory, account, open),
+    })
 }
 /// An account's new authentication, made once for all attempts of an add or
 /// a set: the parsed name, the plugin and the password's hash.
@@ -899,17 +907,91 @@ fn set_inner(
     })
 }
 fn validate_grant(privilege: &str, db: &str) -> Result<(), SystemError> {
-    if !matches!(privilege, "read" | "write" | "backup" | "admin")
-        || db.len() > 250
-        || (db != "*"
-            && (db.is_empty()
-                || !db
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(&c))))
-    {
+    if db.is_empty() || db.len() > 250 {
         return Err(SystemError::InvalidGrant);
     }
+    match privilege {
+        "read" | "write" | "backup" | "admin" => {
+            if db != "*" && !crate::valid_database_name(db) {
+                return Err(SystemError::InvalidGrant);
+            }
+        }
+        "create" => {
+            if db == "system" {
+                return Err(SystemError::InvalidGrant);
+            }
+            if db != "*" && !crate::valid_database_name(db) {
+                let valid_prefix = db.strip_suffix('*').is_some_and(crate::valid_database_name);
+                if !valid_prefix {
+                    return Err(SystemError::InvalidGrant);
+                }
+            }
+        }
+        _ => return Err(SystemError::InvalidGrant),
+    }
     Ok(())
+}
+
+/// Atomically grants both `read:<db>` and `write:<db>` to the creating account
+/// in one `system.kala` transaction, verifying its account generation matches
+/// the connection's authenticated generation.
+pub fn grant_created_database(
+    directory: impl AsRef<Path>,
+    account: &str,
+    db: &str,
+    expected_generation: i64,
+    busy_timeout: std::time::Duration,
+) -> Applied {
+    let directory = directory.as_ref();
+    if db == "system" || db.len() > 250 || !crate::valid_database_name(db) {
+        return Applied {
+            recovered: None,
+            result: Err(SystemError::InvalidGrant),
+        };
+    }
+    let name = match AccountName::parse(account) {
+        Ok(name) => name,
+        Err(e) => {
+            return Applied {
+                recovered: None,
+                result: Err(e),
+            };
+        }
+    };
+    retry_system_write(Recovery::Refuse, busy_timeout, |open| {
+        let mut world = writer(directory, open)?;
+        let accounts = read_accounts(&world)?;
+        let target = find(&accounts, &name)
+            .filter(|a| a.generation == expected_generation)
+            .ok_or(SystemError::AccountNotFound)?;
+        let tick = next_tick(&world)?;
+        let needed: Vec<(&str, String)> = ["read", "write"]
+            .into_iter()
+            .filter_map(|priv_name| {
+                let grant = format!("{priv_name}:{db}");
+                (!target.summary.grants.contains(&grant)).then_some((priv_name, grant))
+            })
+            .collect();
+        if needed.is_empty() {
+            return Ok(WriteReport { changed: 0, tick });
+        }
+        let mut txn = begin(&mut world, tick, open)?;
+        for (_, grant) in &needed {
+            txn.assert(target.id, "grant", Value::Str(grant.clone()), None)
+                .map_err(store)?;
+        }
+        let committed = commit(txn, open)?;
+        for (priv_name, _) in &needed {
+            eprintln!(
+                "event=account_grant_changed user={} host={} privilege={priv_name} db={db} granted=true",
+                name.user, name.host
+            );
+        }
+        Ok(WriteReport {
+            changed: committed.changed,
+            tick,
+        })
+    })
 }
 fn guard_last_admin(accounts: &[Account], target: &Account) -> Result<(), SystemError> {
     if target.summary.grants.iter().any(|g| g == "admin:*")

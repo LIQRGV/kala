@@ -95,6 +95,10 @@ impl Discovery {
         self.system == SystemDb::Serve
     }
 
+    pub(super) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     /// A stable view of the current map without refreshing the directory.
     pub(super) fn registered(&self) -> Arc<DatabaseMap> {
         Arc::clone(&self.databases.read().unwrap_or_else(|e| e.into_inner()))
@@ -302,6 +306,38 @@ impl Discovery {
     pub(super) fn names(&self) -> DatabaseNames {
         self.rescan(None);
         DatabaseNames(self.registered())
+    }
+
+    /// Lists the directory immediately, ignoring the rescan window, so
+    /// pre-flight creation checks see files added outside this process too.
+    pub(super) fn refresh_now(&self) -> io::Result<()> {
+        let mut state = self.scan_state.lock().unwrap_or_else(|e| e.into_inner());
+        let started = Instant::now();
+        let result = self.scan(&mut state, false);
+        state.last = Some((started, Instant::now()));
+        result
+    }
+
+    /// Count of currently registered non-`system` databases.
+    pub(super) fn user_database_count(&self) -> usize {
+        self.registered()
+            .keys()
+            .filter(|name| name.as_str() != "system")
+            .count()
+    }
+
+    /// Publishes a newly created database immediately under the scan lock so a
+    /// concurrent `scan` cannot overwrite the update.
+    pub(super) fn register_created(&self, name: &str, path: PathBuf) {
+        let _state = self.scan_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut names = self.registered();
+        if !names.contains_key(name) {
+            Arc::make_mut(&mut names).insert(name.to_owned(), Arc::new(Database::new(path, true)));
+            std::mem::swap(
+                &mut *self.databases.write().unwrap_or_else(|e| e.into_inner()),
+                &mut names,
+            );
+        }
     }
 }
 

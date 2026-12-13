@@ -176,6 +176,22 @@ fn user_commands_manage_password_trust_grants_and_drop() {
     ));
     let text = stdout(&user(dir.path(), "list", &[], None));
     assert!(!text.contains("read:varrow"));
+    success(&user(
+        dir.path(),
+        "grant",
+        &["alice@127.0.0.1", "create", "wa_*"],
+        None,
+    ));
+    let text = stdout(&user(dir.path(), "list", &[], None));
+    assert!(text.contains("create:wa_*"), "{text}");
+    success(&user(
+        dir.path(),
+        "revoke",
+        &["alice@127.0.0.1", "create", "wa_*"],
+        None,
+    ));
+    let text = stdout(&user(dir.path(), "list", &[], None));
+    assert!(!text.contains("create:wa_*"), "{text}");
     success(&user(dir.path(), "drop", &["alice@127.0.0.1"], None));
     assert!(!stdout(&user(dir.path(), "list", &[], None)).contains("alice"));
 }

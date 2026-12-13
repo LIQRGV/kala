@@ -384,6 +384,9 @@ pub struct ServeArgs {
     /// Maximum wait for a world writer or bookmark (default: 5s).
     #[arg(long, value_parser = parse_busy_timeout)]
     pub busy_timeout: Option<Duration>,
+    /// Maximum user databases on the server when creating new ones (default: 1024).
+    #[arg(long)]
+    pub max_databases: Option<std::num::NonZeroUsize>,
 }
 
 // `kala user`.
@@ -713,15 +716,15 @@ pub enum UserCommand {
         #[command(flatten)]
         write: UserWrite,
     },
-    /// Grant read, write, backup or admin on a database (or *).
+    /// Grant read, write, backup, admin or create on a database (or * / <prefix>*).
     Grant {
         /// The server directory containing `system.kala`.
         dir: PathBuf,
         /// The account identifier (`name@host`).
         account: String,
-        /// Privilege to grant (`read`, `write`, `backup`, or `admin`).
+        /// Privilege to grant (`read`, `write`, `backup`, `admin`, or `create`).
         privilege: String,
-        /// Target database name, or `*`.
+        /// Target database name, `*`, or `<prefix>*` (for `create`).
         database: String,
         #[command(flatten)]
         write: UserWrite,
@@ -737,9 +740,9 @@ pub enum UserCommand {
         dir: PathBuf,
         /// The account identifier (`name@host`).
         account: String,
-        /// Privilege to revoke (`read`, `write`, `backup`, or `admin`).
+        /// Privilege to revoke (`read`, `write`, `backup`, `admin`, or `create`).
         privilege: String,
-        /// Target database name, or `*`.
+        /// Target database name, `*`, or `<prefix>*` (for `create`).
         database: String,
         #[command(flatten)]
         write: UserWrite,

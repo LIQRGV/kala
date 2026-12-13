@@ -155,12 +155,31 @@ fn is_constant_expr(expr: &Expr<String>) -> bool {
     }
 }
 
+/// Target database name of a `CREATE DATABASE` administration command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DatabaseName {
+    /// A literal identifier (`wa_abc` or `` `wa_abc` ``).
+    Literal(String),
+    /// A query parameter (`$name`).
+    Param(String),
+}
+
+/// A `CREATE DATABASE` administration command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateDatabase {
+    /// Target database name or parameter.
+    pub name: DatabaseName,
+    /// When true, succeeds without error if the database already exists.
+    pub if_not_exists: bool,
+}
+
 /// A complete statement classified by its parsed clauses.
 #[derive(Clone, Debug)]
 pub enum Statement {
     Read(Query),
     Write(WriteStatement),
     Concurrency(kala_core::Concurrency),
+    CreateDatabase(CreateDatabase),
 }
 
 /// An update compiled after its reading pipeline has produced a bounded set of bindings.

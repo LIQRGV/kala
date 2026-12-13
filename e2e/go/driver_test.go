@@ -364,3 +364,71 @@ func TestBulkRowParameters(t *testing.T) {
 		t.Fatalf("Datalog string did not round trip: %v", got)
 	}
 }
+
+func TestCreateDatabasePrefixGrant(t *testing.T) {
+	ctx := testContext(t)
+	dir := filepath.Dir(os.Getenv("KALA_WORLD"))
+	var random [24]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		t.Fatal(err)
+	}
+	password := hex.EncodeToString(random[:])
+	kala(t, ctx, password+"\n", "user", "add", dir, "go-worldapp@localhost", "--password-stdin")
+	kala(t, ctx, "", "user", "grant", dir, "go-worldapp@localhost", "create", "wa_*")
+
+	baseURI := os.Getenv("KALA_BOLT_URI")
+	routedURI := strings.Replace(baseURI, "bolt://", "neo4j://", 1)
+	for _, tc := range []struct {
+		name, uri, db string
+	}{
+		{"direct", baseURI, "wa_go_direct"},
+		{"routed", routedURI, "wa_go_routed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driver, err := neo4j.NewDriverWithContext(tc.uri, neo4j.BasicAuth("go-worldapp", password, ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { driver.Close(context.Background()) })
+			sys := session(t, ctx, driver, "system")
+			res, err := sys.Run(ctx, "CREATE DATABASE $name", map[string]any{"name": tc.db})
+			if err != nil {
+				t.Fatal(err)
+			}
+			summary, err := res.Consume(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if summary.StatementType() != neo4j.StatementTypeSchemaWrite {
+				t.Fatalf("expected schema write type, got %v", summary.StatementType())
+			}
+
+			app := session(t, ctx, driver, tc.db)
+			if _, err := app.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
+				return nil, write(ctx, tx, "CREATE (:CHARACTER {kala_handle:'hero', name:$name}) AT TICK 10", map[string]any{"name": tc.db})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			rows := mustQuery(t, ctx, app, "MATCH (n {kala_handle:'hero'}) AT TICK 10 RETURN n.name")
+			if len(rows) != 1 || rows[0].Values[0] != tc.db {
+				t.Fatalf("unexpected rows: %v", rows)
+			}
+
+			_, err = records(ctx, sys, "CREATE DATABASE forbidden_go")
+			var refusal *neo4j.Neo4jError
+			if !errors.As(err, &refusal) || refusal.Code != "Neo.ClientError.Security.Forbidden" {
+				t.Fatalf("expected forbidden outside prefix, got %v", err)
+			}
+
+			_, err = records(ctx, sys, fmt.Sprintf("CREATE DATABASE %s", tc.db))
+			if !errors.As(err, &refusal) || refusal.Code != "Neo.ClientError.Database.DatabaseAlreadyExists" {
+				t.Fatalf("expected DatabaseAlreadyExists, got %v", err)
+			}
+
+			rowsAfter := mustQuery(t, ctx, app, "MATCH (n {kala_handle:'hero'}) AT TICK 10 RETURN n.name")
+			if len(rowsAfter) != 1 || rowsAfter[0].Values[0] != tc.db {
+				t.Fatalf("seeded data changed after duplicate create failure: %v", rowsAfter)
+			}
+		})
+	}
+}

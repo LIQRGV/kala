@@ -76,7 +76,7 @@ impl Usage {
         let query = match statement {
             Statement::Read(q) => q,
             Statement::Write(w) => &mut w.read,
-            Statement::Concurrency(_) => return,
+            Statement::Concurrency(_) | Statement::CreateDatabase(_) => return,
         };
         self.clauses(&mut query.clauses, lower);
         match statement {
@@ -116,7 +116,7 @@ impl Usage {
                     self.expr(&mut item.expr, lower);
                 }
             }
-            Statement::Concurrency(_) => {}
+            Statement::Concurrency(_) | Statement::CreateDatabase(_) => {}
         }
     }
     fn term(&mut self, t: Option<&Term>) {
