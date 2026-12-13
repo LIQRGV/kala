@@ -159,6 +159,95 @@ fn a_dropped_and_recreated_account_is_not_the_account_an_identity_was_issued_for
     assert_ne!(root, recreated);
 }
 
+#[test]
+fn create_grant_validation_and_atomic_grant_created_database() {
+    use kala_system::{
+        auth::current_identity,
+        system::{self, SystemError},
+    };
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    system::ensure(dir.path()).unwrap();
+    system::add(dir.path(), "worldapp@localhost", None).unwrap();
+
+    // Valid `create` targets: prefix*, *, exact name.
+    assert!(system::grant(dir.path(), "worldapp@localhost", "create", "wa_*").is_ok());
+    assert!(system::grant(dir.path(), "worldapp@localhost", "create", "*").is_ok());
+    assert!(system::grant(dir.path(), "worldapp@localhost", "create", "exact_db").is_ok());
+
+    // Invalid `create` targets & invalid non-create wildcard targets.
+    for (priv_name, db) in [
+        ("create", "system"),
+        ("create", ""),
+        ("create", "a*b"),
+        ("create", "**"),
+        ("create", "WA_*"),
+        ("create", "wa.1*"),
+        ("read", "wa_*"),
+        ("write", "wa_*"),
+        ("backup", "wa_*"),
+        ("admin", "wa_*"),
+    ] {
+        assert_eq!(
+            system::grant(dir.path(), "worldapp@localhost", priv_name, db),
+            Err(SystemError::InvalidGrant),
+            "should reject {priv_name}:{db}"
+        );
+    }
+
+    let open = || kala_core::World::open_read_only(&dir.path().join("system.kala")).unwrap();
+    let generation = account_generation(&open(), "worldapp@localhost");
+    let before = open().latest_tx().0;
+    let applied = system::grant_created_database(
+        dir.path(),
+        "worldapp@localhost",
+        "wa_abc",
+        generation,
+        Duration::from_secs(5),
+    );
+    let report = applied.result.unwrap();
+    assert_eq!(report.changed, 2);
+    assert_eq!(open().latest_tx().0, before + 1, "single atomic tx");
+
+    let id = current_identity(
+        &open(),
+        &Identity {
+            principal: "worldapp".into(),
+            host: "localhost".into(),
+            grants: Vec::new(),
+            generation,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(id.permits_read("wa_abc"));
+    assert!(id.permits_write("wa_abc"));
+    assert!(!id.permits_admin("wa_abc"));
+
+    // Idempotent if called again.
+    let again = system::grant_created_database(
+        dir.path(),
+        "worldapp@localhost",
+        "wa_abc",
+        generation,
+        Duration::from_secs(5),
+    );
+    assert_eq!(again.result.unwrap().changed, 0);
+
+    // Generation mismatch is refused after drop+recreate.
+    system::drop_account(dir.path(), "worldapp@localhost").unwrap();
+    system::add(dir.path(), "worldapp@localhost", None).unwrap();
+    let stale = system::grant_created_database(
+        dir.path(),
+        "worldapp@localhost",
+        "wa_def",
+        generation,
+        Duration::from_secs(5),
+    );
+    assert_eq!(stale.result, Err(SystemError::AccountNotFound));
+}
+
 /// The generation a login as `account` gets now.
 fn account_generation(world: &kala_core::World, account: &str) -> i64 {
     let (user, host) = account.split_once('@').unwrap();

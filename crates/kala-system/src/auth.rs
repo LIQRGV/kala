@@ -145,6 +145,31 @@ impl Identity {
                 && (privilege == "admin" || (db != "system" && privilege == "read"))
         })
     }
+
+    /// Whether this identity may create the named database (`admin:<db>`,
+    /// `admin:*`, `create:<db>`, `create:*`, or `create:<prefix>*`). Never
+    /// permits creating `system` or invalid database names.
+    pub fn permits_create(&self, db: &str) -> bool {
+        if db == "system" || db.len() > 250 || !crate::valid_database_name(db) {
+            return false;
+        }
+        self.grants.iter().any(|grant| {
+            let Some((privilege, target)) = grant.split_once(':') else {
+                return false;
+            };
+            match privilege {
+                "admin" => target == "*" || target == db,
+                "create" => {
+                    target == "*"
+                        || target == db
+                        || target
+                            .strip_suffix('*')
+                            .is_some_and(|prefix| !prefix.is_empty() && db.starts_with(prefix))
+                }
+                _ => false,
+            }
+        })
+    }
 }
 /// Authentication refusal. Its wire message is deliberately generic.
 #[derive(Debug)]

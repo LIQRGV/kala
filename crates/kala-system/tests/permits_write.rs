@@ -51,3 +51,39 @@ fn permits_write_truth_table_keeps_read_and_write_independent() {
         );
     }
 }
+
+#[test]
+fn permits_create_supports_prefix_exact_wildcard_and_never_implies_rw_or_system() {
+    let mk = |grants: &[&str]| Identity {
+        principal: "worldapp".into(),
+        host: "localhost".into(),
+        grants: grants.iter().map(|s| (*s).to_owned()).collect(),
+        generation: 1,
+    };
+
+    let prefix = mk(&["create:wa_*"]);
+    assert!(prefix.permits_create("wa_123"));
+    assert!(prefix.permits_create("wa_"));
+    assert!(!prefix.permits_create("wb_123"));
+    assert!(!prefix.permits_create("wa"));
+    assert!(!prefix.permits_create("system"));
+    assert!(!prefix.permits_read("wa_123"));
+    assert!(!prefix.permits_write("wa_123"));
+    assert!(!prefix.permits_backup("wa_123"));
+    assert!(!prefix.permits_admin("wa_123"));
+
+    let any = mk(&["create:*"]);
+    assert!(any.permits_create("anything"));
+    assert!(!any.permits_create("system"));
+    assert!(!any.permits_create("BadName"));
+    assert!(!any.permits_read("anything"));
+    assert!(!any.permits_write("anything"));
+
+    let sys_prefix = mk(&["create:sys*"]);
+    assert!(!sys_prefix.permits_create("system"));
+    assert!(sys_prefix.permits_create("sys_test"));
+
+    let admin_all = mk(&["admin:*"]);
+    assert!(admin_all.permits_create("wa_123"));
+    assert!(!admin_all.permits_create("system"));
+}
