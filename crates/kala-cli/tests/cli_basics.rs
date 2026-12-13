@@ -6,25 +6,61 @@ use common::*;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 
-const SUBCOMMANDS: [&str; 10] = [
-    "load",
+const SUBCOMMANDS: [&str; 27] = [
+    "archive",
     "asof",
-    "neighbors",
-    "history",
-    "find",
-    "list",
-    "edge",
+    "backup",
+    "checkpoint",
+    "config",
+    "create",
     "doctor",
-    "log",
+    "dump",
+    "edge",
+    "explain",
+    "export",
+    "find",
+    "history",
     "info",
+    "list",
+    "load",
+    "log",
+    "neighbors",
+    "query",
+    "recover",
+    "repl",
+    "restore",
+    "schema",
+    "serve",
+    "transact",
+    "upgrade",
+    "user",
 ];
 
 fn check_usage(o: &std::process::Output) {
     let out = stdout(o);
+    let mut prev_pos = None;
     for s in SUBCOMMANDS {
+        let pos = out
+            .lines()
+            .position(|l| l.split_whitespace().next() == Some(s))
+            .unwrap_or_else(|| panic!("help should list subcommand `{s}` on its own line:\n{out}"));
+        if let Some(prev) = prev_pos {
+            assert!(
+                pos > prev,
+                "help subcommand `{s}` (line {pos}) is not in alphabetical order after line {prev}:\n{out}"
+            );
+        }
+        prev_pos = Some(pos);
+    }
+    for stale in [
+        "Serve read-only",
+        "Run a Datalog query.",
+        "Commit Datalog write",
+        "Print a Datalog query's plan",
+    ] {
         assert!(
-            out.lines().any(|l| l.split_whitespace().next() == Some(s)),
-            "help should list subcommand `{s}` on its own line:\n{out}"
+            !out.contains(stale),
+            "help still contains stale description `{stale}`:\n{out}"
         );
     }
     assert!(!o.stdout.contains(&0x1b) && !o.stderr.contains(&0x1b));
@@ -162,4 +198,19 @@ fn esc_in_world_path_in_missing_directory_is_escaped() {
     let err = stderr(&o);
     assert!(err.starts_with("kala: error: "), "stderr: {err:?}");
     no_raw_controls(&err);
+}
+
+#[test]
+fn cypher_standalone_return_runs_via_cli_query() {
+    let fx = varrow();
+    let o = kala([
+        "query",
+        fx.path.to_str().unwrap(),
+        "--lang",
+        "cypher",
+        "RETURN 1 AS ok",
+    ]);
+    assert_eq!(code(&o), 0, "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("ok") && out.contains("1"), "stdout: {out:?}");
 }

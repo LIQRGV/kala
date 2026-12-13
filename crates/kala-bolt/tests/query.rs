@@ -275,7 +275,7 @@ fn syntax_errors_languages_database_names_and_error_hygiene() {
     let server = Running::start();
     let mut client = Client::ready(&server);
     for q in [
-        "RETURN 1",
+        "CALL { MATCH (n) RETURN n } RETURN n",
         "// kala:gremlin\ng.V()",
         " // kala:datalog\n[:find ?n :where [:edwin :name ?n]]",
     ] {
@@ -459,5 +459,58 @@ fn node_property_larger_than_wire_budget_fails_before_streaming_and_reset_recove
     assert_eq!(
         client.query("// kala:datalog\n[:find ?name :where [:edwin :name ?name]]"),
         vec![vec![string("Edwin")]]
+    );
+}
+
+#[test]
+fn standalone_return_checks_world_access_and_system_liveness() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Running::in_dir(
+        dir,
+        ServerConfig {
+            listen: vec!["127.0.0.1:0".parse().unwrap()],
+            ..ServerConfig::default()
+        },
+    );
+    let mut client = Client::ready(&server);
+    // `system` answers constant RETURN 1 with zero world files on disk.
+    client.run("RETURN 1 AS ok", map(&[]), map(&[("db", string("system"))]));
+    let (rows, tail) = client.pull(-1);
+    assert_eq!(rows, vec![vec![Value::Integer(1)]]);
+    assert_eq!(tail["db"], string("system"));
+
+    // Nonexistent user world still fails on RETURN 1.
+    client.send(
+        0x10,
+        vec![
+            string("RETURN 1"),
+            map(&[]),
+            map(&[("db", string("missing"))]),
+        ],
+    );
+    client.failure("Neo.ClientError.Database.DatabaseNotFound");
+    client.reset();
+
+    // Once a user world exists, RETURN 1 executes against it.
+    drop(
+        kala_fixture::load_fixture_to(common::VARROW, &server.dir.path().join("varrow.kala"))
+            .unwrap(),
+    );
+    client.run("RETURN 1", map(&[]), map(&[("db", string("varrow"))]));
+    let (rows, tail) = client.pull(-1);
+    assert_eq!(rows, vec![vec![Value::Integer(1)]]);
+    assert_eq!(tail["db"], string("varrow"));
+    assert_eq!(tail["type"], string("r"));
+
+    // Works inside an explicit read transaction too, returning its bookmark on COMMIT.
+    client.send(0x11, vec![map(&[("db", string("varrow"))])]);
+    client.success();
+    client.run("RETURN 1 AS ok", map(&[]), map(&[]));
+    assert_eq!(client.pull(-1).0, vec![vec![Value::Integer(1)]]);
+    client.send(0x12, vec![]);
+    let commit_meta = client.success();
+    assert!(
+        matches!(&commit_meta["bookmark"], Value::String(b) if b.starts_with("kala:varrow:")),
+        "{commit_meta:?}"
     );
 }

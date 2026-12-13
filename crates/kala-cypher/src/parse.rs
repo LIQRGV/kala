@@ -190,9 +190,6 @@ impl Parser<'_> {
                 self.err("AT TICK at the end of a reading pipeline requires a write clause")
             );
         }
-        if clauses.is_empty() {
-            return Err(self.unsupported("MATCH, OPTIONAL MATCH, WITH, UNWIND or a procedure"));
-        }
         let mut q = if self.kw("RETURN") {
             let offset = self.token().start;
             let q = self.projection(false)?;
@@ -212,6 +209,10 @@ impl Parser<'_> {
                 ));
             }
             q
+        } else if clauses.is_empty() {
+            return Err(
+                self.unsupported("MATCH, OPTIONAL MATCH, WITH, UNWIND, RETURN or a procedure")
+            );
         } else if let Some(Clause::Source(source)) = clauses.last() {
             Query {
                 include_all: false,

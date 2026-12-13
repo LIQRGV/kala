@@ -1,6 +1,6 @@
 //! Bounded Bolt write summary counters, details, and PackStream budget truncation.
 
-use super::{ids, int, short_value, writes_data};
+use super::{ids, int, writes_data};
 use crate::{
     message::Map,
     packstream::{self, Value},
@@ -299,17 +299,18 @@ impl Summary {
         ] {
             for overlap in overlaps {
                 let description = if read {
-                    format!(
-                        "overlap {}: {} :{} {:?}, {} and {}, from {} until {:?}",
-                        if resolved { "resolved" } else { "introduced" },
-                        world.format_id(overlap.entity),
-                        crate::error::escape(&overlap.attr),
-                        overlap.side,
-                        short_value(&overlap.a),
-                        short_value(&overlap.b),
-                        overlap.during.from.0,
-                        overlap.during.until.map(|tick| tick.0)
-                    )
+                    let verb = if resolved { "resolved" } else { "introduced" };
+                    let detail = overlap.describe(
+                        |id| {
+                            world
+                                .handle_of(id)
+                                .map(crate::error::escape)
+                                .unwrap_or_else(|| world.format_id(id))
+                        },
+                        crate::error::escape,
+                        |s| format!("\"{}\"", crate::error::escape(s)),
+                    );
+                    format!("overlap {verb}: {detail}")
                 } else {
                     "overlap details require read privilege".into()
                 };

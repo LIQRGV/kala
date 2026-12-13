@@ -6,9 +6,10 @@ use kala_core::schema::{
 };
 use kala_core::{Echo, Error, Op, Precision, Tick, ValueType};
 
-use crate::error::{FixtureError, FixtureErrorKind, OpRef, err, invalid, store};
+use crate::error::{FixtureError, FixtureErrorKind, OpRef, SourceLoc, err, invalid, store};
 use crate::yaml::{
-    Args, Item, NoTag, RawAttr, RawDoc, RawEntities, RawOp, RawSchema, Scalar, parse,
+    Args, Handles, Item, NoTag, RawAttr, RawDoc, RawEntities, RawOp, RawSchema, RawTxn, Scalar,
+    loc_of, parse,
 };
 
 /// The most ops in one fixture.
@@ -22,25 +23,108 @@ const MAX_SCHEMA_NAMES: usize = 65_536;
 /// The longest handle, label or node type name, in bytes.
 const MAX_NAME_BYTES: usize = 256;
 
+/// A declared entity handle paired with its optional YAML source location.
+pub(super) type HandleDecl = (String, Option<SourceLoc>);
+/// Entity declarations grouped by node type, in schema order.
+pub(super) type EntitiesPlan = Vec<(String, Vec<HandleDecl>)>;
+type RawTxnSpec = (
+    Option<SourceLoc>,
+    Option<serde_saphyr::Spanned<Scalar>>,
+    Vec<serde_saphyr::Spanned<RawOp>>,
+);
+
 /// A fixture checked for shape: everything that needs no world.
 #[derive(Debug)]
 pub(super) struct Plan {
     pub(super) schema: Schema,
     /// Declared attributes' value types, by name.
     pub(super) attr_types: HashMap<String, ValueType>,
+    /// Source locations of declared schema attributes, in YAML order (repeats kept
+    /// so duplicate-name errors point to the conflicting declaration).
+    schema_attr_locs: HashMap<String, Vec<Option<SourceLoc>>>,
+    /// Source locations of declared schema node types, in YAML order.
+    schema_type_locs: HashMap<String, Vec<Option<SourceLoc>>>,
+    /// First known line of the schema section.
+    schema_loc: Option<SourceLoc>,
     /// The entities section, per node type in schema order.
-    pub(super) entities: Vec<(String, Vec<String>)>,
+    pub(super) entities: EntitiesPlan,
     pub(super) txns: Vec<PTxn>,
     /// Every label an op defines (so a `correct` can tell "not yet" from
     /// "never").
     pub(super) labels: HashSet<String>,
 }
 
+impl Plan {
+    /// Attaches schema source location and context to a store error from
+    /// creating the world's schema, leaving I/O errors un-annotated.
+    pub(super) fn schema_error(&self, e: Error) -> FixtureError {
+        if matches!(e, Error::Io { .. }) {
+            return store(None, e);
+        }
+        let (loc, ctx) = match &e {
+            Error::DuplicateName(name)
+            | Error::InvalidName(name)
+            | Error::DottedName(name)
+            | Error::ReservedName(name) => {
+                if let Some(locs) = self.schema_attr_locs.get(name) {
+                    let loc = locs
+                        .get(1)
+                        .copied()
+                        .flatten()
+                        .or_else(|| locs.first().copied().flatten());
+                    let ctx = if name.is_empty() {
+                        "schema attribute".to_owned()
+                    } else {
+                        format!("schema attribute `{}`", Echo(name))
+                    };
+                    (loc, Some(ctx))
+                } else if let Some(locs) = self.schema_type_locs.get(name) {
+                    let loc = locs
+                        .get(1)
+                        .copied()
+                        .flatten()
+                        .or_else(|| locs.first().copied().flatten());
+                    let ctx = if name.is_empty() {
+                        "schema node type".to_owned()
+                    } else {
+                        format!("schema node type `{}`", Echo(name))
+                    };
+                    (loc, Some(ctx))
+                } else {
+                    (self.schema_loc, Some("schema".to_owned()))
+                }
+            }
+            Error::Schema(msg) => {
+                let mut found = None;
+                for (name, locs) in &self.schema_attr_locs {
+                    if !name.is_empty() && msg.contains(name) {
+                        found = Some((
+                            locs.first().copied().flatten(),
+                            Some(format!("schema attribute `{}`", Echo(name))),
+                        ));
+                        break;
+                    }
+                }
+                found.unwrap_or((self.schema_loc, Some("schema".to_owned())))
+            }
+            _ => (self.schema_loc, Some("schema".to_owned())),
+        };
+        store(None, e).with_loc(loc).with_context(ctx)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct PTxn {
     pub(super) tick: Option<Tick>,
-    /// `(position, op)`.
-    pub(super) ops: Vec<(OpRef, POp)>,
+    pub(super) ops: Vec<PlannedOp>,
+}
+
+#[derive(Debug)]
+pub(super) struct PlannedOp {
+    pub(super) at: OpRef,
+    pub(super) loc: Option<SourceLoc>,
+    pub(super) context: Option<String>,
+    pub(super) op: POp,
 }
 
 #[derive(Debug)]
@@ -95,9 +179,10 @@ pub(super) fn plan(yaml: &str) -> Result<Plan, FixtureError> {
         transactions: None,
         operations: None,
     });
-    let (schema, node_types, attr_types) = plan_schema(schema)?;
+    let (schema, node_types, attr_types, schema_attr_locs, schema_type_locs, schema_loc) =
+        plan_schema(schema)?;
     let entities = plan_entities(entities, &node_types)?;
-    let raw_txns: Vec<(Option<Scalar>, Vec<RawOp>, bool)> = match (transactions, operations) {
+    let raw_txns: Vec<RawTxnSpec> = match (transactions, operations) {
         (Some(_), Some(_)) => {
             return Err(invalid(
                 None,
@@ -106,13 +191,20 @@ pub(super) fn plan(yaml: &str) -> Result<Plan, FixtureError> {
         }
         (Some(t), None) => t
             .into_iter()
-            .map(|NoTag(t)| (t.tick, t.ops.into_iter().map(|o| o.0).collect(), false))
+            .map(|NoTag(t)| {
+                let loc = loc_of(t.referenced);
+                let RawTxn { tick, ops } = t.value;
+                (loc, tick, ops.into_iter().map(|o| o.0).collect())
+            })
             .collect(),
         // The bare form: each op its own transaction, with no default tick.
-        (None, Some(o)) => o.into_iter().map(|op| (None, vec![op.0], true)).collect(),
+        (None, Some(o)) => o
+            .into_iter()
+            .map(|NoTag(op)| (loc_of(op.referenced), None, vec![op]))
+            .collect(),
         (None, None) => Vec::new(),
     };
-    let total: usize = raw_txns.iter().map(|t| t.1.len()).sum();
+    let total: usize = raw_txns.iter().map(|t| t.2.len()).sum();
     if total > MAX_OPS {
         return Err(invalid(
             None,
@@ -121,28 +213,43 @@ pub(super) fn plan(yaml: &str) -> Result<Plan, FixtureError> {
     }
     let mut labels = HashSet::new();
     let mut txns = Vec::with_capacity(raw_txns.len());
-    for (ti, (tick, ops, _bare)) in raw_txns.into_iter().enumerate() {
-        txns.push(plan_txn(ti, tick, ops, &mut labels)?);
+    for (ti, (txn_loc, tick, ops)) in raw_txns.into_iter().enumerate() {
+        txns.push(plan_txn(ti, txn_loc, tick, ops, &mut labels)?);
     }
     // Check handle declarations before load_fixture_to creates the log.
     // References and scalar strings in the fixture are not declarations.
     if !node_types.iter().any(|t| t == kala_core::SYSTEM_NODE_TYPE) {
-        for (_, handles) in &entities {
-            for handle in handles {
-                check_undotted_name(handle).map_err(|e| store(None, e))?;
-                check_handle_is_not_an_id(handle).map_err(|e| store(None, e))?;
+        for (ty, handles) in &entities {
+            for (handle, loc) in handles {
+                let entity_err = |e| {
+                    store(None, e).with_loc(*loc).with_context(Some(format!(
+                        "entity {} `{}`",
+                        Echo(ty),
+                        Echo(handle)
+                    )))
+                };
+                check_undotted_name(handle).map_err(entity_err)?;
+                check_handle_is_not_an_id(handle).map_err(entity_err)?;
             }
         }
-        for (at, op) in txns.iter().flat_map(|txn| &txn.ops) {
-            if let POp::Create { handle, .. } = op {
-                check_undotted_name(handle).map_err(|e| store(Some(at.clone()), e))?;
-                check_handle_is_not_an_id(handle).map_err(|e| store(Some(at.clone()), e))?;
+        for p in txns.iter().flat_map(|txn| &txn.ops) {
+            if let POp::Create { handle, .. } = &p.op {
+                let op_err = |e| {
+                    store(Some(p.at.clone()), e)
+                        .with_loc(p.loc)
+                        .with_context(p.context.clone())
+                };
+                check_undotted_name(handle).map_err(op_err)?;
+                check_handle_is_not_an_id(handle).map_err(op_err)?;
             }
         }
     }
     Ok(Plan {
         schema,
         attr_types,
+        schema_attr_locs,
+        schema_type_locs,
+        schema_loc,
         entities,
         txns,
         labels,
@@ -151,11 +258,16 @@ pub(super) fn plan(yaml: &str) -> Result<Plan, FixtureError> {
 
 fn plan_txn(
     ti: usize,
-    tick: Option<Scalar>,
-    ops: Vec<RawOp>,
+    txn_loc: Option<SourceLoc>,
+    tick: Option<serde_saphyr::Spanned<Scalar>>,
+    ops: Vec<serde_saphyr::Spanned<RawOp>>,
     labels: &mut HashSet<String>,
 ) -> Result<PTxn, FixtureError> {
     if ops.len() > MAX_OPS_PER_TXN {
+        let loc = ops
+            .get(MAX_OPS_PER_TXN)
+            .and_then(|o| loc_of(o.referenced))
+            .or(txn_loc);
         return Err(invalid(
             Some(OpRef {
                 txn: ti,
@@ -166,23 +278,33 @@ fn plan_txn(
                 "{} ops in one transaction; the limit is {MAX_OPS_PER_TXN}",
                 ops.len()
             ),
-        ));
+        )
+        .with_loc(loc));
     }
     let tick = match tick {
         None => None,
         Some(s) => {
-            Some(to_tick(&s).map_err(|m| invalid(None, format!("transaction {ti}: `tick` {m}")))?)
+            let loc = loc_of(s.referenced).or(txn_loc);
+            Some(to_tick(&s.value).map_err(|m| {
+                invalid(None, format!("`tick` {m}"))
+                    .with_loc(loc)
+                    .with_context(Some(format!("transaction #{}", ti + 1)))
+            })?)
         }
     };
     let mut planned = Vec::with_capacity(ops.len());
     for (oi, raw) in ops.into_iter().enumerate() {
-        let (at, op) = plan_op(ti, oi, raw)?;
-        if let POp::Write { label: Some(l), .. } = &op
+        let item = plan_op(ti, oi, raw)?;
+        if let POp::Write { label: Some(l), .. } = &item.op
             && !labels.insert(l.clone())
         {
-            return Err(err(Some(at), FixtureErrorKind::DuplicateLabel(l.clone())));
+            return Err(
+                err(Some(item.at), FixtureErrorKind::DuplicateLabel(l.clone()))
+                    .with_loc(item.loc)
+                    .with_context(item.context),
+            );
         }
-        planned.push((at, op));
+        planned.push(item);
     }
     Ok(PTxn { tick, ops: planned })
 }
@@ -250,41 +372,80 @@ fn keyword<T: Copy>(s: &Scalar, field: &str, options: &[(&str, T)]) -> Result<T,
         .ok_or_else(|| format!("`{field}` must be one of {}", names.join(", ")))
 }
 
-type SchemaPlan = (Schema, Vec<String>, HashMap<String, ValueType>);
+type SchemaPlan = (
+    Schema,
+    Vec<String>,
+    HashMap<String, ValueType>,
+    HashMap<String, Vec<Option<SourceLoc>>>,
+    HashMap<String, Vec<Option<SourceLoc>>>,
+    Option<SourceLoc>,
+);
 
 fn plan_schema(raw: Option<RawSchema>) -> Result<SchemaPlan, FixtureError> {
-    let bad = |m: String| invalid(None, format!("schema: {m}"));
     let mut schema = Schema::new();
     let mut node_types = Vec::new();
     let mut attr_types = HashMap::new();
+    let mut attr_locs: HashMap<String, Vec<Option<SourceLoc>>> = HashMap::new();
+    let mut type_locs: HashMap<String, Vec<Option<SourceLoc>>> = HashMap::new();
     let Some(raw) = raw else {
-        return Ok((schema, node_types, attr_types));
+        return Ok((schema, node_types, attr_types, attr_locs, type_locs, None));
     };
     let types = raw.node_types.unwrap_or_default();
+    let first_type_loc = types.first().and_then(|t| loc_of(t.referenced));
     if types.len() > MAX_SCHEMA_NAMES {
-        return Err(bad(format!(
-            "{} node types; the limit is {MAX_SCHEMA_NAMES}",
-            types.len()
-        )));
+        return Err(invalid(
+            None,
+            format!(
+                "{} node types; the limit is {MAX_SCHEMA_NAMES}",
+                types.len()
+            ),
+        )
+        .with_loc(first_type_loc)
+        .with_context(Some("schema node_types".to_owned())));
     }
-    for t in &types {
-        let name = to_name(t, "a node type name").map_err(bad)?;
+    for (i, t) in types.iter().enumerate() {
+        let loc = loc_of(t.referenced);
+        let ctx = t
+            .value
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("schema node type `{}`", Echo(s)))
+            .unwrap_or_else(|| format!("schema node type #{}", i + 1));
+        let name = to_name(&t.value, "a node type name")
+            .map_err(|m| invalid(None, m).with_loc(loc).with_context(Some(ctx)))?;
+        type_locs.entry(name.clone()).or_default().push(loc);
         schema = schema.node_type(&name);
         node_types.push(name);
     }
     let attrs = raw.attributes.unwrap_or_default();
+    let first_attr_loc = attrs.first().and_then(|a| loc_of(a.0.referenced));
     if attrs.len() > MAX_SCHEMA_NAMES {
-        return Err(bad(format!(
-            "{} attributes; the limit is {MAX_SCHEMA_NAMES}",
-            attrs.len()
-        )));
+        return Err(invalid(
+            None,
+            format!(
+                "{} attributes; the limit is {MAX_SCHEMA_NAMES}",
+                attrs.len()
+            ),
+        )
+        .with_loc(first_attr_loc)
+        .with_context(Some("schema attributes".to_owned())));
     }
     for (i, a) in attrs.iter().enumerate() {
-        let def = plan_attr(&a.0).map_err(|m| bad(format!("attribute {i}: {m}")))?;
+        let loc = loc_of(a.0.referenced);
+        let ctx = match a.0.value.name.as_ref().and_then(Scalar::as_str) {
+            Some(n) if !n.is_empty() => format!("schema attribute `{}`", Echo(n)),
+            _ => format!("schema attribute #{}", i + 1),
+        };
+        let def = plan_attr(&a.0.value)
+            .map_err(|m| invalid(None, m).with_loc(loc).with_context(Some(ctx)))?;
+        attr_locs.entry(def.name.clone()).or_default().push(loc);
         attr_types.entry(def.name.clone()).or_insert(def.value_type);
         schema = schema.attribute(def);
     }
-    Ok((schema, node_types, attr_types))
+    let schema_loc = first_type_loc.or(first_attr_loc);
+    Ok((
+        schema, node_types, attr_types, attr_locs, type_locs, schema_loc,
+    ))
 }
 
 fn plan_attr(a: &RawAttr) -> Result<AttrDef, String> {
@@ -346,40 +507,65 @@ fn plan_attr(a: &RawAttr) -> Result<AttrDef, String> {
 fn plan_entities(
     raw: Option<RawEntities>,
     node_types: &[String],
-) -> Result<Vec<(String, Vec<String>)>, FixtureError> {
-    let bad = |m: String| invalid(None, format!("entities: {m}"));
+) -> Result<EntitiesPlan, FixtureError> {
     let Some(RawEntities(raw)) = raw else {
         return Ok(Vec::new());
     };
-    let mut by_type: HashMap<String, Vec<String>> = HashMap::new();
+    let mut by_type: HashMap<String, Vec<HandleDecl>> = HashMap::new();
     let mut total = 0usize;
     for (key, item) in &raw {
-        let ty = to_name(key, "a node type name").map_err(bad)?;
-        let Item::List(handles) = item else {
-            return Err(bad(format!("`{}` must be a list of handles", Echo(&ty))));
+        let key_loc = loc_of(key.referenced);
+        let ty = to_name(&key.value, "a node type name").map_err(|m| {
+            invalid(None, m)
+                .with_loc(key_loc)
+                .with_context(Some("entities".to_owned()))
+        })?;
+        let type_ctx = format!("entities `{}`", Echo(&ty));
+        let Handles::List(handles) = &item.value else {
+            return Err(
+                invalid(None, format!("`{}` must be a list of handles", Echo(&ty)))
+                    .with_loc(loc_of(item.referenced).or(key_loc))
+                    .with_context(Some(type_ctx)),
+            );
         };
         total = total.saturating_add(handles.len());
         if total > MAX_ENTITIES {
-            return Err(bad(format!(
-                "more than {MAX_ENTITIES} entities; the limit is {MAX_ENTITIES}"
-            )));
+            let overflow_loc = handles
+                .last()
+                .and_then(|h| loc_of(h.referenced))
+                .or(key_loc);
+            return Err(invalid(
+                None,
+                format!("more than {MAX_ENTITIES} entities; the limit is {MAX_ENTITIES}"),
+            )
+            .with_loc(overflow_loc)
+            .with_context(Some(type_ctx)));
         }
-        let handles = handles
-            .iter()
-            .map(|h| to_name(h, "a handle"))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(bad)?;
-        if by_type.insert(ty.clone(), handles).is_some() {
-            return Err(bad(format!("`{}` is listed twice", Echo(&ty))));
+        let mut parsed = Vec::with_capacity(handles.len());
+        for h in handles {
+            let h_loc = loc_of(h.referenced);
+            let name = to_name(&h.value, "a handle").map_err(|m| {
+                invalid(None, m)
+                    .with_loc(h_loc)
+                    .with_context(Some(type_ctx.clone()))
+            })?;
+            parsed.push((name, h_loc));
+        }
+        if by_type.insert(ty.clone(), parsed).is_some() {
+            return Err(invalid(None, format!("`{}` is listed twice", Echo(&ty)))
+                .with_loc(key_loc)
+                .with_context(Some(type_ctx)));
         }
     }
     // A type the schema doesn't declare is the store's refusal, as a create
     // of that type would be.
     for (key, _) in &raw {
-        if let Some(ty) = key.as_str()
+        if let Some(ty) = key.value.as_str()
             && !node_types.iter().any(|t| t == ty)
         {
-            return Err(store(None, Error::UnknownNodeType(ty.to_owned())));
+            return Err(store(None, Error::UnknownNodeType(ty.to_owned()))
+                .with_loc(loc_of(key.referenced))
+                .with_context(Some(format!("entities `{}`", Echo(ty)))));
         }
     }
     // Schema order, whatever the YAML order.
@@ -389,30 +575,109 @@ fn plan_entities(
         .collect())
 }
 
-fn plan_op(txn: usize, op: usize, mut raw: RawOp) -> Result<(OpRef, POp), FixtureError> {
+fn scalar_summary(s: &Scalar) -> String {
+    match s {
+        Scalar::Str(v) => Echo(v).to_string(),
+        Scalar::Int(i) => i.to_string(),
+        Scalar::Bool(b) => b.to_string(),
+        Scalar::Float(f) => f.to_string(),
+        Scalar::Null => "null".to_owned(),
+        Scalar::BigInt | Scalar::Other(_) => s.describe().to_owned(),
+    }
+}
+
+fn subject_summary(item: &Item) -> &'static str {
+    let _ = item;
+    "[edge]"
+}
+
+pub(super) fn verb_str(op: Op) -> &'static str {
+    verb(op)
+}
+
+fn summarize_raw_op(raw: &RawOp) -> Option<String> {
+    if let Some((v, args)) = raw
+        .assert
+        .as_ref()
+        .map(|a| ("assert", a))
+        .or_else(|| raw.retract.as_ref().map(|r| ("retract", r)))
+    {
+        return Some(match args {
+            Args::List(items) => match (items.first(), items.get(1)) {
+                (Some(Item::Scalar(s)), Some(Item::Scalar(a))) if a.as_str().is_some() => {
+                    format!("{v} {} :{}", scalar_summary(s), Echo(a.as_str().unwrap()))
+                }
+                (Some(Item::List(l)), Some(Item::Scalar(a))) if a.as_str().is_some() => {
+                    format!(
+                        "{v} {} :{}",
+                        subject_summary(&Item::List(l.clone())),
+                        Echo(a.as_str().unwrap())
+                    )
+                }
+                (Some(Item::Scalar(s)), _) => format!("{v} {}", scalar_summary(s)),
+                (Some(l @ Item::List(_)), _) => format!("{v} {}", subject_summary(l)),
+                (None, _) => v.to_owned(),
+            },
+            Args::NotAList(_) => v.to_owned(),
+        });
+    }
+    if let Some(args) = &raw.create {
+        return Some(match args {
+            Args::List(items) => match (items.first(), items.get(1)) {
+                (Some(Item::Scalar(t)), Some(Item::Scalar(h))) => {
+                    format!("create {} {}", scalar_summary(t), scalar_summary(h))
+                }
+                _ => "create".to_owned(),
+            },
+            Args::NotAList(_) => "create".to_owned(),
+        });
+    }
+    raw.correct
+        .as_ref()
+        .map(|target| format!("correct {}", scalar_summary(target)))
+}
+
+fn plan_op(
+    txn: usize,
+    op: usize,
+    raw: serde_saphyr::Spanned<RawOp>,
+) -> Result<PlannedOp, FixtureError> {
     let at = OpRef {
         txn,
         op,
         label: None,
     };
-    check_verb(&raw, &at)?;
+    let loc = loc_of(raw.referenced);
+    let context = summarize_raw_op(&raw.value);
+    let mut raw = raw.value;
+    plan_op_inner(at, loc, context.clone(), &mut raw)
+        .map_err(|e| e.with_loc(loc).with_context(context))
+}
+
+fn plan_op_inner(
+    at: OpRef,
+    loc: Option<SourceLoc>,
+    context: Option<String>,
+    raw: &mut RawOp,
+) -> Result<PlannedOp, FixtureError> {
+    check_verb(raw, &at)?;
     if let Some((op, args)) = raw
         .assert
         .take()
         .map(|a| (Op::Assert, a))
         .or(raw.retract.take().map(|r| (Op::Retract, r)))
     {
-        return plan_write(at, op, args, raw);
+        return plan_write(at, loc, context, op, args, raw);
     }
     if let Some(args) = raw.create.take() {
-        return plan_create(at, args, raw);
+        return plan_create(at, loc, context, args, raw);
     }
     let Some(target) = raw.correct.take() else {
         // Unreachable: exactly one verb is present and it isn't any of the
         // others. Reported, never a panic.
         return Err(invalid(Some(at), "an op needs a verb"));
     };
-    plan_correct(at, target, raw)
+    plan_correct(at, loc, context, target, raw)
 }
 
 fn check_verb(raw: &RawOp, at: &OpRef) -> Result<(), FixtureError> {
@@ -441,7 +706,14 @@ fn refuse_correction_fields(raw: &RawOp, at: &OpRef) -> Result<(), FixtureError>
     Ok(())
 }
 
-fn plan_write(mut at: OpRef, op: Op, args: Args, raw: RawOp) -> Result<(OpRef, POp), FixtureError> {
+fn plan_write(
+    mut at: OpRef,
+    loc: Option<SourceLoc>,
+    context: Option<String>,
+    op: Op,
+    args: Args,
+    raw: &mut RawOp,
+) -> Result<PlannedOp, FixtureError> {
     // The op's own label names its position, once it is a valid label.
     let label = match &raw.label {
         None => None,
@@ -449,7 +721,7 @@ fn plan_write(mut at: OpRef, op: Op, args: Args, raw: RawOp) -> Result<(OpRef, P
     };
     at.label.clone_from(&label);
     let bad = |m: String| invalid(Some(at.clone()), m);
-    refuse_correction_fields(&raw, &at)?;
+    refuse_correction_fields(raw, &at)?;
     let (subject, attr, value) = write_args(op, args, &at)?;
     let tick = match &raw.tick {
         None => None,
@@ -459,9 +731,11 @@ fn plan_write(mut at: OpRef, op: Op, args: Args, raw: RawOp) -> Result<(OpRef, P
         None => Precision::Exact,
         Some(s) => to_precision(s).map_err(&bad)?,
     };
-    Ok((
-        at.clone(),
-        POp::Write {
+    Ok(PlannedOp {
+        at,
+        loc,
+        context,
+        op: POp::Write {
             op,
             subject,
             attr,
@@ -470,7 +744,7 @@ fn plan_write(mut at: OpRef, op: Op, args: Args, raw: RawOp) -> Result<(OpRef, P
             precision,
             label,
         },
-    ))
+    })
 }
 
 fn write_args(op: Op, args: Args, at: &OpRef) -> Result<(Subject, String, Item), FixtureError> {
@@ -507,7 +781,13 @@ fn write_args(op: Op, args: Args, at: &OpRef) -> Result<(Subject, String, Item),
     Ok((subject, attr, value))
 }
 
-fn plan_create(at: OpRef, args: Args, raw: RawOp) -> Result<(OpRef, POp), FixtureError> {
+fn plan_create(
+    at: OpRef,
+    loc: Option<SourceLoc>,
+    context: Option<String>,
+    args: Args,
+    raw: &mut RawOp,
+) -> Result<PlannedOp, FixtureError> {
     let bad = |m: &str| invalid(Some(at.clone()), m.to_owned());
     if raw.label.is_some() {
         return Err(bad("a `create` has no label"));
@@ -515,7 +795,7 @@ fn plan_create(at: OpRef, args: Args, raw: RawOp) -> Result<(OpRef, POp), Fixtur
     if raw.tick.is_some() || raw.precision.is_some() {
         return Err(bad("`tick` and `precision` belong to an assert or retract"));
     }
-    refuse_correction_fields(&raw, &at)?;
+    refuse_correction_fields(raw, &at)?;
     let Args::List(items) = args else {
         return Err(bad("`create` takes a list [NODE_TYPE, handle]"));
     };
@@ -524,10 +804,21 @@ fn plan_create(at: OpRef, args: Args, raw: RawOp) -> Result<(OpRef, POp), Fixtur
     };
     let node_type = to_name(t, "the node type").map_err(|m| invalid(Some(at.clone()), m))?;
     let handle = to_name(h, "the handle").map_err(|m| invalid(Some(at.clone()), m))?;
-    Ok((at, POp::Create { node_type, handle }))
+    Ok(PlannedOp {
+        at,
+        loc,
+        context,
+        op: POp::Create { node_type, handle },
+    })
 }
 
-fn plan_correct(mut at: OpRef, target: Scalar, raw: RawOp) -> Result<(OpRef, POp), FixtureError> {
+fn plan_correct(
+    mut at: OpRef,
+    loc: Option<SourceLoc>,
+    context: Option<String>,
+    target: Scalar,
+    raw: &mut RawOp,
+) -> Result<PlannedOp, FixtureError> {
     let target =
         to_name(&target, "the corrected label").map_err(|m| invalid(Some(at.clone()), m))?;
     at.label = Some(target.clone());
@@ -540,7 +831,7 @@ fn plan_correct(mut at: OpRef, target: Scalar, raw: RawOp) -> Result<(OpRef, POp
             "`tick` and `precision` of a correction go inside `replace`",
         ));
     }
-    let fix = match (raw.delete, raw.replace) {
+    let fix = match (raw.delete.take(), raw.replace.take()) {
         (Some(Scalar::Bool(true)), None) => PFix::Delete,
         (Some(_), None) => return Err(bad("`delete` must be true")),
         (None, Some(r)) => {
@@ -567,7 +858,12 @@ fn plan_correct(mut at: OpRef, target: Scalar, raw: RawOp) -> Result<(OpRef, POp
             ));
         }
     };
-    Ok((at, POp::Correct { label: target, fix }))
+    Ok(PlannedOp {
+        at,
+        loc,
+        context,
+        op: POp::Correct { label: target, fix },
+    })
 }
 
 fn verb(op: Op) -> &'static str {

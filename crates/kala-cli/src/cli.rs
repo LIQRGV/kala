@@ -87,7 +87,7 @@ pub struct ReadAt {
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("source").required(true).args(["query", "file"])))]
 pub struct QueryInput {
-    /// Query language (the REPL remains Datalog-only).
+    /// Query language: `datalog` or `cypher` (the REPL remains Datalog-only).
     #[arg(
         long,
         default_value = crate::cmd::language::NAMES[0],
@@ -99,12 +99,12 @@ pub struct QueryInput {
     /// Read the query text from this file (a regular file, UTF-8).
     #[arg(short = 'f', value_name = "FILE")]
     pub file: Option<PathBuf>,
-    /// A query parameter, `name=value` (`name` with or without `?`).
+    /// A query parameter, `name=value` (`name` with or without `?` or `$`).
     #[arg(long = "param", value_name = "NAME=VALUE", value_parser = parse_param)]
     pub params: Vec<(String, String)>,
 }
 
-/// `name=value`, split at the first `=`; the name may start with `?`.
+/// `name=value`, split at the first `=`; the name may start with `?` or `$`.
 fn parse_param(s: &str) -> Result<(String, String), String> {
     let (name, value) = s
         .split_once('=')
@@ -114,103 +114,125 @@ fn parse_param(s: &str) -> Result<(String, String), String> {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Write a replayable world script.
-    Dump(DumpArgs),
-    /// Capture all discoverable worlds into a new private backup directory.
-    Backup(DirectoryTransferArgs),
-    /// Verify and replay a backup into a new server directory.
-    Restore(DirectoryTransferArgs),
     /// Archive journal transactions following a verified base or previous segment.
     Archive(ArchiveArgs),
-    /// Rebuild a copy of a server directory using the current log format.
-    Upgrade(DirectoryTransferArgs),
+    /// An entity's values at a tick (every attribute, or one).
+    Asof(AsofArgs),
+    /// Capture all discoverable worlds into a new private backup directory.
+    Backup(DirectoryTransferArgs),
     /// Save derived indexes for a world.
-    Checkpoint { world: PathBuf },
+    Checkpoint {
+        /// The world file.
+        world: PathBuf,
+    },
     /// Manage persistent settings for an accounts-enabled server.
     #[command(subcommand)]
     Config(ConfigAction),
-    /// Recover a world up to an inclusive transaction using an archived chain.
-    Recover(RecoverArgs),
     /// Create an empty world, optionally declaring its genesis schema.
     Create(CreateArgs),
-    /// Export a JSON snapshot at a tick and canon.
-    Export(ExportArgs),
-    /// Show schema definitions and settings at a canon.
-    Schema(SchemaArgs),
-    /// Serve read-only Cypher and Datalog queries over Bolt 5.
-    Serve(Box<ServeArgs>),
-    /// Manage the server directory's accounts and database privileges.
-    User(UserArgs),
-    /// Build a world file from a YAML fixture.
-    Load(LoadArgs),
-    /// An entity's values at a tick (every attribute, or one).
-    Asof(AsofArgs),
-    /// An entity's neighbors through a ref attribute at a tick.
-    Neighbors(NeighborsArgs),
-    /// Every change point of an entity's attribute.
-    History(HistoryArgs),
-    /// Entities whose attribute holds a value at a tick.
-    Find(FindArgs),
-    /// Every entity of a node type at a tick.
-    List(ListArgs),
-    /// An edge's triple and its properties at a tick.
-    Edge(EdgeArgs),
     /// Check the world's integrity (read-only).
     Doctor(DoctorArgs),
-    /// The log's transactions in order.
-    Log(LogArgs),
+    /// Write a replayable world script.
+    Dump(DumpArgs),
+    /// An edge's triple and its properties at a tick.
+    Edge(EdgeArgs),
+    /// Print a Cypher or Datalog query's plan without running it.
+    Explain(ExplainArgs),
+    /// Export a JSON snapshot at a tick and canon.
+    Export(ExportArgs),
+    /// Entities whose attribute holds a value at a tick.
+    Find(FindArgs),
+    /// Every change point of an entity's attribute.
+    History(HistoryArgs),
     /// Format version, latest tx and tick, counts, recovery report.
     Info(InfoArgs),
-    /// Run a Datalog query.
+    /// Every entity of a node type at a tick.
+    List(ListArgs),
+    /// Build a world file from a YAML fixture.
+    Load(LoadArgs),
+    /// The log's transactions in order.
+    Log(LogArgs),
+    /// An entity's neighbors through a ref attribute at a tick.
+    Neighbors(NeighborsArgs),
+    /// Run a Cypher or Datalog query.
     Query(QueryArgs),
-    /// Commit Datalog write transactions from a file or stdin (-).
-    Transact(TransactArgs),
+    /// Recover a world up to an inclusive transaction using an archived chain.
+    Recover(RecoverArgs),
     /// Ask Datalog questions; with --write, also commit write forms.
     Repl(ReplArgs),
-    /// Print a Datalog query's plan without running it.
-    Explain(ExplainArgs),
+    /// Verify and replay a backup into a new server directory.
+    Restore(DirectoryTransferArgs),
+    /// Show schema definitions and settings at a canon.
+    Schema(SchemaArgs),
+    /// Serve Cypher and Datalog queries and writes over Bolt 5.
+    Serve(Box<ServeArgs>),
+    /// Commit Cypher or Datalog write transactions from a file or stdin (-).
+    Transact(TransactArgs),
+    /// Rebuild a copy of a server directory using the current log format.
+    Upgrade(DirectoryTransferArgs),
+    /// Manage the server directory's accounts and database privileges.
+    User(UserArgs),
 }
 
 // `kala dump`.
 #[derive(Debug, Args)]
 pub struct DumpArgs {
+    /// The world file, or server directory when `--all` is set.
     pub world: PathBuf,
+    /// Write the script to this file (or directory with `--all`) instead of stdout.
     #[arg(short = 'o')]
     pub output: Option<PathBuf>,
+    /// Dump every discoverable world in a server directory into `-o`.
     #[arg(long)]
     pub all: bool,
+    /// Include the system accounts database when dumping with `--all`.
     #[arg(long)]
     pub force: bool,
 }
 
+/// Persistent settings subcommands for an accounts-enabled server directory.
 #[derive(Debug, Subcommand)]
 pub enum ConfigAction {
+    /// List effective settings for a server directory.
     List {
+        /// The server directory containing `system.kala`.
         dir: PathBuf,
     },
-    Set {
-        dir: PathBuf,
-        key: String,
-        value: String,
-    },
+    /// Reset a setting to its default value.
     Reset {
+        /// The server directory containing `system.kala`.
         dir: PathBuf,
+        /// The setting key to reset.
         key: String,
+    },
+    /// Set a persistent setting value.
+    Set {
+        /// The server directory containing `system.kala`.
+        dir: PathBuf,
+        /// The setting key to update.
+        key: String,
+        /// The new setting value.
+        value: String,
     },
 }
 
 #[derive(Debug, Args)]
 pub struct DirectoryTransferArgs {
+    /// The source server or backup directory.
     pub source: PathBuf,
+    /// The new destination directory to create.
     #[arg(short = 'o', long, value_name = "NEW_DIRECTORY")]
     pub output: PathBuf,
 }
 
 #[derive(Debug, Args)]
 pub struct ArchiveArgs {
+    /// The source world file.
     pub world: PathBuf,
+    /// Export committed transactions strictly after this base or previous segment.
     #[arg(long, requires = "output", required_unless_present = "directory")]
     pub after: Option<PathBuf>,
+    /// Write the archived journal segment to this file.
     #[arg(short = 'o', long, requires = "after")]
     pub output: Option<PathBuf>,
     /// Maintain an automatically named base and segments in this directory.
@@ -223,10 +245,14 @@ pub struct ArchiveArgs {
 
 #[derive(Debug, Args)]
 pub struct RecoverArgs {
+    /// The verified base world file.
     pub base: PathBuf,
+    /// Archived journal segments to replay after the base, in order.
     pub segments: Vec<PathBuf>,
+    /// Recover through this inclusive transaction ID.
     #[arg(long)]
     pub through: u64,
+    /// Write the recovered world to this file.
     #[arg(short = 'o', long)]
     pub output: PathBuf,
 }
@@ -234,7 +260,9 @@ pub struct RecoverArgs {
 // `kala create`.
 #[derive(Debug, Args)]
 pub struct CreateArgs {
+    /// The new world file to create.
     pub world: PathBuf,
+    /// Declare the genesis schema from this file.
     #[arg(long)]
     pub schema: Option<PathBuf>,
     /// Accepted like on the other write commands (`500ms`, `5s`, `2m`; a
@@ -247,11 +275,15 @@ pub struct CreateArgs {
 // `kala export`.
 #[derive(Debug, Args)]
 pub struct ExportArgs {
+    /// The world file.
     pub world: PathBuf,
+    /// Export state at this story tick (default: the canon's latest tick).
     #[arg(long, allow_negative_numbers = true)]
     pub at: Option<i64>,
+    /// Export state at this canon: `tx#N` or `N` (default: the latest).
     #[arg(long, value_parser = parse_canon)]
     pub canon: Option<Canon>,
+    /// Write JSON to this file instead of stdout.
     #[arg(short = 'o')]
     pub output: Option<PathBuf>,
 }
@@ -259,9 +291,12 @@ pub struct ExportArgs {
 // `kala schema`.
 #[derive(Debug, Args)]
 pub struct SchemaArgs {
+    /// The world file.
     pub world: PathBuf,
+    /// Read the schema at this canon: `tx#N` or `N` (default: the latest).
     #[arg(long, value_name="C", value_parser=parse_canon)]
     pub canon: Option<Canon>,
+    /// Print one JSON document instead of text.
     #[arg(long)]
     pub json: bool,
 }
@@ -292,6 +327,7 @@ pub struct ServeArgs {
     /// Allow passwords over plaintext on a non-loopback listener.
     #[arg(long)]
     pub insecure_allow_plaintext: bool,
+    /// Default database when a client does not specify one.
     #[arg(long)]
     pub default_db: Option<String>,
     /// Mounted primary server directory for asynchronous standby replication.
@@ -309,12 +345,16 @@ pub struct ServeArgs {
     /// Flush dirty world indexes on shutdown.
     #[arg(long, action = clap::ArgAction::Set)]
     pub checkpoint_on_shutdown: Option<bool>,
+    /// Maximum rows accepted by a single write statement.
     #[arg(long)]
     pub max_write_rows: Option<usize>,
+    /// Maximum write primitives allowed per transaction.
     #[arg(long)]
     pub max_write_primitives: Option<usize>,
+    /// Maximum Datalog or Cypher forms allowed per transaction.
     #[arg(long)]
     pub max_transaction_forms: Option<usize>,
+    /// Maximum encoded statement bytes allowed per transaction.
     #[arg(long)]
     pub max_transaction_bytes: Option<usize>,
     /// Maximum simultaneous client connections.
@@ -547,12 +587,15 @@ pub struct TransactArgs {
     /// Replay a dump into a new world, preserving its genesis.
     #[arg(long, conflicts_with_all = ["dry_run", "acknowledge_recovery"])]
     pub create: bool,
+    /// The world file.
     pub world: PathBuf,
+    /// The transaction file, or `-` to read from stdin.
     pub input: PathBuf,
     /// Preview the forms in order (each sees the ones before it)
     /// without changing the log.
     #[arg(long)]
     pub dry_run: bool,
+    /// Print one JSON document instead of text.
     #[arg(long)]
     pub json: bool,
     /// Accept cutting a damaged last transaction (see `kala info`) to a
@@ -652,47 +695,64 @@ pub struct UserWrite {
 pub enum UserCommand {
     /// Create an account (a TTY prompts without echo if no plugin flag is given).
     Add {
+        /// The server directory containing `system.kala`.
         dir: PathBuf,
+        /// The account identifier (`name@host`).
         account: String,
         #[command(flatten)]
         credentials: UserCredentials,
-        #[command(flatten)]
-        write: UserWrite,
-    },
-    /// Change an account's authentication plugin or password.
-    Set {
-        dir: PathBuf,
-        account: String,
-        #[command(flatten)]
-        credentials: UserCredentials,
-        #[command(flatten)]
-        write: UserWrite,
-    },
-    /// Grant read, write, backup or admin on a database (or *).
-    Grant {
-        dir: PathBuf,
-        account: String,
-        privilege: String,
-        database: String,
-        #[command(flatten)]
-        write: UserWrite,
-    },
-    /// Revoke a grant; the last admin:* account is protected.
-    Revoke {
-        dir: PathBuf,
-        account: String,
-        privilege: String,
-        database: String,
         #[command(flatten)]
         write: UserWrite,
     },
     /// Drop an account while preserving its audit history.
     Drop {
+        /// The server directory containing `system.kala`.
         dir: PathBuf,
+        /// The account identifier (`name@host`).
         account: String,
         #[command(flatten)]
         write: UserWrite,
     },
+    /// Grant read, write, backup or admin on a database (or *).
+    Grant {
+        /// The server directory containing `system.kala`.
+        dir: PathBuf,
+        /// The account identifier (`name@host`).
+        account: String,
+        /// Privilege to grant (`read`, `write`, `backup`, or `admin`).
+        privilege: String,
+        /// Target database name, or `*`.
+        database: String,
+        #[command(flatten)]
+        write: UserWrite,
+    },
     /// List accounts, plugins and grants (never password hashes).
-    List { dir: PathBuf },
+    List {
+        /// The server directory containing `system.kala`.
+        dir: PathBuf,
+    },
+    /// Revoke a grant; the last admin:* account is protected.
+    Revoke {
+        /// The server directory containing `system.kala`.
+        dir: PathBuf,
+        /// The account identifier (`name@host`).
+        account: String,
+        /// Privilege to revoke (`read`, `write`, `backup`, or `admin`).
+        privilege: String,
+        /// Target database name, or `*`.
+        database: String,
+        #[command(flatten)]
+        write: UserWrite,
+    },
+    /// Change an account's authentication plugin or password.
+    Set {
+        /// The server directory containing `system.kala`.
+        dir: PathBuf,
+        /// The account identifier (`name@host`).
+        account: String,
+        #[command(flatten)]
+        credentials: UserCredentials,
+        #[command(flatten)]
+        write: UserWrite,
+    },
 }

@@ -500,10 +500,3 @@ pub(crate) fn commit_error(w: &World, error: Error, forms: &[StagedWrite], read:
 #[cfg(test)]
 #[path = "write_tests.rs"]
 mod tests;
-
-pub(super) fn short_value(value: &kala_core::Value) -> String {
-    match value {
-        kala_core::Value::Str(text) => format!("\"{}\"", crate::error::escape(text)),
-        other => format!("{other:?}"),
-    }
-}

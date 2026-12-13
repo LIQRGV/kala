@@ -28,7 +28,9 @@ mod common;
 
 use kala_core::log::EntryBody;
 use kala_core::*;
-use kala_fixture::{FixtureError, FixtureErrorKind, OpRef, load_fixture, load_fixture_to};
+use kala_fixture::{
+    FixtureError, FixtureErrorKind, OpRef, SourceLoc, load_fixture, load_fixture_to,
+};
 use proptest::prelude::*;
 use proptest::test_runner::{RngAlgorithm, RngSeed};
 use std::path::Path;
@@ -255,6 +257,8 @@ fn fixture_error_is_debug_clone_eq_display_and_a_std_error() {
     is_std_error::<FixtureError>();
     let a = FixtureError {
         at: opref(3, 1, Some("greg-leaves")),
+        loc: Some(SourceLoc { line: 9, column: 7 }),
+        context: Some("retract greg :located_in".into()),
         kind: FixtureErrorKind::UnknownHandle("nobody".into()),
     };
     let b = a.clone();
@@ -263,6 +267,8 @@ fn fixture_error_is_debug_clone_eq_display_and_a_std_error() {
         a,
         FixtureError {
             at: None,
+            loc: None,
+            context: None,
             kind: FixtureErrorKind::UnknownHandle("nobody".into())
         }
     );
@@ -278,13 +284,18 @@ fn fixture_error_is_debug_clone_eq_display_and_a_std_error() {
         FixtureErrorKind::DuplicateLabel("x".into()),
         FixtureErrorKind::Store(Error::UnknownAttribute("x".into())),
     ] {
-        let e = FixtureError { at: None, kind: k };
+        let e = FixtureError {
+            at: None,
+            loc: None,
+            context: None,
+            kind: k,
+        };
         assert_eq!(e.clone(), e);
     }
 }
 
 #[test]
-fn display_names_the_position_and_the_label() {
+fn display_names_the_position_line_context_and_the_label() {
     // txn 2, op 1, label my-label: an unknown attribute (a store error) on a labelled op
     let y = doc(r#"
 transactions:
@@ -301,17 +312,143 @@ transactions:
 "#);
     let e = err(&y);
     assert_eq!(e.at, opref(2, 1, Some("my-label")));
+    let line = y
+        .lines()
+        .position(|l| l.contains("nope"))
+        .map(|i| i + 1)
+        .unwrap();
+    assert_eq!(e.loc.map(|l| l.line), Some(line), "{e:?}");
+    assert_eq!(e.context.as_deref(), Some("assert greg :nope"));
     assert_eq!(
         e.kind,
         FixtureErrorKind::Store(Error::UnknownAttribute("nope".into()))
     );
     let d = e.to_string();
-    assert!(d.contains("my-label"), "{d}");
-    // as built: 0-based, "transaction N, op M (label L): ..."
     assert!(
-        d.starts_with("transaction 2, op 1 (label my-label): "),
+        d.starts_with(&format!(
+            "line {line}, transaction 2, op 1 (label my-label, assert greg :nope): "
+        )),
         "{d}"
     );
+}
+
+#[test]
+fn schema_entity_txn_unlabeled_op_and_yaml_errors_report_line_and_context() {
+    // 1. Schema attribute error names line and attribute name (not positional index 0).
+    let schema_yaml = "\
+schema:
+  node_types: [CHARACTER]
+  attributes:
+    - { name: age, type: int }
+";
+    let e = err(schema_yaml);
+    assert!(e.at.is_none());
+    assert_eq!(e.loc.map(|l| l.line), Some(4), "{e:?}");
+    assert_eq!(e.context.as_deref(), Some("schema attribute `age`"));
+    let msg = e.to_string();
+    assert!(msg.starts_with("line 4, schema attribute `age`: "), "{msg}");
+    assert!(!msg.contains("attribute 0"), "{msg}");
+
+    // 2. Store-level schema conflict (duplicate attribute) points to the conflicting line.
+    let dup_schema_yaml = "\
+schema:
+  node_types: [CHARACTER]
+  attributes:
+    - { name: age, type: i64 }
+    - { name: age, type: string }
+";
+    let e = err(dup_schema_yaml);
+    assert_eq!(e.loc.map(|l| l.line), Some(5), "{e:?}");
+    assert_eq!(e.context.as_deref(), Some("schema attribute `age`"));
+    assert!(
+        e.to_string()
+            .starts_with("line 5, schema attribute `age`: "),
+        "{e}"
+    );
+
+    // 3. Entity handle error (dotted handle) points to its line and entity context.
+    let entity_yaml = "\
+schema:
+  node_types: [CHARACTER]
+entities:
+  CHARACTER:
+    - good_one
+    - bad.handle
+";
+    let e = err(entity_yaml);
+    assert_eq!(e.loc.map(|l| l.line), Some(6), "{e:?}");
+    assert_eq!(e.context.as_deref(), Some("entity CHARACTER `bad.handle`"));
+    assert!(
+        e.to_string()
+            .starts_with("line 6, entity CHARACTER `bad.handle`: "),
+        "{e}"
+    );
+
+    // 4. Unknown node type in entities points to the type's line.
+    let unknown_type_yaml = "\
+schema:
+  node_types: [CHARACTER]
+entities:
+  DRAGON: [smaug]
+";
+    let e = err(unknown_type_yaml);
+    assert_eq!(e.loc.map(|l| l.line), Some(4), "{e:?}");
+    assert_eq!(e.context.as_deref(), Some("entities `DRAGON`"));
+    assert!(
+        e.to_string().starts_with("line 4, entities `DRAGON`: "),
+        "{e}"
+    );
+
+    // 5. Transaction tick error points to its line and transaction context.
+    let txn_yaml = doc("\
+transactions:
+  - tick: nope
+    ops:
+      - assert: [greg, name, \"x\"]
+");
+    let e = err(&txn_yaml);
+    let line = txn_yaml
+        .lines()
+        .position(|l| l.contains("tick: nope"))
+        .map(|i| i + 1)
+        .unwrap();
+    assert_eq!(e.loc.map(|l| l.line), Some(line), "{e:?}");
+    assert_eq!(e.context.as_deref(), Some("transaction #1"));
+    assert!(
+        e.to_string()
+            .starts_with(&format!("line {line}, transaction #1: ")),
+        "{e}"
+    );
+
+    // 6. Unlabeled runtime op error reports line + op summary (`assert :name` on unknown handle).
+    let unlabeled_op_yaml = doc("\
+transactions:
+  - tick: 1
+    ops:
+      - assert: [greg, name, \"ok\"]
+      - assert: [nobody, name, \"bad\"]
+");
+    let e = err(&unlabeled_op_yaml);
+    let line = unlabeled_op_yaml
+        .lines()
+        .position(|l| l.contains("nobody"))
+        .map(|i| i + 1)
+        .unwrap();
+    assert_eq!(e.at, opref(0, 1, None));
+    assert_eq!(e.loc.map(|l| l.line), Some(line), "{e:?}");
+    assert_eq!(e.context.as_deref(), Some("assert :name"));
+    assert!(
+        e.to_string().starts_with(&format!(
+            "line {line}, transaction 0, op 1 (assert :name): "
+        )),
+        "{e}"
+    );
+
+    // 7. Malformed YAML captures source line without panicking.
+    let bad_yaml = "schema:\n  node_types: [A\n";
+    let e = err(bad_yaml);
+    assert!(matches!(e.kind, FixtureErrorKind::Yaml(_)), "{e:?}");
+    assert!(e.loc.is_some_and(|l| l.line > 0), "{e:?}");
 }
 
 // ============================================================ the format, end to end
@@ -2106,6 +2243,7 @@ fn cfg(seed: u64, cases: u32) -> ProptestConfig {
 }
 
 /// Ok or Err, deterministically; an Ok world is doctor-clean. A panic fails the test.
+#[allow(clippy::result_large_err)]
 fn load_checked(text: &str) -> Result<IndexDump, FixtureError> {
     let first = load_fixture(text);
     let second = load_fixture(text);
@@ -2583,7 +2721,11 @@ fn the_bare_form_display_is_transaction_n_op_0() {
         "operations:\n  - assert: [greg, name, \"a\"]\n    tick: 1\n  - assert: [greg, nope, \"b\"]\n    tick: 2\n",
     ));
     assert_eq!(e.at, opref(1, 0, None));
-    assert!(e.to_string().starts_with("transaction 1, op 0: "), "{e}");
+    assert!(
+        e.to_string()
+            .starts_with("line 25, transaction 1, op 0 (assert greg :nope): "),
+        "{e}"
+    );
 }
 
 #[test]
